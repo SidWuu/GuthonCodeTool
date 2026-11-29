@@ -1,6 +1,6 @@
 name: Sync Gitee Release
 
-on:
+"on":
   workflow_dispatch:
     inputs:
       tag:
@@ -11,6 +11,10 @@ on:
         description: "自动触发时校验发布来源提交；手动同步可留空"
         required: false
         type: string
+      verify_only:
+        description: "只读核验现有 Gitee 附件和发行说明"
+        type: boolean
+        default: false
 
 run-name: Gitee 镜像 · ${{ inputs.tag }}
 
@@ -24,7 +28,7 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 180
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ inputs.tag }}
@@ -42,6 +46,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Sync signed release to Gitee
+        if: ${{ !inputs.verify_only }}
         env:
           GITEE_TOKEN: ${{ secrets.SYNCRELEASETOGITEE }}
         run: |
