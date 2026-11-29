@@ -1,7 +1,7 @@
 """Single API checkout, private common ancestor, guarded writes and durable receipts."""
 
 from __future__ import annotations
-from contextlib import closing
+from contextlib import closing, contextmanager
 import difflib
 import hashlib
 import json
@@ -13,6 +13,7 @@ import sys
 import uuid
 from common.persistence import atomic_bytes, atomic_text, file_lock
 from common.source_merge import merge_text as merge
+from . import baseline, publication
 from .client import ApiError
 from .content import source_name
 from .workspace import in_scope, settings, active_scope
@@ -32,6 +33,21 @@ class ApiStore:
         self.directory = workspace["contextDir"] / "api"
         self.path = self.directory / "baseline.db"
         self._verify_binding()
+
+    def recover_publication(self):
+        if self.path.is_file():
+            with file_lock(self.directory / "source.lock"), closing(sqlite3.connect(self.path)) as conn:
+                publication.recover(self, conn)
+
+    @contextmanager
+    def for_index(self):
+        """Hold the checkout stable while preparing and publishing its index."""
+        with file_lock(self.directory / "source.lock"):
+            if self.path.is_file():
+                with closing(sqlite3.connect(self.path)) as conn:
+                    publication.recover(self, conn)
+                    baseline.prepare(conn)
+            yield self
 
     def _verify_binding(self, *, create=False):
         identity_path = self.directory / "identity.json"
@@ -78,7 +94,7 @@ class ApiStore:
             return [
                 {
                     "path": p,
-                    "baseContent": text,
+                    "baseContent": baseline.decode(text),
                     "metadata": json.loads(meta),
                     "readonly": bool(ro),
                 }
@@ -101,7 +117,7 @@ class ApiStore:
             raise ApiError("API_SOURCE_NOT_FOUND", "源码不在API受管目录中：" + path)
         item = {
             "path": row[0],
-            "baseContent": row[1],
+            "baseContent": baseline.decode(row[1]),
             "metadata": json.loads(row[2]),
             "readonly": bool(row[3]),
         }
@@ -398,6 +414,7 @@ class ApiStore:
         self, path, choice, expected_hash, content=None, *, expected_remote_hash=None, editor_token=None
     ):
         with file_lock(self.directory / "source.lock"):
+            self.recover_publication()
             record = self.conflict(path)
             current = self.read(path)
             assert_writable(self.workspace, [path], editor_token)
@@ -446,7 +463,7 @@ class ApiStore:
                 conn.execute(
                     "UPDATE source SET content=?,metadata=?,readonly=? WHERE path=?",
                     (
-                        record["remote"],
+                        record["remote"] if baseline.version(conn) == baseline.LEGACY else baseline.encode(record["remote"]),
                         json.dumps(record["metadata"], ensure_ascii=False),
                         int(readonly),
                         path,
@@ -487,6 +504,7 @@ class ApiStore:
 
     def write(self, path, content, expected_hash, *, editor_token=None, operation_id=None):
         with file_lock(self.directory / "source.lock"):
+            self.recover_publication()
             current = self.prepare_write(path, content, expected_hash, editor_token=editor_token)
             identifier = operation_id or uuid.uuid4().hex
             if not isinstance(identifier, str) or len(identifier) != 32 or any(char not in "0123456789abcdef" for char in identifier):
@@ -601,15 +619,15 @@ class ApiStore:
         progress_interval = max(100, (file_count + 99) // 100)
         with file_lock(self.directory / "source.lock"):
             with closing(sqlite3.connect(self.path)) as conn, journal_path.open("ab") as journal:
+                publication.recover(self, conn)
+                baseline.prepare(conn)
+
                 def append_event(event, *, durable=True):
                     journal.write((json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8"))
                     if durable:
                         journal.flush()
                         os.fsync(journal.fileno())
 
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS source(path TEXT PRIMARY KEY,content TEXT NOT NULL,metadata TEXT NOT NULL,readonly INTEGER NOT NULL)"
-                )
                 for processed, item in enumerate(files):
                     if processed % progress_interval == 0:
                         emit_progress(f"本地源码更新 · 已处理 {processed}/{file_count} 个文件")
@@ -626,6 +644,8 @@ class ApiStore:
                     row = conn.execute(
                         "SELECT content,metadata,readonly FROM source WHERE path=?", (item.path,)
                     ).fetchone()
+                    if row is not None:
+                        row = (baseline.decode(row[0]), row[1], row[2])
                     previous_meta = json.loads(row[1]) if row else {}
                     incoming_export = meta.get("pageSource") == BATCH_EXPORT
                     page_representation_changed = incoming_export != (previous_meta.get("pageSource") == BATCH_EXPORT)
@@ -680,7 +700,7 @@ class ApiStore:
                                 "INSERT INTO source VALUES(?,?,?,?)",
                                 (
                                     item.path,
-                                    item.content,
+                                    baseline.encode(item.content),
                                     json.dumps(
                                         {**meta, "untrackedConflict": True},
                                         ensure_ascii=False,
@@ -735,30 +755,30 @@ class ApiStore:
                     }
                     append_event({"current": operation["current"]})
                     assert_writable(self.workspace, [item.path])
-                    if candidate != local:
-                        if target.exists() and (item.readonly or row and row[2]):
-                            target.chmod(0o600)
-                        atomic_bytes(target, candidate.encode())
-                        if item.readonly:
-                            target.chmod(0o400)
-                        updated.append(item.path)
-                    else:
-                        if row is not None and bool(row[2]) != item.readonly:
-                            mode = stat.S_IMODE(target.stat().st_mode)
-                            target.chmod(0o400 if item.readonly else mode | stat.S_IWUSR)
-                        preserved.append(item.path)
-                    if conflict_path.is_file():
-                        conflict_path.unlink()
-                    conn.execute(
-                        "INSERT OR REPLACE INTO source VALUES(?,?,?,?)",
-                        (
-                            item.path,
-                            item.content,
-                            encoded_meta,
-                            int(item.readonly),
-                        ),
-                    )
-                    conn.commit()
+                    mode_changed = row is not None and bool(row[2]) != item.readonly
+                    changes_checkout = candidate != local or mode_changed
+                    clears_conflict = conflict_path.is_file()
+                    transaction = publication.change(
+                        self, conn, operation["operationId"], item.path, local, candidate,
+                        clear_conflict=clears_conflict,
+                    ) if changes_checkout or clears_conflict else conn
+                    with transaction:
+                        if candidate != local:
+                            if target.exists() and (item.readonly or row and row[2]):
+                                target.chmod(0o600)
+                            atomic_bytes(target, candidate.encode())
+                            if item.readonly:
+                                target.chmod(0o400)
+                            updated.append(item.path)
+                        else:
+                            if mode_changed:
+                                mode = stat.S_IMODE(target.stat().st_mode)
+                                target.chmod(0o400 if item.readonly else mode | stat.S_IWUSR)
+                            preserved.append(item.path)
+                        conn.execute(
+                            "INSERT OR REPLACE INTO source VALUES(?,?,?,?)",
+                            (item.path, baseline.encode(item.content), encoded_meta, int(item.readonly)),
+                        )
                     operation["applied"].append(item.path)
                     operation["current"] = None
                     append_event({"applied": item.path})
@@ -781,7 +801,7 @@ class ApiStore:
                             else None
                         )
                         assert_writable(self.workspace, [path])
-                        if local is not None and local != text:
+                        if local is not None and local != baseline.decode(text):
                             meta["remoteDeleted"] = True
                             conn.execute(
                                 "UPDATE source SET metadata=? WHERE path=?",
@@ -795,7 +815,7 @@ class ApiStore:
                                 }
                             )
                             continue
-                        if target.is_file():
+                        if local is not None:
                             atomic_text(
                                 self.directory
                                 / "operations"
@@ -807,9 +827,15 @@ class ApiStore:
                                 ),
                                 local,
                             )
-                            target.unlink()
-                        conn.execute("DELETE FROM source WHERE path=?", (path,))
-                        conn.commit()
+                        transaction = publication.change(
+                            self, conn, operation["operationId"], path, local, None
+                        ) if local is not None else conn
+                        with transaction:
+                            if local is not None:
+                                if os.name == "nt" and ro:
+                                    target.chmod(0o600)
+                                target.unlink()
+                            conn.execute("DELETE FROM source WHERE path=?", (path,))
                         deleted.append(path)
         operation["stage"] = (
             "CONFLICT" if operation["conflicts"] else "LOCAL_REFRESH_VERIFIED"

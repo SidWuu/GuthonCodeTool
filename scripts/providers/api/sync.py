@@ -13,7 +13,7 @@ import uuid
 from urllib.parse import quote
 from common.persistence import atomic_bytes, atomic_text, file_lock
 from .client import ApiError
-from . import page_source
+from . import baseline, page_source
 from .download import download, download_prefixes, fetch_object, fetch_system_menu, files_from_item, records, BASE
 from .editor_state import assert_writable, _live
 from .progress import phase
@@ -88,7 +88,8 @@ def _scope_snapshot(workspace, store, proposed):
         base_hash = meta.get('remoteHash')
         if not base_hash:
             with closing(sqlite3.connect(store.path)) as conn:
-                base_hash = digest(conn.execute('SELECT content FROM source WHERE path=?', (path,)).fetchone()[0])
+                content = conn.execute('SELECT content FROM source WHERE path=?', (path,)).fetchone()[0]
+                base_hash = digest(baseline.decode(content))
         reason = ('DIRTY' if path in dirty else 'CONFLICT' if store._conflict_path(path).is_file()
                   else 'REMOTE_DELETED' if meta.get('remoteDeleted') else
                   'MODIFIED' if current_hash is not None and current_hash != base_hash else None)
@@ -148,8 +149,8 @@ def _cleanup_excluded(workspace, store, operation, excluded):
                     if not row or row[0] != expected['metadata'] or row[1] != expected['readonly'] or store._conflict_path(path).is_file():
                         raise ApiError('API_SCOPE_STALE', f'清理前源码基线已变化：{path}')
                     if not json.loads(row[0]).get('remoteHash'):
-                        baseline = conn.execute('SELECT content FROM source WHERE path=?', (path,)).fetchone()[0]
-                        if digest(baseline) != expected['baseHash']:
+                        content = conn.execute('SELECT content FROM source WHERE path=?', (path,)).fetchone()[0]
+                        if digest(baseline.decode(content)) != expected['baseHash']:
                             raise ApiError('API_SCOPE_STALE', f'清理前源码基线已变化：{path}')
                     if _has_symlink(store.root, target) or not target.is_file():
                         raise ApiError('API_SCOPE_STALE', f'清理前源码路径已变化：{path}')
@@ -296,6 +297,7 @@ def pull(workspace, client):
     directory, _ = api_paths(workspace)
     with file_lock(directory / "sync.lock"):
         store = ApiStore(workspace)
+        store.recover_publication()
         config = settings(workspace)
         previous_scope = active_scope(workspace) if store.path.is_file() else None
         with phase("远端源码下载"):
@@ -326,6 +328,7 @@ def scope_apply(workspace, client, payload, *, apply_pending=False):
         raise ApiError("API_SCOPE_STALE", "同步范围已变化，请重新点击更新源码")
     proposed = {**before, **selected}
     store = ApiStore(workspace)
+    store.recover_publication()
     target_snapshot, excluded, metadata_complete = _scope_snapshot(workspace, store, proposed)
     if client is None:
         client = client_for(workspace, authenticated=True)
@@ -343,6 +346,7 @@ def scope_apply(workspace, client, payload, *, apply_pending=False):
         if apply_pending and pending_scope(workspace, before) != selected:
             raise ApiError("API_SCOPE_STALE", "下载期间同步范围已变化，请重新点击更新源码")
         store = ApiStore(workspace)
+        store.recover_publication()
         target_current, excluded_current, metadata_now = _scope_snapshot(workspace, store, proposed)
         if target_current != target_snapshot or excluded_current != excluded or metadata_now != metadata_complete:
             raise ApiError('API_SCOPE_STALE', '下载期间退出范围的源码、基线或项目目录已变化，请重新选择')
@@ -489,6 +493,8 @@ def refresh(workspace, client, payload):
             return sync_references(workspace, client, [path])
     directory, _ = api_paths(workspace)
     with file_lock(directory / "sync.lock"):
+        store = ApiStore(workspace)
+        store.recover_publication()
         if "prefix" in payload or "prefixes" in payload:
             if "prefix" in payload and "prefixes" in payload or payload.get("path"):
                 raise ApiError("API_INPUT_INVALID", "请选择单一的路径或前缀输入")
@@ -497,8 +503,7 @@ def refresh(workspace, client, payload):
                 raise ApiError("API_INPUT_INVALID", "需要1至200个源码目录前缀")
             scope = active_scope(workspace)
             systems = project_metadata(workspace).get("systems", [])
-            files = download_prefixes(client, prefixes, scope, systems, page_store=ApiStore(workspace))
-            store = ApiStore(workspace)
+            files = download_prefixes(client, prefixes, scope, systems, page_store=store)
             identity_keys = {"page": ("systemId", "pageId"), "procedure": ("dataSourceId", "procedureId", "funId"),
                              "table": ("dataSourceId", "tableId"), "view": ("dataSourceId", "viewId"),
                              "system-script": ("systemId", "scriptType"), "module-parameter": ("systemId", "configId")}
@@ -533,14 +538,14 @@ def refresh(workspace, client, payload):
             return {**result, **menu_result, "prefixes": prefixes, "downloadedFiles": len(files),
                     "checkoutPath": str(workspace["providerSourceRoot"])}
         source = target(workspace, payload)
-        files = fetch_object(client, source["metadata"], page_store=ApiStore(workspace))
+        files = fetch_object(client, source["metadata"], page_store=store)
         main = [item for item in files if item.kind == source["metadata"]["sourceType"]]
         if len(main) != 1 or main[0].path != source["path"]:
             raise ApiError(
                 "API_REMOTE_PATH_CHANGED",
                 "平台对象路径已变化，请更新当前范围后核对迁移；未创建重复源码",
             )
-        result = _publish_downloaded(ApiStore(workspace), client, files)
+        result = _publish_downloaded(store, client, files)
         from .index import update
 
         result["index"] = update(workspace, [x.path for x in files])

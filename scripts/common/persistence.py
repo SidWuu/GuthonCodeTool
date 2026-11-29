@@ -46,15 +46,14 @@ def file_lock(path: Path, timeout=30):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch(exist_ok=True)
         with path.open("r+b") as handle:
-            if not handle.read(1):
-                handle.write(b"\0")
-                handle.flush()
             while True:
                 try:
                     handle.seek(0)
                     if fcntl:
                         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                     else:
+                        # Windows can lock past EOF. Reading the lock byte first
+                        # would fail while another process holds it.
                         msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
                     break
                 except OSError as error:
