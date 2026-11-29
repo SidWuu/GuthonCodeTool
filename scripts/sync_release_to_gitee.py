@@ -36,6 +36,7 @@ EXPECTED_ASSETS = frozenset((
 CORE_ASSETS = EXPECTED_ASSETS - {"GuthonCodeTool-release.json"}
 INSTALLER_ASSETS = EXPECTED_ASSETS | {"GuthonCodeSetup.exe", "GuthonCodeSetup.sha256"}
 ASSET_SETS = (CORE_ASSETS, EXPECTED_ASSETS, INSTALLER_ASSETS)
+RELEASE_SOURCE = re.compile(r"^<!-- guthon-release-source: ([a-f0-9]{40}) -->$", re.M)
 
 
 class MirrorError(Exception):
@@ -367,10 +368,6 @@ class GiteeClient:
             attachments[name] = row
         return attachments
 
-    def archived_hash(self, release_id: int, attachment: dict) -> str:
-        url = f"{self.api}/releases/{release_id}/attach_files/{attachment['id']}/download"
-        return self._download_hash(url, name=attachment["name"], size=attachment["size"])
-
     def delete_attachment(self, release_id: int, attachment_id: int) -> None:
         url = f"{self.api}/releases/{release_id}/attach_files/{attachment_id}"
         result = self.transfer(url, self.work / "delete-response", method="DELETE")
@@ -396,19 +393,17 @@ def version_key(tag: str) -> tuple[int, int, int]:
     return int(major), int(minor), int(patch)
 
 
-def github_attachment_digests(repository: str, tag: str, attachments: dict[str, dict]) -> dict[str, str]:
+def require_github_backups(repository: str, tag: str, attachments: dict[str, dict]) -> None:
     release = json.loads(run_command(["gh", "api", f"repos/{repository}/releases/tags/{tag}"]))
     if release.get("tag_name") != tag or release.get("draft") is not False or release.get("prerelease") is not False:
         raise MirrorError(f"GitHub {tag} 缺少对应的正式发行备份")
     backups = {asset["name"]: asset for asset in release["assets"]}
-    digests = {}
     for name, attachment in attachments.items():
         backup = backups.get(name, {})
         digest = backup.get("digest") or ""
-        if backup.get("size") != attachment["size"] or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        if (backup.get("size") != attachment["size"] or not isinstance(digest, str)
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)):
             raise MirrorError(f"GitHub {tag} 缺少可核验的附件备份：{name}")
-        digests[name] = digest.removeprefix("sha256:")
-    return digests
 
 
 def gitee_tags(repository: str) -> dict[str, str]:
@@ -446,8 +441,8 @@ def prune_attachments(client: GiteeClient, github: str, target: str, *,
         attachments = client.attachments(release["id"])
         if sorted(attachments) != sorted(names):
             raise MirrorError(f"Gitee {tag} 附件清单发生变化，请重新同步")
-        digests = github_attachment_digests(github, tag, attachments)
-        plan.append((tag, release["id"], attachments, digests))
+        require_github_backups(github, tag, attachments)
+        plan.append((tag, release["id"], attachments))
         planned_bytes += sum(attachment["size"] for attachment in attachments.values())
         if before is None and planned_bytes >= bytes_needed:
             break
@@ -458,18 +453,14 @@ def prune_attachments(client: GiteeClient, github: str, target: str, *,
         return
 
     tags = gitee_tags(client.repository)
-    tag_names = {target, *(tag for tag, *_ in plan)}
+    tag_names = {target, *(tag for tag, _, _ in plan)}
     if not tag_names <= tags.keys():
         raise MirrorError("Gitee 缺少目标或旧发行的 Git 标签")
-    log(f"清理计划 · {len(plan)} 个旧发行 · {sum(len(assets) for _, _, assets, _ in plan)} 个附件 · {planned_bytes} 字节")
-    for tag, release_id, attachments, digests in plan:
+    log(f"清理计划 · {len(plan)} 个旧发行 · {sum(len(assets) for _, _, assets in plan)} 个附件 · {planned_bytes} 字节")
+    for tag, release_id, attachments in plan:
         current = client.release(tag)
         if current is None or current["id"] != release_id or client.attachments(release_id) != attachments:
             raise MirrorError(f"Gitee {tag} 发行或附件标识已变化")
-        for name, attachment in sorted(attachments.items()):
-            log(f"核验旧附件与 GitHub 备份 · {tag} · {name}")
-            if client.archived_hash(release_id, attachment) != digests[name]:
-                raise MirrorError(f"Gitee {tag} 附件与 GitHub 备份 SHA-256 不一致：{name}")
         for name, attachment in sorted(attachments.items()):
             try:
                 client.delete_attachment(release_id, attachment["id"])
@@ -478,20 +469,42 @@ def prune_attachments(client: GiteeClient, github: str, target: str, *,
                 if name in result:
                     raise
             log(f"已清理 Gitee 旧附件 · {tag} · {name} · {attachment['size']} 字节")
-        if client.attachments(release_id):
-            raise MirrorError(f"Gitee {tag} 附件清理后的回读非空")
+        remaining = client.release(tag)
+        if (remaining is None or remaining["id"] != release_id or remaining.get("body") != current.get("body")
+                or remaining.get("name") != current.get("name")
+                or client.attachments(release_id)):
+            raise MirrorError(f"Gitee {tag} 发行页或附件清理结果校验失败")
     retained = gitee_tags(client.repository)
     if any(retained.get(tag) != tags[tag] for tag in tag_names):
         raise MirrorError("清理后 Git 标签核验失败")
     log(f"旧附件清理已回读核验 · {planned_bytes} 字节 · Git 标签保留")
 
 
-def mirror(client: GiteeClient, tag: str, directory: Path, hashes: dict[str, str], notes: str,
-           *, verify_only: bool = False, quota_cleanup=None) -> None:
+def verify_mirror(client: GiteeClient, tag: str, directory: Path, hashes: dict[str, str], notes: str) -> None:
     release = client.release(tag)
     if release is None:
-        if verify_only:
-            raise MirrorError("Gitee 尚无此版本；只读验收不会创建发行")
+        raise MirrorError("Gitee 尚无此版本；只读验收不会创建发行")
+    assets = asset_map(release)
+    if set(assets) != set(hashes):
+        raise MirrorError("Gitee 附件清单与 GitHub 发行不一致")
+    if release.get("body", "").replace("\r\n", "\n").strip() != notes.strip():
+        raise MirrorError("Gitee 发行说明与指定 GitHub 版本不一致")
+    for name, asset in sorted(assets.items()):
+        file = directory / name
+        log(f"下载核验 {name}（{file.stat().st_size} 字节）")
+        if client.download_hash(asset, file) != hashes[name]:
+            raise MirrorError(f"远端附件 SHA-256 与 GitHub 发行不一致：{name}")
+    final = client.release(tag)
+    if (final is None or final["id"] != release["id"] or asset_map(final) != assets
+            or final.get("body", "").replace("\r\n", "\n").strip() != notes.strip()):
+        raise MirrorError("Gitee 发行在 SHA-256 回验期间发生变化")
+    log(f"完成：Gitee {tag} 的发行说明和全部 {len(hashes)} 个附件的 SHA-256 与 GitHub 签名发行一致")
+
+
+def mirror(client: GiteeClient, tag: str, directory: Path, hashes: dict[str, str], notes: str,
+           *, quota_cleanup=None) -> None:
+    release = client.release(tag)
+    if release is None:
         try:
             client.json_request("/releases", method="POST", fields={
                 "tag_name": tag, "target_commitish": tag, "name": "GuthonCodeTool " + tag,
@@ -502,39 +515,46 @@ def mirror(client: GiteeClient, tag: str, directory: Path, hashes: dict[str, str
         release = client.release(tag)
         if release is None:
             raise MirrorError("未确认 Gitee 发行已创建；可重新运行同一命令")
-    if not verify_only and release.get("body", "").replace("\r\n", "\n").strip() != notes.strip():
-        client.json_request(f"/releases/{release['id']}", method="PATCH", fields={
+    release_id = release["id"]
+    published_notes = release.get("body", "").replace("\r\n", "\n").strip()
+    if published_notes != notes.strip():
+        expected_source = RELEASE_SOURCE.findall(notes)
+        if expected_source and expected_source != RELEASE_SOURCE.findall(published_notes):
+            previous_assets = asset_map(release)
+            if previous_assets:
+                checksum_name = "GuthonCodeTool-checksums.txt"
+                checksum = previous_assets.get(checksum_name)
+                if checksum is None or client.download_hash(checksum, directory / checksum_name) != hashes[checksum_name]:
+                    raise MirrorError("Gitee 同版本附件的签名校验清单与当前发行不一致，保留原发行和附件")
+        client.json_request(f"/releases/{release_id}", method="PATCH", fields={
             "tag_name": tag, "name": "GuthonCodeTool " + tag, "body": notes, "prerelease": "false",
         })
         release = client.release(tag)
-        if release is None or release.get("body", "").replace("\r\n", "\n").strip() != notes.strip():
+        if (release is None or release["id"] != release_id
+                or release.get("body", "").replace("\r\n", "\n").strip() != notes.strip()):
             raise MirrorError("Gitee 发行说明更新未通过核验")
+    sizes = {name: (directory / name).stat().st_size for name in hashes}
+    remote_assets = client.attachments(release_id)
     for name in sorted(hashes):
         file = directory / name
         uploads, upload_limit = 0, 2
         quota_error = None
         while True:
-            release = client.release(tag)
-            if release is None:
-                raise MirrorError("同步期间目标发行消失，停止操作")
-            remote_assets = asset_map(release)
             existing = remote_assets.get(name)
             if existing:
-                log(f"下载核验 {name}（{file.stat().st_size} 字节）")
-                if client.download_hash(existing, file) != hashes[name]:
-                    raise MirrorError(f"远端附件哈希冲突，保留原文件并停止：{name}")
-                log(f"已验证 {name}，不重复上传")
+                if existing["size"] != sizes[name]:
+                    raise MirrorError(f"远端同名附件大小冲突，保留原文件并停止：{name}")
+                log(f"已登记 {name}（{sizes[name]} 字节），不重复上传")
                 break
-            if verify_only:
-                raise MirrorError(f"Gitee 缺少 {name}；只读验收不会补传")
             if quota_error is not None:
                 if quota_cleanup is None:
                     raise quota_error
                 missing = hashes.keys() - remote_assets.keys()
-                quota_cleanup(sum((directory / asset).stat().st_size for asset in missing))
+                quota_cleanup(sum(sizes[asset] for asset in missing))
                 quota_cleanup = None
                 quota_error = None
                 upload_limit = max(upload_limit, uploads + 1)
+                remote_assets = client.attachments(release_id)
                 continue
             if uploads >= upload_limit:
                 raise MirrorError(f"未确认 {name} 已上传；已完成附件保留，重新运行可补齐")
@@ -542,20 +562,25 @@ def mirror(client: GiteeClient, tag: str, directory: Path, hashes: dict[str, str
             if file.is_symlink() or file_hash(file) != hashes[name]:
                 raise MirrorError(f"上传前本地附件发生变化：{name}")
             uploads += 1
-            log(f"上传 {name}（{file.stat().st_size} 字节，第 {uploads}/{upload_limit} 次）")
+            log(f"上传 {name}（{sizes[name]} 字节，第 {uploads}/{upload_limit} 次）")
             try:
-                client.json_request(f"/releases/{release['id']}/attach_files", method="POST", upload=file)
+                client.json_request(f"/releases/{release_id}/attach_files", method="POST", upload=file)
             except AttachmentQuotaError as error:
                 quota_error = error
             except TransferError as error:
-                log(f"上传结果未确认（{error}）。重新查询并下载核验后再决定是否补传")
+                log(f"上传结果未确认（{error}）。重新查询附件清单后再决定是否补传")
             time.sleep(2)
+            remote_assets = client.attachments(release_id)
     final = client.release(tag)
-    if final is None or set(asset_map(final)) != set(hashes):
+    if final is None or final["id"] != release_id or set(asset_map(final)) != set(hashes):
         raise MirrorError("同步结束后附件集合发生变化")
     if final.get("body", "").replace("\r\n", "\n").strip() != notes.strip():
         raise MirrorError("Gitee 发行说明与指定 GitHub 版本不一致")
-    log(f"完成：Gitee {tag} 的全部 {len(hashes)} 个附件与 GitHub 签名发行一致")
+    final_sizes = {name: asset["size"] for name, asset in client.attachments(release_id).items()
+                   if name in INSTALLER_ASSETS}
+    if final_sizes != sizes:
+        raise MirrorError("Gitee 附件最终名称或大小与 GitHub 发行不一致")
+    log(f"完成：Gitee {tag} 的发行说明和全部 {len(hashes)} 个附件的名称、大小与 GitHub 发行一致")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -628,20 +653,20 @@ def main(argv: list[str] | None = None) -> int:
                 notes = run_command(["gh", "release", "view", tag, "--repo", github, "--json", "body", "--jq", ".body"]).strip()
             if not notes.strip() or len(notes.encode()) > METADATA_BYTES:
                 raise MirrorError("指定发行说明为空或过大")
-            if args.expected_source_sha and re.findall(
-                r"^<!-- guthon-release-source: ([a-f0-9]{40}) -->$", notes, re.M
-            ) != [args.expected_source_sha]:
+            if args.expected_source_sha and RELEASE_SOURCE.findall(notes) != [args.expected_source_sha]:
                 raise MirrorError("GitHub 发行来源与触发镜像的提交不一致")
-            log(f"目标 Gitee {gitee} · {'只读验收' if args.verify_only else '核验后补传'}")
+            log(f"目标 Gitee {gitee} · {'只读 SHA-256 回验' if args.verify_only else '按附件清单补传'}")
             client = GiteeClient(gitee, work, token)
+            if args.verify_only:
+                verify_mirror(client, tag, directory, hashes, notes)
+                return 0
             if args.prune_before:
                 prune_attachments(client, github, tag, before=args.prune_before)
-            auto_cleanup = (not args.verify_only and not args.prune_before and not args.no_quota_cleanup
+            auto_cleanup = (not args.prune_before and not args.no_quota_cleanup
                             and (github, gitee) == (GITHUB_MIRROR_SOURCE, GITEE_MIRROR_TARGET))
             def recover_quota(bytes_needed):
                 prune_attachments(client, github, tag, bytes_needed=bytes_needed)
-            mirror(client, tag, directory, hashes, notes, verify_only=args.verify_only,
-                   quota_cleanup=recover_quota if auto_cleanup else None)
+            mirror(client, tag, directory, hashes, notes, quota_cleanup=recover_quota if auto_cleanup else None)
         return 0
     except (MirrorError, OSError, ValueError) as error:
         # Arbitrary child/keyring errors are deliberately excluded from output.

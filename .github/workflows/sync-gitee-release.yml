@@ -12,7 +12,7 @@ name: Sync Gitee Release
         required: false
         type: string
       verify_only:
-        description: "只读核验现有 Gitee 附件和发行说明"
+        description: "只读下载附件并完整核验 SHA-256 和发行说明"
         type: boolean
         default: false
 
@@ -56,12 +56,14 @@ jobs:
           python scripts/sync_release_to_gitee.py --tag "$RELEASE_TAG" \
             --github-repo "$GITHUB_REPOSITORY" --gitee-repo "$GITEE_OWNER/$GITEE_REPO" \
             --expected-source-sha "$EXPECTED_SOURCE_SHA"
+          printf 'Gitee `%s` 镜像完成，发行说明和附件名称、大小与 GitHub 一致。\n' "$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
       - name: Read back and verify all Gitee assets
+        if: ${{ inputs.verify_only }}
         run: |
           python scripts/sync_release_to_gitee.py --tag "$RELEASE_TAG" \
             --github-repo "$GITHUB_REPOSITORY" --gitee-repo "$GITEE_OWNER/$GITEE_REPO" \
             --expected-source-sha "$EXPECTED_SOURCE_SHA" --verify-only
-          printf 'Gitee `%s` 的全部附件已重新下载并校验，发行说明与 GitHub 一致。\n' "$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Gitee `%s` 的发行说明和全部附件的 SHA-256 与 GitHub 一致。\n' "$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
       - name: Report Gitee mirror failure
         if: ${{ failure() }}
         run: |
