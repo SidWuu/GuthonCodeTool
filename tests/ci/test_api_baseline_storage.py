@@ -10,7 +10,7 @@ import sys
 import time
 from unittest.mock import patch
 
-from common import gusen_hub
+from common import gusen_hub, persistence
 from common.runtime_paths import runtime_home_context
 from providers.api import baseline, index, source_diff, store as source_store, sync
 from providers.api.client import ApiError
@@ -112,8 +112,19 @@ def worker(home, key, action):
             with patch.object(publication, "recover", stop_on_committed):
                 refresh(workspace)
         elif action == "refresh":
-            (Path(home) / "refresh-ready").touch()
-            result = refresh(workspace)
+            lock_module = persistence.fcntl or persistence.msvcrt
+            lock_name = "flock" if persistence.fcntl else "locking"
+            acquire = getattr(lock_module, lock_name)
+
+            def observe_contention(*args):
+                try:
+                    return acquire(*args)
+                except OSError:
+                    (Path(home) / "refresh-waiting").touch()
+                    raise
+
+            with patch.object(lock_module, lock_name, observe_contention):
+                result = refresh(workspace)
             assert result["complete"], result
         else:
             raise ValueError(action)
@@ -220,8 +231,8 @@ class ApiBaselineStorageTest(WorkspaceCase):
                 self.assertEqual(ORIGINAL, self.store.baseline(SECOND))
                 second = subprocess.Popen(self.command("refresh"), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                 deadline = time.monotonic() + 15
-                while not (self.home / "refresh-ready").exists():
-                    self.assertIsNone(second.poll(), "second process exited before attempting to refresh")
+                while not (self.home / "refresh-waiting").exists():
+                    self.assertIsNone(second.poll(), "second process exited before waiting on the source lock")
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(0.02)
                 (self.home / "migration-proceed").touch()
