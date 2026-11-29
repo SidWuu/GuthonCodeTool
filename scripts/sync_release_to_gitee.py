@@ -219,15 +219,20 @@ class GiteeClient:
             # Curl multipart file paths need their own quoted envelope.
             file_value = str(upload).replace('\\', '\\\\').replace('"', '\\"')
             config.append("form = " + curl_quote('file=@"' + file_value + '"'))
-        size = upload.stat().st_size if upload else limit
-        budget = min(300, max(90, math.ceil(size / (128 * 1024)) + 30)) if upload or download else 30
+            # Allow slow uploads and give Gitee time to return the final response.
+            budget = min(3600, math.ceil(upload.stat().st_size / (16 * 1024)) + 120)
+        elif download:
+            budget = min(300, max(90, math.ceil(limit / (128 * 1024)) + 30))
+        else:
+            budget = 30
         # Gitee's 302 redirect body can exceed a tiny signature/checksum file.
         # Bound the redirect response separately; final bytes still require exact size/hash.
         response_limit = max(METADATA_BYTES, limit) if download else limit
+        low_speed_options = [] if upload else ["--speed-limit", "32768", "--speed-time", "30"]
         command = [
             "curl", "--disable", "--silent", "--show-error", "--http1.1", "--proto", "=https",
             "--proto-redir", "=https", "--connect-timeout", "8", "--max-time", str(budget),
-            "--speed-limit", "32768", "--speed-time", "30", "--max-filesize", str(response_limit),
+            *low_speed_options, "--max-filesize", str(response_limit),
             "--request", method, "--output", str(target), "--write-out", "%{json}",
             "--config", "-", "--user-agent", "GuthonCodeTool-ReleaseMirror", url,
         ]
@@ -542,8 +547,8 @@ def mirror(client: GiteeClient, tag: str, directory: Path, hashes: dict[str, str
                 client.json_request(f"/releases/{release['id']}/attach_files", method="POST", upload=file)
             except AttachmentQuotaError as error:
                 quota_error = error
-            except TransferError:
-                log("上传结果未确认；重新查询并下载核验后，才决定是否补传")
+            except TransferError as error:
+                log(f"上传结果未确认（{error}）。重新查询并下载核验后再决定是否补传")
             time.sleep(2)
     final = client.release(tag)
     if final is None or set(asset_map(final)) != set(hashes):

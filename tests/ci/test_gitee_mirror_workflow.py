@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
+import json
 from pathlib import Path
 import shlex
 import tempfile
@@ -32,14 +33,15 @@ class GiteeMirrorWorkflowTest(unittest.TestCase):
         self.enterContext(redirect_stdout(StringIO()))
         self.errors = StringIO()
         self.enterContext(redirect_stderr(self.errors))
+        workflow = sync.ROOT / ".github" / "workflows" / "sync-gitee-release.yml"
+        self.workflow = yaml.safe_load(workflow.read_text(encoding="utf-8"))
 
     def run_sync(self, published_sha, *arguments):
         self.notes.write_text(f"Fixture notes\n\n<!-- guthon-release-source: {published_sha} -->\n", encoding="utf-8")
         return sync.main(["--release-dir", str(self.release_dir), "--notes-file", str(self.notes), *arguments])
 
     def run_workflow_step(self, step_name, published_sha, *options):
-        workflow = sync.ROOT / ".github" / "workflows" / "sync-gitee-release.yml"
-        steps = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["sync"]["steps"]
+        steps = self.workflow["jobs"]["sync"]["steps"]
         run = next(step["run"] for step in steps if step.get("name") == step_name)
         command = next(line for line in run.replace("\\\n", " ").splitlines()
                        if line.startswith("python scripts/sync_release_to_gitee.py "))
@@ -76,8 +78,46 @@ class GiteeMirrorWorkflowTest(unittest.TestCase):
         self.assertTrue(self.mirror.call_args.kwargs["verify_only"])
         self.assertIsNone(self.mirror.call_args.kwargs["quota_cleanup"])
 
+    def test_verify_only_dispatch_skips_the_write_step(self):
+        inputs = self.workflow["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["verify_only"]["type"], "boolean")
+        self.assertIs(inputs["verify_only"]["default"], False)
+        steps = self.workflow["jobs"]["sync"]["steps"]
+        writer = next(step for step in steps if step.get("name") == "Sync signed release to Gitee")
+        reader = next(step for step in steps if step.get("name") == "Read back and verify all Gitee assets")
+        self.assertEqual(writer["if"], "${{ !inputs.verify_only }}")
+        self.assertNotIn("if", reader)
+        self.assertNotIn("env", reader)
+
 
 class GiteeQuotaRetryTest(unittest.TestCase):
+    def test_unknown_upload_rechecks_remote_before_retry_and_never_cleans_up(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        file = root / "GuthonCodeSetup.exe"
+        file.write_bytes(b"fixture")
+        digest = sync.file_hash(file)
+        self.enterContext(patch.object(sync.time, "sleep"))
+        self.enterContext(redirect_stdout(StringIO()))
+
+        for saved in (True, False):
+            with self.subTest(saved_after_timeout=saved):
+                client = Mock()
+                cleanup = Mock()
+                empty = {"id": 123, "body": "Fixture notes", "assets": []}
+                complete = {**empty, "assets": [{"name": file.name}]}
+                client.release.side_effect = [empty, empty] + ([complete, complete] if saved else [empty, empty])
+                client.json_request.side_effect = sync.TransferError("curl 28, HTTP 100")
+                client.download_hash.return_value = digest
+
+                expected = nullcontext() if saved else self.assertRaisesRegex(sync.MirrorError, "重新运行可补齐")
+                with expected:
+                    sync.mirror(client, "v1.2.3", root, {file.name: digest}, "Fixture notes", quota_cleanup=cleanup)
+
+                calls = [call[0] for call in client.method_calls]
+                after_recheck = ["download_hash", "release"] if saved else ["json_request", "release"]
+                self.assertEqual(calls, ["release", "release", "json_request", "release", *after_recheck])
+                cleanup.assert_not_called()
+
     def test_quota_after_timeout_recovers_only_if_the_attachment_is_still_missing(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         file = root / "guthon-testing.zip"
@@ -115,3 +155,51 @@ class GiteeQuotaRetryTest(unittest.TestCase):
                 else:
                     self.assertEqual(client.json_request.call_count, 3)
                     cleanup.assert_called_once_with(file.stat().st_size)
+
+
+class GiteeTransferTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.client = sync.GiteeClient(sync.GITEE_MIRROR_TARGET, self.root, "fixture-token")
+        self.upload = self.root / "GuthonCodeSetup.exe"
+        self.upload.touch()
+        self.enterContext(redirect_stdout(StringIO()))
+
+    def test_upload_budget_covers_slow_installer_and_reads_keep_low_speed_limit(self):
+        installer_size = 42_744_395
+        cases = (
+            ({"method": "POST", "upload": self.upload}, installer_size, 2729, False),
+            ({"method": "POST", "upload": self.upload}, 128 * 1024 * 1024, 3600, False),
+            ({"download": True, "limit": installer_size}, 0, 300, True),
+            ({}, 0, 30, True),
+        )
+        process = Mock(returncode=0)
+        process.communicate.return_value = (b'{"http_code": 200}', b"")
+        process.poll.return_value = 0
+        with patch.object(sync.subprocess, "Popen", return_value=process) as popen:
+            for kwargs, size, timeout, uses_low_speed in cases:
+                with self.subTest(kwargs=kwargs, size=size):
+                    with self.upload.open("wb") as file:
+                        file.truncate(size)
+                    self.client.transfer(self.client.api + "/fixture", self.root / "reply", **kwargs)
+                    args = popen.call_args.args[0]
+                    self.assertEqual(int(args[args.index("--max-time") + 1]), timeout)
+                    self.assertEqual("--speed-limit" in args, uses_low_speed)
+                    self.assertEqual("--speed-time" in args, uses_low_speed)
+
+    def test_only_completed_explicit_quota_response_is_classified_as_quota(self):
+        suffix = "/releases/123/attach_files"
+        cases = (
+            (28, 100, "文件大小已超出仓库附件配额", sync.TransferError),
+            (0, 400, "附件格式不正确", sync.TransferError),
+            (0, 400, "文件大小已超出仓库附件配额", sync.AttachmentQuotaError),
+        )
+        for returncode, status, message, expected in cases:
+            with self.subTest(returncode=returncode, status=status, expected=expected):
+                process = Mock(returncode=returncode)
+                process.poll.return_value = returncode
+                process.communicate.return_value = (json.dumps({"http_code": status}).encode(), b"")
+                (self.root / "api-response.json").write_text(json.dumps({"message": message}), encoding="utf-8")
+                with patch.object(sync.subprocess, "Popen", return_value=process), self.assertRaises(expected) as caught:
+                    self.client.json_request(suffix, method="POST", upload=self.upload)
+                self.assertIs(type(caught.exception), expected)
