@@ -46,12 +46,14 @@ test('resolves the repository virtualenv and Python entry point', () => {
   fs.mkdirSync(path.join(root, 'scripts'));
   fs.writeFileSync(path.join(root, '.venv', 'bin', 'python'), '');
   fs.writeFileSync(path.join(root, 'scripts', 'guthon_tool.py'), '');
+  fs.writeFileSync(path.join(root, 'VERSION'), '0.4.10\n');
 
   const runtime = resolveDevelopmentRuntime(root, 'darwin');
 
   assert.equal(runtime.mode, 'source-development');
   assert.equal(runtime.toolPath, path.join(root, '.venv', 'bin', 'python'));
   assert.equal(runtime.toolEntry, path.join(root, 'scripts', 'guthon_tool.py'));
+  assert.equal(runtime.developmentVersion, '0.4.10');
 });
 
 test('builds matching packaged and development command arguments', () => {

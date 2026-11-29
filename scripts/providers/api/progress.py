@@ -1,4 +1,4 @@
-"""Record API progress without logging request or response bodies."""
+"""Record API progress with allowlisted source sync parameters."""
 
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -15,6 +15,33 @@ _ACTIONS = {
     "upload": "上传源码", "verify-upload": "回读核对上传", "create-function": "创建过程函数",
     "module-parameters-sync": "同步模块参数清单", "module-parameter-load": "读取模块参数详情", "module-upload": "上传模块参数",
 }
+_SYNC_REQUEST_FIELDS = {
+    f"/develop/vscode/source/download/{name}.htm": fields
+    for name, fields in {
+        "getModulePages": ("systemId",),
+        "getNextPage": ("guid",),
+        "getSystemScripts": (),
+        "getProcedures": ("dataSourceId",),
+        "getTables": ("dataSourceId",),
+        "getViews": ("dataSourceId",),
+        "getOtherConfig": (),
+        "getSkills": (),
+        "getModuleTree": (),
+        "getModulePage": ("pageId",),
+        "getProcFun": ("procedureId", "funId"),
+        "getTable": ("tableId", "dataSourceId"),
+        "getView": ("viewId", "dataSourceId"),
+        "getSystemScript": ("systemId", "scriptType"),
+    }.items()
+}
+_SYNC_REQUEST_FIELDS.update({
+    "/develop/systems/apps/developSystemList.htm": (),
+    "/develop/systems/datasource/list.htm": (),
+    "/develop/dev/models/config/getConfigs.htm": ("systemId", "tempId", "flName"),
+    "/develop/dev/models/config/getConfig.htm": ("systemId", "configId"),
+    "/develop/dev/pages/getPageModuleXml.htm": ("pageId",),
+    "/develop/dev/pages/getPageBaseInfo.htm": ("pageId",),
+})
 
 
 @contextmanager
@@ -71,14 +98,22 @@ def phase(label):
 
 
 @contextmanager
-def request(path):
-    # Login payloads, session tokens, query strings and returned source never enter output.
+def request(path, *, params=None, form=None):
+    # Log only the fields used by approved source reads, never raw query or form data.
     native_page = path in {"/develop/dev/pages/getPageModuleXml.htm", "/develop/dev/pages/getPageBaseInfo.htm", "/develop/dev/models/savePageModuleXml.htm"}
     if _current.get() is None or not (native_page or re.fullmatch(r"/develop/(?:vscode/source/(?:download|upload)/|procedure/admin/|systems/(?:apps|datasource)/|dev/models/config/(?:version/)?)[A-Za-z]+\.htm", path)):
         yield
         return
     started = time.monotonic()
-    emit("发起平台请求 · " + path)
+    fields = _SYNC_REQUEST_FIELDS.get(path)
+    if fields is None:
+        emit("发起平台请求 · " + path)
+    else:
+        method = "GET" if form is None else "POST"
+        sent = (params if form is None else form) or {}
+        details = {field: sent[field] for field in fields if type(sent.get(field)) in (str, int)}
+        encoded = json.dumps(details, ensure_ascii=False, separators=(",", ":"))
+        emit(f"发起平台请求 · {method} {path} · {encoded}")
     try:
         yield
     except Exception as error:

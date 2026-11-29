@@ -90,3 +90,22 @@ test('a tool lookup pending across reset cannot start an old status request',asy
   const pending=api.run('same','status');assert.equal(lookups,1);await api.reset();finish({toolHome:'/old',toolPath:'/runtime'});
   await assert.rejects(pending,error=>error.code==='API_WORKSPACE_SWITCHED');assert.equal(requests,0);
 });
+
+test('development restart stops the main and dedicated API hosts after pending work ends', async t => {
+  const {ToolProcessClient}=require('../src/tool-process-client');
+  const stopped = [];
+  t.mock.method(ToolProcessClient.prototype, 'stop', async function () { stopped.push(this); });
+  const processClient = new ToolProcessClient();
+  const vscode = {workspace:{textDocuments:[]},commands:{registerCommand:()=>({dispose(){}})},window:{showErrorMessage:async()=>{}}};
+  const api = activateApi({vscode, context:{subscriptions:[]}, getTool:async()=>undefined, processClient});
+  t.after(() => api.dispose());
+
+  processClient.active = {kind:'write'};
+  assert.equal(await api.restartToolHosts(), false);
+  assert.deepEqual(stopped, []);
+
+  processClient.active = null;
+  assert.equal(await api.restartToolHosts(), true);
+  assert.equal(new Set(stopped).size, 4);
+  assert.ok(stopped.includes(processClient));
+});

@@ -1,5 +1,6 @@
 """Support logs identify failures without copying request or source content."""
 
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ from unittest.mock import patch
 from urllib.error import URLError
 
 from providers.api import progress
-from providers.api.client import ApiError
+from providers.api.client import ApiClient, ApiError
 from providers.api.download import SourceFile
 from providers.api.store import ApiStore
 from common import persistence
@@ -18,6 +19,34 @@ from test_provider_regressions import WorkspaceCase
 
 
 class ApiProgressTest(unittest.TestCase):
+    def test_sync_request_logs_include_wire_method_and_only_supported_parameters(self):
+        client = ApiClient("https://fixture.invalid/guthon")
+        lines = []
+        modules = "/develop/vscode/source/download/getModulePages.htm"
+        menu = "/develop/vscode/source/download/getModuleTree.htm"
+        configs = "/develop/dev/models/config/getConfigs.htm"
+        login = "/open/remote-login/doLogin.htm"
+        save = "/develop/dev/models/savePageModuleXml.htm"
+        with (progress.output_to(lines.append), progress.operation("projects.test", "pull"),
+              patch.object(client.opener, "open", side_effect=lambda *_args, **_kwargs: BytesIO(b'{"code":0}')) as send):
+            client.request(modules, {"systemId": "S1", "token": "private token"})
+            client.request(menu)
+            client.request(configs, form={"systemId": "S1", "tempId": "", "flName": ""})
+            client.request(login, form={"pwd": "private login"})
+            client.request(save, form={"pageId": "P1", "json": "private source"})
+
+        wire = [call.args[0] for call in send.call_args_list]
+        self.assertEqual([request.get_method() for request in wire], ["GET", "GET", "POST", "POST", "POST"])
+        self.assertEqual(wire[2].data, b"systemId=S1&tempId=&flName=")
+        sent = [line for line in lines if "发起平台请求" in line]
+        self.assertEqual(sent, [
+            f'[谷神 API] 发起平台请求 · GET {modules} · {{"systemId":"S1"}}',
+            f"[谷神 API] 发起平台请求 · GET {menu} · {{}}",
+            f'[谷神 API] 发起平台请求 · POST {configs} · {{"systemId":"S1","tempId":"","flName":""}}',
+            f"[谷神 API] 发起平台请求 · {save}",
+        ])
+        self.assertNotIn("private", "\n".join(lines))
+
     def test_platform_failure_reports_safe_connection_details_and_duration(self):
         lines = []
         endpoint = "/develop/vscode/source/download/getProcedures.htm"

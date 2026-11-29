@@ -81,6 +81,21 @@ def _sync_sources(workspace,config,kind,groups,record_id,datasource_name,datasou
     return {"matched":matched,"changed":changed}
 
 
+def _page_readback_model(content, source_id, alias):
+    from common.database_source_publish import page_publication_model
+    from common.database_workcopy_edit import _page
+
+    model = page_publication_model(_page(content, source_id)[1], page_alias=alias)
+    # Native readback fills these defaults even when the stored dialog button omits them.
+    button = model.get("modalSaveBnt")
+    if isinstance(button, dict):
+        for key in ("isDisDbClick", "isDisabled", "isHide", "isMoreBnt", "pcAndH5"):
+            value = button.get(key)
+            if type(value) in (int, float) and value == 0:
+                del button[key]
+    return model
+
+
 def sync_verified_source(workspace, config, identity, *, base_version, database_version, content,
                          advance_workcopy=False, reviewed_workcopy_hash=None, readback_datasource=None,
                          merged_workcopy=False, platform_differs=False):
@@ -141,11 +156,9 @@ def sync_verified_source(workspace, config, identity, *, base_version, database_
             if row["version_mac"] != database_version:
                 return {"verified": False}
             if is_page:
-                from common.database_source_publish import page_publication_model
-                from common.database_workcopy_edit import _page
                 from common.page_comparison import same_json_value
 
-                actual, expected = (page_publication_model(_page(value, source_id)[1], page_alias=alias)
+                actual, expected = (_page_readback_model(value, source_id, alias)
                                     for value in (source_content, content))
                 if not same_json_value(actual, expected):
                     return {"verified": False}

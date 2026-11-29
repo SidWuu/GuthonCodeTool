@@ -66,9 +66,11 @@ test(`DATABASE ${sourceType} publishes one frozen Workcopy through Nexus, paired
   const readonly = path.join(workspace.readonlyDir, sourcePath);
   const workcopy = path.join(workspace.workcopyDir, sourcePath);
   const baseline = await edit('edit-read');
+  const modalSaveDefaults = {isDisDbClick:0, isDisabled:0, isHide:0, isMoreBnt:0, pcAndH5:0};
   const editPage = (model, value) => {
     if (isService) model.compScript = value;
     else model.buttons[0].name = value;
+    if (merges) model.modalSaveBnt = {name:'Save', ...modalSaveDefaults};
     return JSON.stringify(model);
   };
   const frozen = isPage ? editPage(JSON.parse(baseline.content), '提交候选')
@@ -396,7 +398,11 @@ test(`DATABASE ${sourceType} publishes one frozen Workcopy through Nexus, paired
     if (laterDuringMerge) await edit('edit-save', {sourceHash:(await edit('edit-read')).sourceHash,content:later});
     const dbRowFile = path.join(home, `${sourceId}.json`);
     const dbRow = JSON.parse(fs.readFileSync(dbRowFile,'utf8'));
-    fs.writeFileSync(dbRowFile, JSON.stringify({...dbRow, source_content:platform.content, version_mac:newVersion}));
+    const stored = JSON.parse(platform.content);
+    assert.deepEqual(stored.modalSaveBnt, {name:'Save', ...modalSaveDefaults});
+    stored.modalSaveBnt = {name:'Save'};
+    fs.writeFileSync(dbRowFile, JSON.stringify({...dbRow, source_content:JSON.stringify(stored), version_mac:newVersion}));
+    const priorReadbacks = readbacks;
     await stopBridge();
     await startBridge(true, false);
     choice = 'verify';
@@ -404,6 +410,11 @@ test(`DATABASE ${sourceType} publishes one frozen Workcopy through Nexus, paired
     assert.deepEqual(errors, []);
     assert.match(messages.at(-1), /谷神与本地只读源码均已更新/);
     const {operations:[verified]} = await list();
+    assert.equal(verified.operationId, operation.operationId);
+    assert.equal(verified.state, 'VERIFIED');
+    assert.equal(verified.platformVersion, newVersion);
+    assert.deepEqual(JSON.parse(fs.readFileSync(readonly,'utf8')), stored);
+    assert.deepEqual(await verify(operation.operationId), {ok:true, ...verified});
     if (laterDuringMerge) {
       assert.deepEqual(JSON.parse(fs.readFileSync(workcopy,'utf8')), JSON.parse(later));
       assert.equal(verified.workcopyState, 'CONFLICT');
@@ -413,6 +424,7 @@ test(`DATABASE ${sourceType} publishes one frozen Workcopy through Nexus, paired
       assert.equal(verified.workcopyState, 'CLEAN');
     }
     assert.equal(writes, 1);
+    assert.equal(readbacks, priorReadbacks);
     return;
   }
   if (isPage) {
