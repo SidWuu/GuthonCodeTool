@@ -105,12 +105,12 @@ runtimeVar                   = <toolHome>/<workspaceDirectory>  私有谷神工�
 |---|---|
 | `scripts/common/config_store.py` | 单一配置源、保留旧目录读取，以及预览/确认/备份式配置迁移；不自动迁移真实目录。 |
 | `scripts/providers/api/client.py`、`workspace.py` | API 会话实时核验、只读请求登录恢复、验证码、HTTPS 信任、项目配置、待应用范围及目录名称缓存；后端凭据摘要仅驻留内存。 |
-| `scripts/providers/api/download.py`、`store.py`、`sync.py` | 按范围下载、应用待同步范围、退出范围预检与备份清理、基线与冲突、上传前合并与回读，以及更新时核对已有保存版本的 PAGE。 |
+| `scripts/providers/api/download.py`、`store.py`、`sync.py` | 按范围下载（同一会话最多四个 PAGE 或数据源分组）、应用待同步范围、退出范围预检与备份清理、基线与冲突、上传前合并与回读，以及更新时核对已有保存版本的 PAGE。 |
 | `scripts/providers/api/page_source.py` | 结构化 PAGE 的原生 bean/version 读取、版本绑定的基线复用、本地无损 XML 表示、原生 JSON 保存和独立回读；导出 XML 不作保存输入。 |
 | `scripts/providers/api/cli.py`、`index.py`、`mcp_server.py` | CLI、索引、按精确源码查询页面/函数使用位置、查询时从已索引源码头和元数据派生过程函数签名及受控 MCP 接口。 |
 | `plugins/GuthonNexus/gushen-vscode-completion/src/api/login-store.js` | 按 toolHome、workspaceKey 和平台地址隔离的 API 登录信息本地加密存储；由 Nexus 负责保存和恢复。 |
 | `plugins/GuthonNexus/gushen-vscode-completion/src/api/authentication.js` | 本地加密登录恢复、失败后停止自动尝试、手动登录与当前项目退出；远程平台操作复用单个 ToolHost 的内存会话。 |
-| `scripts/providers/api/progress.py` | 通过 ToolHost 请求进度帧或 CLI stderr 输出平台请求、持久化阶段和状态扫描文件诊断。日志仅保留排查所需的元数据。 |
+| `scripts/providers/api/progress.py` | 通过 ToolHost 请求进度帧或 CLI stderr 输出平台请求、持久化阶段和状态扫描文件诊断。按同步读取接口记录方法、路径和允许记录的实参。 |
 | `scripts/providers/api/module_parameters.py` | 按选中子系统读取模块参数列表并生成单个只读汇总清单；按复合身份加载单条完整 JSON 详情至原有缓存，复用 API 基线、冲突保护和索引。 |
 | `scripts/providers/api/module_parameter_editor.py`、`module_parameter_upload.py` | data JSON 投影、保护字段校验、旧只读描述符升级与文档租约；上传预览绑定、普通签出所有者核验、保存后回读、持久待核对门闩及只读恢复，不自动签入。 |
 | `plugins/GuthonNexus/gushen-vscode-completion/src/api/module-parameter-editor.js` | 模块参数数据编辑、原生差异、本地保存与上传预览确认；共用源码虚拟文件系统的视图/模块参数投影。 |

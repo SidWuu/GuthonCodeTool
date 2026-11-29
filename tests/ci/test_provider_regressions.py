@@ -715,6 +715,64 @@ class DatabaseWorkcopyBaselineTest(WorkspaceCase):
         with closing(legacy_source.connect_index_for_workspace(workspace)) as conn:
             self.assertEqual("unchanged", conn.execute("SELECT state_value FROM gusen_sync_state WHERE state_key='last_success_time'").fetchone()[0])
 
+    def test_verified_page_refresh_equates_only_root_dialog_save_button_defaults(self):
+        from unittest.mock import MagicMock
+
+        workspace = self.register("database")
+        key = workspace["workspaceKey"]
+        source_id = "PG-FIXTURE-DIALOG"
+        old_model = {"pageId": source_id, "pageType": 1, "modalSaveBnt": {"name": "Before"}}
+        row = {"source_table": "page", "source_id": source_id, "fun_id": "", "source_alias_id": source_id,
+               "source_name": "Fixture dialog", "system_id": "SYS-FIXTURE", "version_mac": "v1",
+               "source_content": json.dumps(old_model)}
+        with closing(legacy_source.connect_index_for_workspace(workspace)) as conn, conn:
+            legacy_source.upsert_source(conn, row, workspace["layer"], workspace["scopeId"],
+                                        workspace["projectId"], {}, {}, workspace=workspace)
+        item, = self.tool("legacy-source", key=key, args=["catalog", "--type", "page"])["items"]
+        mirror = workspace["readonlyDir"] / item["sourcePath"]
+        original = mirror.read_bytes()
+        source_model = {**old_model, "modalSaveBnt": {
+            "name": "After", "serviceEvents": {"beforeSaveScript": "#return(true)"},
+        }}
+        flags = ("isDisDbClick", "isDisabled", "isHide", "isMoreBnt", "pcAndH5")
+        native_model = {**source_model, "modalSaveBnt": {**source_model["modalSaveBnt"], **dict.fromkeys(flags, 0)}}
+        identity = {"workspaceKey": key, **{name: row[name] for name in
+                    ("source_table", "source_id", "fun_id", "source_alias_id", "system_id")}}
+        remote = MagicMock()
+        cursor = remote.cursor.return_value.__enter__.return_value
+        cursor.fetchall.return_value = [{**row, "version_mac": "v2", "source_content": json.dumps(source_model)}]
+
+        def refresh(model):
+            return self.tool("legacy-source", key=key, args=["publish-refresh"], payload={
+                "workspaceKey": key, "databaseIdentity": identity, "baseVersion": "v1",
+                "version": "v2", "content": json.dumps(model),
+            })
+
+        with (patch.object(legacy_source, "resolve_datasource", return_value=("fixture", {})),
+              patch.object(legacy_source, "db_connect", return_value=nullcontext(remote)),
+              patch.object(legacy_source, "resolve_system_scope", return_value={"system_ids": ["SYS-FIXTURE"]}),
+              patch.object(legacy_source, "load_model_paths", return_value={})):
+            for value in (1, "0", False, None):
+                with self.subTest(value=value):
+                    modified = deepcopy(native_model)
+                    modified["modalSaveBnt"]["isDisabled"] = value
+                    self.assertFalse(refresh(modified)["verified"])
+            self.assertFalse(refresh({**native_model, "isDisabled": 0})["verified"])
+            self.assertFalse(refresh({**native_model, "modalCancelBnt": {"isDisabled": 0}})["verified"])
+            modified = deepcopy(native_model)
+            modified["modalSaveBnt"]["isProduct"] = 0
+            self.assertFalse(refresh(modified)["verified"])
+            del modified["modalSaveBnt"]["isProduct"]
+            modified["modalSaveBnt"]["serviceEvents"]["beforeSaveScript"] = "#return(false)"
+            self.assertFalse(refresh(modified)["verified"])
+            self.assertEqual(original, mirror.read_bytes())
+            self.assertTrue(refresh(native_model)["verified"])
+
+        self.assertEqual(source_model, json.loads(mirror.read_text(encoding="utf-8")))
+        with closing(legacy_source.connect_index_for_workspace(workspace)) as conn:
+            version, = conn.execute("SELECT version_mac FROM gusen_source_record WHERE source_id=?", (source_id,)).fetchone()
+            self.assertEqual("v2", version)
+
 
 class DatabasePageEditorTest(WorkspaceCase):
     def test_refresh_tracks_semantically_clean_workcopy_and_marks_only_both_sides_changed(self):

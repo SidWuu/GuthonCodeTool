@@ -60,6 +60,7 @@ _DEFAULT_HTTP_TIMEOUT = 120
 _SOURCE_PULL_TIMEOUT = 300
 _UNSPECIFIED_TIMEOUT = object()
 _pulling_source = ContextVar("api_pulling_source", default=False)
+_fixed_source_session = ContextVar("api_fixed_source_session", default=False)
 
 
 @contextmanager
@@ -69,6 +70,16 @@ def source_pull_timeout():
         yield
     finally:
         _pulling_source.reset(token)
+
+
+@contextmanager
+def fixed_source_session():
+    """Keep a download batch on one login while its pagination cursors are active."""
+    token = _fixed_source_session.set(True)
+    try:
+        yield
+    finally:
+        _fixed_source_session.reset(token)
 
 
 class ApiClient:
@@ -133,6 +144,9 @@ class ApiClient:
                 handler.cookiejar.clear()
 
     def request(self, path, params=None, *, form=None, root=None):
+        fixed_session = _fixed_source_session.get()
+        if fixed_session and self.session is None:
+            raise ApiError("API_LOGIN_REQUIRED", "源码下载期间平台登录已失效")
         # Only known reads may recover and repeat after an explicit login-expired response.
         safe_read = path in _READ_ENDPOINTS
         try:
@@ -142,6 +156,7 @@ class ApiClient:
                 error.code != "API_LOGIN_REQUIRED"
                 or not safe_read
                 or root is not None
+                or fixed_session
                 or not self._session_auth
             ):
                 raise
@@ -156,7 +171,7 @@ class ApiClient:
                 raise
 
     def _request_once(self, path, params=None, *, form=None, root=None):
-        with request_progress(path):
+        with request_progress(path, params=params, form=form):
             url = (root or self.root_url) + path
             if params:
                 url += "?" + urlencode(params)

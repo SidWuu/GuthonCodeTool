@@ -8,9 +8,11 @@ function resolveDevelopmentRuntime(root, platform = process.platform) {
   const toolPath = platform === 'win32'
     ? path.join(root, '.venv', 'Scripts', 'python.exe')
     : path.join(root, '.venv', 'bin', 'python');
-  const missing = [toolPath, toolEntry].filter((candidate) => !fs.existsSync(candidate));
+  const versionPath = path.join(root, 'VERSION');
+  const missing = [toolPath, toolEntry, versionPath].filter((candidate) => !fs.existsSync(candidate));
   if (missing.length) throw new Error(`开发目录缺少：${missing.join('、')}`);
-  return { mode: 'source-development', toolEntry, toolPath };
+  const developmentVersion = fs.readFileSync(versionPath, 'utf8').trim();
+  return { mode: 'source-development', toolEntry, toolPath, developmentVersion };
 }
 
 function normalizeExecutionMode(mode) {

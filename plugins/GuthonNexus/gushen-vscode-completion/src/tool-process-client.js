@@ -24,7 +24,7 @@ function requestKind(command, args = []) {
 }
 
 function runtimeKey(tool) {
-  return JSON.stringify([tool.toolPath, tool.toolEntry || '', tool.toolHome, tool.env || {}]);
+  return JSON.stringify([tool.toolPath, tool.toolEntry || '', tool.toolHome, tool.env || {}, tool.developmentVersion || '']);
 }
 
 class ToolProcessClient {
@@ -49,6 +49,10 @@ class ToolProcessClient {
     this.disposed = false;
   }
 
+  get hasPendingRequests() {
+    return Boolean(this.starting || this.active || this.jobs.length || this.readClient?.hasPendingRequests);
+  }
+
   async _start(tool) {
     const key = runtimeKey(tool);
     if (this.child && this.key === key && !this.starting) return;
@@ -58,7 +62,10 @@ class ToolProcessClient {
       error.code = 'TOOLHOST_BUSY';
       throw error;
     }
-    if (this.child) await this.stop();
+    if (this.child) {
+      await this.stop();
+      return this._start(tool);
+    }
     if (tool.mode === 'script') {
       require('./script-runtime').verifyScriptChecksum(tool.toolEntry);
     }

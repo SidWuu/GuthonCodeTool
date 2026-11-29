@@ -47,6 +47,30 @@ test('reuses one ToolHost for consecutive requests and stops it on dispose', asy
   assert.equal(client.child, null);
 });
 
+test('replaces an idle development ToolHost when VERSION changes at the same path', async t => {
+  const children = [];
+  const client = new ToolProcessClient({spawnProcess: () => {
+    const version = children.length ? '0.4.10' : '0.4.9';
+    const host = fakeHost.replace('protocolVersion:1', `protocolVersion:1,version:"${version}"`);
+    const child = spawn(process.execPath, ['-e', host], {stdio:['pipe','pipe','pipe']});
+    children.push(child);
+    return child;
+  }});
+  t.after(() => client.stop());
+  const tool = {toolPath:'/python',toolEntry:'/repo/scripts/guthon_tool.py',toolHome:'/data',developmentVersion:'0.4.9'};
+  await client.request(tool, 'api', ['index'], 'products.demo');
+  assert.equal(client.backendVersion, '0.4.9');
+
+  const updated = {...tool, developmentVersion:'0.4.10'};
+  await Promise.all([
+    client.request(updated, 'api', ['index'], 'products.demo'),
+    client.request(updated, 'api', ['catalog'], 'products.demo'),
+  ]);
+  assert.equal(children.length, 2);
+  assert.equal(children[0].exitCode, 0);
+  assert.equal(client.backendVersion, '0.4.10');
+});
+
 test('runtime switches cannot kill in-flight writes and workspace changes keep their captured identities', async () => {
   const host=`const readline=require('node:readline');process.stdout.write(JSON.stringify({type:'ready',protocolVersion:1})+'\\n');
     readline.createInterface({input:process.stdin}).on('line',line=>{const r=JSON.parse(line);

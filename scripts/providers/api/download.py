@@ -1,12 +1,17 @@
 """Official API source decoding, pagination and exact object retrieval."""
 
 from __future__ import annotations
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextvars import copy_context
 from dataclasses import dataclass
+from functools import partial
 import hashlib
+from itertools import islice
 import json
 from pathlib import PurePosixPath
 from common.operation_control import checkpoint
-from .client import ApiError
+from .client import ApiError, fixed_source_session
+from .progress import emit
 
 BASE = "/develop/vscode/source/download/"
 
@@ -292,9 +297,48 @@ def project_files(client, kinds=None):
     return list(files.values())
 
 
-def download(client, config, *, on_project=None, page_store=None):
+def _download_pages(client, system_id, page_store):
     from .page_source import from_bulk
 
+    pages = paged(client, BASE + "getModulePages.htm", {"systemId": system_id})
+    return [from_bulk(file, page_store) for page in pages for file in page_files(page, system_id)]
+
+
+def _download_data_source(client, data_source_id):
+    files = []
+    for proc in paged(client, BASE + "getProcedures.htm", {"dataSourceId": data_source_id}):
+        required(proc, ("subPath", "procedureId"))
+        if str(proc.get("dataSourceId", data_source_id)) != data_source_id:
+            raise ApiError("API_IDENTITY_MISMATCH", "过程包数据源不匹配")
+        for fun in records(proc.get("funs")):
+            files.extend(function_files(fun, data_source_id, proc["subPath"], proc["procedureId"]))
+    for kind, endpoint in [("table", "getTables.htm"), ("view", "getViews.htm")]:
+        for obj in records(client.request(BASE + endpoint, {"dataSourceId": data_source_id})):
+            files.extend(object_files(obj, kind, data_source_id))
+    return files
+
+
+def _download_source_groups(groups):
+    """Run up to four independent groups and assemble results in scope order."""
+    results = [[] for _ in groups]
+    remaining = iter(enumerate(groups))
+    pending = {}
+    slots = 4
+    with fixed_source_session(), ThreadPoolExecutor(max_workers=slots) as pool:
+        while True:
+            for position, group in islice(remaining, slots):
+                checkpoint()
+                pending[pool.submit(copy_context().run, group)] = position
+            if not pending:
+                break
+            completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in sorted(completed, key=pending.__getitem__):
+                results[pending.pop(future)] = future.result()
+            slots = len(completed)
+    return results
+
+
+def download(client, config, *, on_project=None, page_store=None):
     client.ensure_login()
     systems = records(client.request("/develop/systems/apps/developSystemList.htm"))
     by_id = {str(x["systemId"]): x for x in systems if x.get("systemId") is not None}
@@ -319,25 +363,24 @@ def download(client, config, *, on_project=None, page_store=None):
         raise ApiError("API_SCOPE_INVALID", "配置的数据源不在当前平台项目中")
     if on_project:
         on_project(systems, available)
-    files = []
-    for sid in selected:
-        for page in paged(client, BASE + "getModulePages.htm", {"systemId": sid}):
-            files.extend(from_bulk(file, page_store) for file in page_files(page, sid))
+    ordered_data_sources = sorted(data_sources)
+    groups = [partial(_download_pages, client, sid, page_store) for sid in selected]
+    groups.extend(partial(_download_data_source, client, ds) for ds in ordered_data_sources)
+    try:
+        downloaded = _download_source_groups(groups)
+    except ApiError as error:
+        if error.code != "API_LOGIN_REQUIRED":
+            raise
+        # The workers have stopped. A renewed session must start from the first page.
+        emit("平台登录已失效 · 恢复会话后重新下载源码分组")
+        client.ensure_login()
+        downloaded = _download_source_groups(groups)
+    files = [file for group in downloaded[:len(selected)] for file in group]
     for script in records(client.request(BASE + "getSystemScripts.htm")):
         if str(script.get("systemId")) in selected:
             files.extend(script_files(script))
-    for ds in sorted(data_sources):
-        for proc in paged(client, BASE + "getProcedures.htm", {"dataSourceId": ds}):
-            required(proc, ("subPath", "procedureId"))
-            if str(proc.get("dataSourceId", ds)) != ds:
-                raise ApiError("API_IDENTITY_MISMATCH", "过程包数据源不匹配")
-            for fun in records(proc.get("funs")):
-                files.extend(
-                    function_files(fun, ds, proc["subPath"], proc["procedureId"])
-                )
-        for kind, endpoint in [("table", "getTables.htm"), ("view", "getViews.htm")]:
-            for obj in records(client.request(BASE + endpoint, {"dataSourceId": ds})):
-                files.extend(object_files(obj, kind, ds))
+    for group in downloaded[len(selected):]:
+        files.extend(group)
     from .module_parameters import download_parameters
     files.extend(download_parameters(client, [by_id[sid] for sid in selected]))
     if config.get("includeProjectFiles", True):
@@ -347,7 +390,7 @@ def download(client, config, *, on_project=None, page_store=None):
         raise ApiError("API_IDENTITY_AMBIGUOUS", "下载对象映射到重复文件")
     return files, {
         "systemIds": selected,
-        "dataSourceIds": sorted(data_sources),
+        "dataSourceIds": ordered_data_sources,
         "dataSourceScope": "shared-datasource",
     }
 

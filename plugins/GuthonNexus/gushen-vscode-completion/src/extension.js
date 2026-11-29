@@ -941,7 +941,9 @@ function activate(context) {
       if (mode !== 'source-development') {
         return vscode.window.showInformationMessage('此命令仅用于开发模式');
       }
-      await processClient.stop();
+      if (!await apiServices.restartToolHosts()) {
+        return vscode.window.showInformationMessage('开发 ToolHost 仍在处理请求，请完成后重试');
+      }
       if (bridge.isRunning()) {
         const currentTool = configuredToolFromSettings();
         if (currentTool) await bridge.restart(currentTool);

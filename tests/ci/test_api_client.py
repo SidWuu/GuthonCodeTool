@@ -2,17 +2,99 @@
 
 from io import BytesIO
 import json
+from threading import Barrier
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qsl, urlsplit
 
 from providers.api import native_page
 from providers.api.client import ApiClient, ApiError, source_pull_timeout
-from providers.api.download import BASE
+from providers.api.download import BASE, download
 from test_api_pull import PullPlatform
 from test_provider_regressions import WorkspaceCase
 
 
 class ApiRequestTimeoutTest(WorkspaceCase):
+    def test_download_overlaps_four_independent_continuations_and_preserves_scope_order(self):
+        for identities in (("S1", "S2", "S3", "S4"), ("S1", "S2", "S3", "D1")):
+            with self.subTest(identities=identities):
+                systems = [identity for identity in identities if identity.startswith("S")]
+                continuations = Barrier(len(identities), timeout=3)
+                opener = Mock()
+                client = ApiClient("https://fixture.invalid", opener=opener)
+                client.session = {}
+
+                def page(sid, number):
+                    return {"systemId": sid, "pageId": f"P{number}", "pageSubId": "aa",
+                            "pageType": 0, "fileName": "module.gss", "xml": f"source {sid} {number}"}
+
+                def package(number):
+                    return {"dataSourceId": "D1", "procedureId": "PK", "subPath": "fixture",
+                            "funs": [{"funId": f"F{number}", "funScript": f"source {number}"}]}
+
+                def open_source(request, *, timeout):
+                    url = urlsplit(request.full_url)
+                    endpoint = url.path.rsplit("/", 1)[-1]
+                    params = dict(parse_qsl(url.query))
+                    if endpoint == "developSystemList.htm":
+                        data = [{"systemId": sid, "dataSourceId": "D1"} for sid in systems]
+                    elif endpoint == "list.htm":
+                        data = [{"dataSourceId": "D1"}]
+                    elif endpoint == "getModulePages.htm":
+                        sid = params["systemId"]
+                        data = {"list": [page(sid, 1)], "guid": sid}
+                    elif endpoint == "getProcedures.htm":
+                        data = {"list": [package(1)], "guid": "D1"}
+                    elif endpoint == "getNextPage.htm":
+                        identity = params["guid"]
+                        if identity in identities:
+                            continuations.wait()
+                        data = [package(2)] if identity == "D1" else [page(identity, 2)]
+                    else:
+                        self.assertIn(endpoint, {"getTables.htm", "getViews.htm", "getSystemScripts.htm", "getConfigs.htm"})
+                        data = []
+                    return BytesIO(json.dumps({"code": 0, "data": data}).encode())
+
+                opener.open.side_effect = open_source
+                files, scope = download(client, {"systemIds": systems, "dataSourceIds": [],
+                                                  "allSystems": False, "includeProjectFiles": False})
+                self.assertEqual(scope["dataSourceIds"], ["D1"])
+                self.assertEqual([(file.metadata["systemId"], file.metadata["pageId"]) for file in files if file.kind == "page"],
+                                 [(sid, page_id) for sid in systems for page_id in ("P1", "P2")])
+                self.assertEqual([file.metadata["funId"] for file in files if file.kind == "procedure"], ["F1", "F2"])
+
+    def test_expiry_restarts_download_from_first_pages_after_session_recovery(self):
+        platform = PullPlatform()
+        opener = Mock()
+        client = ApiClient(platform.root_url, opener=opener)
+        client.session = {"generation": 1}
+        client._session_auth = ("fixture", "fixture")
+        procedure_requests = []
+
+        def open_source(request, *, timeout):
+            url = urlsplit(request.full_url)
+            endpoint = url.path.removeprefix(urlsplit(platform.root_url).path)
+            params = dict(parse_qsl(url.query)) or None
+            form = dict(parse_qsl(request.data.decode(), keep_blank_values=True)) if request.data else None
+            if endpoint in {BASE + "getProcedures.htm", BASE + "getNextPage.htm"}:
+                generation = client.session["generation"]
+                procedure_requests.append((generation, endpoint))
+                if generation == 1 and endpoint.endswith("getNextPage.htm"):
+                    return BytesIO(b'{"code":2}')
+            data = platform.request(endpoint, params, form=form)
+            return BytesIO(json.dumps({"code": 0, "data": data}).encode())
+
+        def renew(*_credentials):
+            client.session = {"generation": 2}
+
+        opener.open.side_effect = open_source
+        with patch.object(client, "_authenticate", side_effect=renew) as authenticate:
+            files, _ = download(client, {"systemIds": ["S1"], "dataSourceIds": [],
+                                         "allSystems": False, "includeProjectFiles": False})
+        authenticate.assert_called_once_with("fixture", "fixture")
+        self.assertEqual(procedure_requests, [(generation, BASE + endpoint) for generation in (1, 2)
+                                             for endpoint in ("getProcedures.htm", "getNextPage.htm")])
+        self.assertEqual([file.metadata["funId"] for file in files if file.kind == "procedure"], ["first", "second"])
+
     def test_pull_and_refresh_allow_slow_platform_responses(self):
         workspace = self.register("api")
         key = workspace["workspaceKey"]
