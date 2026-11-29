@@ -725,7 +725,7 @@ def _pull_index_plan(workspace, conn):
 
 def reconcile_pull(workspace):
     """Reuse an index only after verifying the full current checkout against it."""
-    with file_lock(Path(workspace["contextDir"]) / "api" / "index.lock"):
+    with ApiStore(workspace).for_index() as store, file_lock(store.directory / "index.lock"):
         plan = None
         if health(workspace)["ready"]:
             try:
@@ -750,14 +750,13 @@ def rebuild(workspace):
     dest = Path(workspace["indexPath"])
     dest.parent.mkdir(parents=True, exist_ok=True)
     generation = uuid.uuid4().hex
-    with file_lock(Path(workspace["contextDir"]) / "api" / "index.lock"):
+    with ApiStore(workspace).for_index() as store, file_lock(store.directory / "index.lock"):
         fd, tmp_name = tempfile.mkstemp(
             prefix=".api-index-", suffix=".db", dir=dest.parent
         )
         os.close(fd)
         tmp = Path(tmp_name)
         try:
-            store = ApiStore(workspace)
             scope_fingerprint = _scope_fingerprint(workspace)
             bill_fingerprint = _bill_routes_fingerprint(workspace)
             catalog_fingerprint = _pull_catalog_fingerprint(workspace)
@@ -822,8 +821,7 @@ def update(workspace, paths=None, *, repair_partial=False):
         if upgrade:
             return rebuild(workspace)
     generation = uuid.uuid4().hex
-    with file_lock(Path(workspace["contextDir"]) / "api" / "index.lock"):
-        store = ApiStore(workspace)
+    with ApiStore(workspace).for_index() as store, file_lock(store.directory / "index.lock"):
         scope_fingerprint = _scope_fingerprint(workspace)
         if repair_partial:
             status = health(workspace)

@@ -70,6 +70,7 @@ def enable_editing(workspace, path):
     """Upgrade the previous read-only phase's local descriptor, never its contents."""
     store = ApiStore(workspace)
     with file_lock(store.directory / "source.lock"):
+        store.recover_publication()
         item = store.read(path)
         if item["metadata"].get("sourceType") != SOURCE_TYPE:
             raise ApiError("API_MODULE_REQUIRED", "请选择模块参数")

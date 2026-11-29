@@ -9,6 +9,23 @@ permissions:
   contents: read
 
 jobs:
+  windows-api-baseline:
+    name: Windows API baseline
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Verify migration, locking, and source recovery on Windows
+        env:
+          PYTHONPATH: scripts
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -m unittest discover -s tests/ci -p test_api_baseline_storage.py -v
+
   regression:
     name: Regression gate
     runs-on: ubuntu-latest
