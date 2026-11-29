@@ -1,4 +1,4 @@
-"""Checks for the release-dispatched Gitee mirror's write boundary."""
+"""Check workflow routing, attachment verification and quota recovery."""
 
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
@@ -26,6 +26,7 @@ class GiteeMirrorWorkflowTest(unittest.TestCase):
         self.notes = root / "notes.md"
         self.client = self.enterContext(patch.object(sync, "GiteeClient"))
         self.mirror = self.enterContext(patch.object(sync, "mirror"))
+        self.verify_mirror = self.enterContext(patch.object(sync, "verify_mirror"))
         self.enterContext(patch.object(sync, "verify_assets", return_value={"fixture": "hash"}))
         self.enterContext(patch.object(sync, "load_token", return_value="fixture"))
         self.enterContext(patch.object(sync, "mirror_lock", return_value=nullcontext()))
@@ -56,6 +57,7 @@ class GiteeMirrorWorkflowTest(unittest.TestCase):
     def test_automated_sync_passes_the_existing_retention_rule(self):
         self.assertEqual(self.run_workflow_step("Sync signed release to Gitee", self.source_sha), 0)
         self.mirror.assert_called_once()
+        self.verify_mirror.assert_not_called()
         with patch.object(sync, "prune_attachments") as prune:
             self.mirror.call_args.kwargs["quota_cleanup"](1234)
         prune.assert_called_once_with(self.client.return_value, sync.GITHUB_MIRROR_SOURCE, "v1.2.3", bytes_needed=1234)
@@ -70,13 +72,14 @@ class GiteeMirrorWorkflowTest(unittest.TestCase):
         self.assertIn("GitHub 发行来源与触发镜像的提交不一致", self.errors.getvalue())
         self.client.assert_not_called()
         self.mirror.assert_not_called()
+        self.verify_mirror.assert_not_called()
 
     def test_readback_uses_the_same_source_without_a_write_token(self):
         self.assertEqual(self.run_workflow_step("Read back and verify all Gitee assets", self.source_sha), 0)
         self.client.assert_called_once()
         self.assertEqual(self.client.call_args.args[2], "")
-        self.assertTrue(self.mirror.call_args.kwargs["verify_only"])
-        self.assertIsNone(self.mirror.call_args.kwargs["quota_cleanup"])
+        self.verify_mirror.assert_called_once()
+        self.mirror.assert_not_called()
 
     def test_verify_only_dispatch_skips_the_write_step(self):
         inputs = self.workflow["on"]["workflow_dispatch"]["inputs"]
@@ -86,7 +89,7 @@ class GiteeMirrorWorkflowTest(unittest.TestCase):
         writer = next(step for step in steps if step.get("name") == "Sync signed release to Gitee")
         reader = next(step for step in steps if step.get("name") == "Read back and verify all Gitee assets")
         self.assertEqual(writer["if"], "${{ !inputs.verify_only }}")
-        self.assertNotIn("if", reader)
+        self.assertEqual(reader["if"], "${{ inputs.verify_only }}")
         self.assertNotIn("env", reader)
 
 
@@ -105,17 +108,19 @@ class GiteeQuotaRetryTest(unittest.TestCase):
                 cleanup = Mock()
                 empty = {"id": 123, "body": "Fixture notes", "assets": []}
                 complete = {**empty, "assets": [{"name": file.name}]}
-                client.release.side_effect = [empty, empty] + ([complete, complete] if saved else [empty, empty])
+                present = {file.name: {"id": 10, "size": file.stat().st_size}}
+                client.release.side_effect = [empty, complete] if saved else [empty]
+                client.attachments.side_effect = [{}, present, present] if saved else [{}, {}, {}]
                 client.json_request.side_effect = sync.TransferError("curl 28, HTTP 100")
-                client.download_hash.return_value = digest
 
                 expected = nullcontext() if saved else self.assertRaisesRegex(sync.MirrorError, "重新运行可补齐")
                 with expected:
                     sync.mirror(client, "v1.2.3", root, {file.name: digest}, "Fixture notes", quota_cleanup=cleanup)
 
                 calls = [call[0] for call in client.method_calls]
-                after_recheck = ["download_hash", "release"] if saved else ["json_request", "release"]
-                self.assertEqual(calls, ["release", "release", "json_request", "release", *after_recheck])
+                after_recheck = ["release", "attachments"] if saved else ["json_request", "attachments"]
+                self.assertEqual(calls, ["release", "attachments", "json_request", "attachments", *after_recheck])
+                client.download_hash.assert_not_called()
                 cleanup.assert_not_called()
 
     def test_quota_after_timeout_recovers_only_if_the_attachment_is_still_missing(self):
@@ -132,14 +137,16 @@ class GiteeQuotaRetryTest(unittest.TestCase):
                 cleanup = Mock()
                 empty = {"id": 123, "body": "Fixture notes", "assets": []}
                 complete = {**empty, "assets": [{"name": file.name}]}
+                present = {file.name: {"id": 10, "size": file.stat().st_size}}
                 results = iter([sync.TransferError("timeout"), sync.AttachmentQuotaError("quota"), None])
                 client.release.return_value = empty
-                client.download_hash.return_value = digest
+                client.attachments.return_value = {}
 
                 def upload(*args, **kwargs):
                     result = next(results)
                     if result is None or isinstance(result, sync.AttachmentQuotaError) and arrived_after_timeout:
                         client.release.return_value = complete
+                        client.attachments.return_value = present
                     if result is not None:
                         raise result
 
@@ -147,14 +154,119 @@ class GiteeQuotaRetryTest(unittest.TestCase):
                 sync.mirror(client, "v1.2.3", root, {file.name: digest}, "Fixture notes", quota_cleanup=cleanup)
 
                 call_names = [call[0] for call in client.method_calls]
-                self.assertEqual(call_names[:5], ["release", "release", "json_request", "release", "json_request"])
-                client.download_hash.assert_called_once_with(complete["assets"][0], file)
+                self.assertEqual(call_names[:5], ["release", "attachments", "json_request", "attachments", "json_request"])
+                client.download_hash.assert_not_called()
                 if arrived_after_timeout:
                     self.assertEqual(client.json_request.call_count, 2)
                     cleanup.assert_not_called()
                 else:
                     self.assertEqual(client.json_request.call_count, 3)
                     cleanup.assert_called_once_with(file.stat().st_size)
+
+
+class GiteeReadbackTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.file = self.root / "guthon-testing.zip"
+        self.file.write_bytes(b"fixture")
+        self.digest = sync.file_hash(self.file)
+        self.asset = {"name": self.file.name}
+        self.release = {"id": 123, "body": "Fixture notes", "assets": [self.asset]}
+        self.client = Mock()
+        self.client.release.return_value = self.release
+        self.enterContext(redirect_stdout(StringIO()))
+
+    def test_regular_sync_checks_sizes_and_rejects_conflicts_without_downloading(self):
+        size = self.file.stat().st_size
+        for initial_size, final_size in ((size, size), (size + 1, size), (size, size + 1)):
+            with self.subTest(initial_size=initial_size, final_size=final_size):
+                self.client.attachments.side_effect = [{self.file.name: {"size": item}} for item in (initial_size, final_size)]
+                expectation = (nullcontext() if initial_size == final_size else
+                               self.assertRaisesRegex(sync.MirrorError, "大小"))
+                with expectation:
+                    sync.mirror(self.client, "v1.2.3", self.root, {self.file.name: self.digest}, "Fixture notes")
+        self.client.download_hash.assert_not_called()
+        self.client.json_request.assert_not_called()
+        self.client.delete_attachment.assert_not_called()
+
+    def test_verify_only_downloads_and_checks_sha256_without_writing(self):
+        self.client.download_hash.return_value = self.digest
+        sync.verify_mirror(self.client, "v1.2.3", self.root, {self.file.name: self.digest}, "Fixture notes")
+        self.client.download_hash.assert_called_once_with(self.asset, self.file)
+
+        self.client.download_hash.return_value = "0" * 64
+        with self.assertRaisesRegex(sync.MirrorError, "SHA-256"):
+            sync.verify_mirror(self.client, "v1.2.3", self.root, {self.file.name: self.digest}, "Fixture notes")
+        self.client.attachments.assert_not_called()
+        self.client.json_request.assert_not_called()
+        self.client.delete_attachment.assert_not_called()
+
+    def test_same_version_source_change_checks_only_the_signed_checksum_list_before_updating_notes(self):
+        checksum = self.root / "GuthonCodeTool-checksums.txt"
+        checksum.write_bytes(b"fixture signed checksums")
+        checksum_asset = {"name": checksum.name}
+        hashes = {self.file.name: self.digest, checksum.name: sync.file_hash(checksum)}
+        old_notes = "Old build\n\n<!-- guthon-release-source: " + "1" * 40 + " -->"
+        new_notes = "New build\n\n<!-- guthon-release-source: " + "2" * 40 + " -->"
+        previous = {**self.release, "body": old_notes, "assets": [self.asset, checksum_asset]}
+        updated = {**previous, "body": new_notes}
+        sizes = {name: {"size": (self.root / name).stat().st_size} for name in hashes}
+        for matches in (False, True):
+            with self.subTest(matches=matches):
+                client = Mock()
+                client.release.side_effect = [previous, updated, updated]
+                client.attachments.return_value = sizes
+                client.download_hash.return_value = hashes[checksum.name] if matches else "0" * 64
+                expectation = nullcontext() if matches else self.assertRaisesRegex(sync.MirrorError, "校验清单")
+                with expectation:
+                    sync.mirror(client, "v1.2.3", self.root, hashes, new_notes)
+                client.download_hash.assert_called_once_with(checksum_asset, checksum)
+                if matches:
+                    self.assertEqual(client.json_request.call_args.kwargs["method"], "PATCH")
+                    self.assertEqual(client.json_request.call_count, 1)
+                else:
+                    client.json_request.assert_not_called()
+
+
+class GiteeQuotaCleanupTest(unittest.TestCase):
+    def test_quota_cleanup_keeps_recent_releases_and_requires_github_backup_metadata(self):
+        self.enterContext(redirect_stdout(StringIO()))
+        name = "guthon-testing.zip"
+        oldest_tag, target_tag = "v1.2.0", "v1.2.4"
+        base_url = f"https://gitee.com/{sync.GITEE_MIRROR_TARGET}/releases/download"
+        releases = [
+            {"tag_name": tag, "id": index + 10, "body": "Fixture notes", "prerelease": False,
+             "assets": [{"name": asset_name, "browser_download_url": f"{base_url}/{tag}/{asset_name}"}
+                        for asset_name in names]}
+            for index, (tag, names) in enumerate(((oldest_tag, [name]), ("v1.2.1", [name]),
+                                                  ("v1.2.2", sync.INSTALLER_ASSETS),
+                                                  ("v1.2.3", sync.INSTALLER_ASSETS), (target_tag, [name])))
+        ]
+        oldest = releases[0]
+        attachment = {name: {"name": name, "id": 101, "size": 200}}
+        tags = {release["tag_name"]: str(release["id"]) for release in releases}
+        for backup_size in (200, 199):
+            with self.subTest(backup_size=backup_size):
+                client = Mock(spec=sync.GiteeClient, repository=sync.GITEE_MIRROR_TARGET)
+                client.list_releases.return_value = reversed(releases)
+                client.release.side_effect = [oldest, {**oldest, "assets": []}]
+                client.attachments.side_effect = [attachment, attachment, {}]
+                github_release = {"tag_name": oldest_tag, "draft": False, "prerelease": False,
+                                  "assets": [{"name": name, "size": backup_size, "digest": "sha256:" + "1" * 64}]}
+                with (patch.object(sync, "run_command", return_value=json.dumps(github_release)) as command,
+                      patch.object(sync, "gitee_tags", return_value=tags) as read_tags):
+                    expectation = (nullcontext() if backup_size == 200 else
+                                   self.assertRaisesRegex(sync.MirrorError, "缺少可核验的附件备份"))
+                    with expectation:
+                        sync.prune_attachments(client, sync.GITHUB_MIRROR_SOURCE, target_tag, bytes_needed=200)
+                command.assert_called_once_with(["gh", "api", f"repos/{sync.GITHUB_MIRROR_SOURCE}/releases/tags/{oldest_tag}"])
+                client.transfer.assert_not_called()
+                client.download_hash.assert_not_called()
+                if backup_size == 200:
+                    client.delete_attachment.assert_called_once_with(oldest["id"], 101)
+                    self.assertEqual(read_tags.call_count, 2)
+                else:
+                    client.delete_attachment.assert_not_called()
 
 
 class GiteeTransferTest(unittest.TestCase):
