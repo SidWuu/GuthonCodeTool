@@ -141,6 +141,40 @@ def record_cli_file_versions(workspace, source_id, target, expected):
     return "Workcopy 已写入，保存回执未完成，请回读原文件并核对回执目录权限：" + " / ".join(errors)
 
 
+def _revert_workcopy(workspace, row, source_path, source, target, action, review_id):
+    with hub.index_connection(workspace, action="workcopy-revert-target") as conn:
+        indexed = conn.execute("SELECT * FROM gusen_source_record WHERE record_id=?", (row["record_id"],)).fetchone()
+    if indexed != row or source.resolve() != source or not source.is_file():
+        raise ValueError("同步镜像已变化或不可用，请重新核对")
+    if not target.is_file():
+        raise ValueError("工作副本已不存在，请刷新源代码管理")
+    mirror, current = _bytes(source), _bytes(target)
+    if row["source_table"] == "page":
+        _page(decode_source(mirror)[0], row["source_id"])
+    if same_workcopy_source(row, mirror, current):
+        raise ValueError("工作副本已与同步镜像一致，请刷新源代码管理")
+    mirror_hash, current_hash = _digest(mirror), _digest(current)
+    reviewed = _digest(json.dumps([str(workspace["root"]), source_identity(workspace, row), source_path, row["version_mac"],
+                                   row["change_key"], mirror_hash, current_hash], sort_keys=True).encode())
+    result = {"workspaceKey": workspace["workspaceKey"], "sourceId": row["source_id"],
+              "sourcePath": source_path, "reviewId": reviewed}
+    if action == "revert-preview":
+        return result
+    if review_id != reviewed or _bytes(source) != mirror or _bytes(target) != current:
+        raise ValueError("同步镜像或工作副本已变化，请重新审阅后退回")
+    atomic_bytes(target, mirror)
+    if _bytes(target) != mirror:
+        raise ValueError("退回后的工作副本回读不一致，请核对磁盘与当前差异")
+    try:
+        workcopy_baseline(workspace, row, source_path, mirror_hash, capture=mirror, candidate_hash=mirror_hash)
+    except (OSError, ValueError) as error:
+        result["receiptWarning"] = f"Workcopy 已恢复，编辑基线记录更新失败：{error}"
+    warning = record_cli_file_versions(workspace, row["source_id"], target, {target: mirror_hash})
+    if warning:
+        result["receiptWarning"] = "\n".join(filter(None, (result.get("receiptWarning"), warning)))
+    return {**result, "restored": True, "sourceHash": mirror_hash}
+
+
 def run(workspace, config, action, payload, *, include_write_artifacts=False, rebind_index_record=False,
         record_cli_save=False):
     if not isinstance(payload, dict):
@@ -196,11 +230,17 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
     if materialize and (not is_page or design or not pointer or action not in {"edit-read", "edit-preview", "edit-save"}):
         raise ValueError("请选择一个 DATABASE PAGE 项目层继承事件")
     reviewing_publish = action in {"publish-preview", "publish-confirm"}
-    source_lock = hub.file_lock(workspace["contextDir"] / ".source-write.lock") if saving or reviewing_publish else nullcontext()
-    copy_lock = hub.file_lock(workspace["contextDir"] / ".workcopy.lock") if saving or reviewing_publish else nullcontext()
+    reverting = action in {"revert-preview", "revert-confirm"}
+    lock_version = saving or reviewing_publish or reverting
+    source_lock = hub.file_lock(workspace["contextDir"] / ".source-write.lock") if lock_version else nullcontext()
+    copy_lock = hub.file_lock(workspace["contextDir"] / ".workcopy.lock") if lock_version else nullcontext()
     with source_lock, copy_lock:
         if target.resolve() != target:
             raise ValueError("工作副本路径包含符号链接")
+        if reverting:
+            if indexed != source:
+                raise ValueError("同步镜像路径包含符号链接")
+            return _revert_workcopy(workspace, row, source_path, source, target, action, payload.get("reviewId"))
         existing = target.is_file()
         if target.exists() and not existing:
             raise ValueError("工作副本目标不是文件")
@@ -310,7 +350,8 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                     else:
                         merge.update(state="READY", content=merged)
             return {**result, "reviewId": review_id, "databaseIdentity": identity,
-                    "workspaceBinding": binding, "pageOrigins": origins, "databaseBaseVersion": baseline["sourceVersion"],
+                    "workspaceBinding": binding, "pageOrigins": origins,
+                    "uploadOrigin": workspace["sourceUpload"]["origin"], "databaseBaseVersion": baseline["sourceVersion"],
                     "baseContent": baseline_text, "content": text, "compareMirror": compare_mirror,
                     **({"merge": merge} if merge else {}),
                     **({"pageType": page_type} if is_page else {})}

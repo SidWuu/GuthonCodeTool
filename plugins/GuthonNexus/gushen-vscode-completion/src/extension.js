@@ -600,9 +600,12 @@ function activate(context) {
     getWorkspaces: allWorkspaces, getSelected: () => selection.current(), runTool, getOutput: toolOutput,
     databaseBridgeRequest: (home, route, payload) => bridge.request(home, route, payload),
     databasePublicationRequest: (home, route, payload) => bridge.request(home, route, payload),
-    databasePublicationMode: async home => {
+    databasePublicationMode: async (home, workspaceKey) => {
       if (!home || !bridge.isRunning()) return 'bridge-stopped';
-      try { return (await bridge.request(home, '/databaseProcedureCapabilities')).mode === 'manual' ? 'manual' : 'closed'; }
+      try {
+        const query = new URLSearchParams({workspaceKey});
+        return (await bridge.request(home, `/databaseProcedureCapabilities?${query}`)).mode === 'manual' ? 'manual' : 'closed';
+      }
       catch { return 'bridge-unreachable'; }
     },
     refreshProjects: async () => { workspaceRegistry.invalidate(); await refreshApiWorkspaces(); },
@@ -769,6 +772,10 @@ function activate(context) {
     if (action === 'platform-save' && value?.guthonWorkingCopyIds === undefined) return service.action(workspace, 'upload');
     return service.review(workspace, action, { workingCopyIds: value?.guthonWorkingCopyIds, scopeLabel: value?.guthonLabel });
   });
+  const databaseScmAction = action => async (...args) => {
+    try { return await loadLegacyProjects().databaseScmAction(action, args); }
+    catch (error) { return vscode.window.showErrorMessage(`谷神 DATABASE：${error.message}`); }
+  };
   const toolCommands = [
     vscode.commands.registerCommand('gushenCompletion.openSvnDocument', async target => {
       try {
@@ -803,6 +810,10 @@ function activate(context) {
       try { return await loadLegacyProjects().openWorkcopy(item,true); }
       catch (error) { return vscode.window.showErrorMessage(error.message); }
     }),
+    vscode.commands.registerCommand('gushenCompletion.refreshDatabaseScm', databaseScmAction('refresh')),
+    vscode.commands.registerCommand('gushenCompletion.showDatabaseScmDiff', databaseScmAction('diff')),
+    vscode.commands.registerCommand('gushenCompletion.uploadDatabaseScm', databaseScmAction('upload')),
+    vscode.commands.registerCommand('gushenCompletion.revertDatabaseScm', databaseScmAction('revert')),
     vscode.commands.registerCommand('gushenCompletion.showDatabaseProcedureCallers', async item => {
       try { return await loadLegacyProjects().databaseCallers(item); }
       catch (error) { return vscode.window.showErrorMessage(error.message); }
@@ -852,6 +863,28 @@ function activate(context) {
     vscode.commands.registerCommand('gushenCompletion.projectMenuOpenCheckout',projectMenu('openApiCheckout')),
     vscode.commands.registerCommand('gushenCompletion.projectMenuSourceConnection',sourceMenuAction('connection','configureApiSource')),
     vscode.commands.registerCommand('gushenCompletion.projectMenuSourceScope',sourceMenuAction('scope','selectApiSystems')),
+    vscode.commands.registerCommand('gushenCompletion.configureSourceUpload', async () => {
+      try {
+        const tool = configuredToolFromSettings();
+        const workspace = await selection.current();
+        if (!tool || !workspace) throw new Error('请先选择当前项目');
+        const assertScope = async () => {
+          const current = await selection.current();
+          if (configuredToolFromSettings()?.toolHome !== tool.toolHome || current?.workspaceKey !== workspace.workspaceKey
+              || current.root !== workspace.root || current.sourceMode !== workspace.sourceMode) {
+            throw new Error('当前项目已切换，请重新打开上传开关');
+          }
+        };
+        await assertScope();
+        const { configureSourceUpload } = require('./workspace-source-upload');
+        const client = new ToolJsonClient({ getTool: () => tool, processClient });
+        if (!await configureSourceUpload({ vscode, workspace, assertScope,
+            request: payload => client.run(workspace.workspaceKey, 'workspace-source-settings', [], payload) })) return;
+        refreshToolData();
+        await refreshApiWorkspaces();
+        return vscode.window.showInformationMessage(`${workspace.displayName} · 源码上传设置已保存`);
+      } catch (error) { return vscode.window.showErrorMessage(`源码上传设置失败：${error.message}`); }
+    }),
     vscode.commands.registerCommand('gushenCompletion.projectMenuConfigureDatabaseDiagnosis',projectMenu('configureDatabaseDiagnosis')),
     vscode.commands.registerCommand('gushenCompletion.projectMenuReferenceSettings',projectMenu('configureReferenceAssets')),
     vscode.commands.registerCommand('gushenCompletion.projectMenuCheckSystemMenu',projectMenu('showApiSystemMenu')),

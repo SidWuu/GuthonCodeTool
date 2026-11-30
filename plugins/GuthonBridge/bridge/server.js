@@ -53,14 +53,9 @@ const libraryHashes = [require.resolve('./page-context'), require.resolve('./bro
   require.resolve('./database-publication'), require.resolve('./database-source-publish'), pageDefaultsFile, rootModule, toolClientFile, path.join(path.dirname(toolClientFile), 'workspace-scheduler.js'),
   path.join(path.dirname(toolClientFile), '../data/tool-command-metadata.json')]
   .map(file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'));
-const configuredManualOrigin = process.env.GUTHON_DATABASE_MANUAL_UPLOAD_ORIGIN || '';
-const manualOrigin = configuredManualOrigin ? new URL(configuredManualOrigin) : null;
-if (manualOrigin && (!['http:', 'https:'].includes(manualOrigin.protocol) || manualOrigin.origin !== configuredManualOrigin)) {
-  throw new Error('GUTHON_DATABASE_MANUAL_UPLOAD_ORIGIN 必须是一个精确的平台 origin');
-}
 const runtimeFingerprint = crypto.createHash("sha256").update(JSON.stringify([
   process.env.GUTHON_TOOL_PATH || "", process.env.GUTHON_TOOL_ENTRY || "", process.env.GUTHON_TOOL_MODE || "packaged",
-  configuredManualOrigin, crypto.createHash("sha256").update(bridgeCode).digest("hex"), libraryHashes
+  crypto.createHash("sha256").update(bridgeCode).digest("hex"), libraryHashes
 ])).digest("hex");
 function releaseInstanceLock() {
   try {
@@ -98,7 +93,6 @@ const HUB_PYTHON = process.env.GUTHON_HUB_PYTHON || (fs.existsSync(DEFAULT_HUB_P
 const HUB_TOOL = process.env.GUTHON_TOOL_PATH || "";
 const HUB_TOOL_ENTRY = process.env.GUTHON_TOOL_ENTRY || "";
 const HUB_TOOL_MODE = process.env.GUTHON_TOOL_MODE || "packaged";
-const databaseUploadAvailable = HUB_TOOL_MODE === 'source-development' || Boolean(manualOrigin);
 const DEFAULT_TOOL_ENTRY = path.join(ROOT, "scripts", "guthon_tool.py");
 const PULL_LOG_PATH = process.env.GUTHON_PULL_LOG_PATH || path.join(BRIDGE_STATE_DIR, "pull-log.ndjson");
 const workspaceQueue = new WorkspaceQueue({limit:32,concurrency:4});
@@ -461,7 +455,6 @@ function submitJob(body) {
 }
 
 let databasePublication;
-let databasePublicationEnabled = false;
 const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "/health") {
     return sendJson(res, 200, { ok: true, instanceId: INSTANCE_ID });
@@ -517,16 +510,20 @@ const server = http.createServer(async (req, res) => {
     res.once('finish', complete); res.once('close', complete);
   }
 
-  if (req.method === 'GET' && req.url === '/databaseProcedureCapabilities' && !origin) {
-    return sendJson(res, 200, {ok:true, mode:databaseUploadAvailable && databasePublication ? 'manual' : 'closed'});
+  if (req.method === 'GET' && requestUrl.pathname === '/databaseProcedureCapabilities' && !origin) {
+    try {
+      const workspaceKey = requestUrl.searchParams.get('workspaceKey');
+      if (!isWorkspaceKey(workspaceKey) || requestUrl.searchParams.getAll('workspaceKey').length !== 1) {
+        throw new Error('上传能力检查需要一个明确的 DATABASE 工作区');
+      }
+      const {workspace} = await assertDatabaseWorkspace(workspaceKey);
+      return sendJson(res, 200, {ok:true, mode:workspace.sourceUpload?.enabled === true ? 'manual' : 'closed'});
+    } catch (error) { return sendJson(res, 400, {ok:false, message:error.message}); }
   }
 
   if (req.method === 'POST' && req.url === '/databaseProcedurePayload') {
     try { return sendJson(res, 200, pageContexts.privatePayload(await readBody(req))); }
-    catch (error) {
-      return sendJson(res, databasePublicationEnabled ? 400 : 403,
-        {ok:false, message:databasePublicationEnabled ? error.message : 'DATABASE 源码上传当前关闭'});
-    }
+    catch (error) { return sendJson(res, 400, {ok:false, message:error.message}); }
   }
 
   if (req.method === 'POST' && req.url === '/databasePageResult') {
@@ -546,13 +543,17 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && ['/databaseProcedurePublish', '/databaseProcedureVerify', '/databaseProcedureOperations'].includes(req.url)) {
-    if (!databasePublicationEnabled || origin) return sendJson(res, 403, {ok:false, message:'DATABASE 源码上传当前关闭'});
+    if (origin) return sendJson(res, 403, {ok:false, message:'DATABASE 上传操作仅接受本机 Nexus 请求'});
     try {
       const payload = await readBody(req);
       const {workspaceKey, contextId, operationId} = payload;
       if (!isWorkspaceKey(workspaceKey)) throw new Error('发布必须指定有效的工作区');
       const result = await enqueue(async () => {
-        if (req.url === '/databaseProcedureOperations') return {operations:databasePublication.list(workspaceKey).map(publicationStatus)};
+        if (req.url === '/databaseProcedureOperations') {
+          await assertDatabaseWorkspace(workspaceKey);
+          return {operations:databasePublication.list(workspaceKey).map(publicationStatus)};
+        }
+        if (req.url === '/databaseProcedurePublish') assertDatabaseUploadEnabled((await assertDatabaseWorkspace(workspaceKey)).workspace);
         const record = req.url === '/databaseProcedurePublish'
           ? await databasePublication.submit(payload)
           : await databasePublication.verify(workspaceKey, contextId, operationId, payload.closeUnchanged === true);
@@ -735,9 +736,7 @@ server.on("error", (error) => {
   process.exit(1);
 });
 
-function startBridge({refreshDatabaseMirror} = {}) {
-  databasePublicationEnabled = Boolean(refreshDatabaseMirror || databaseUploadAvailable);
-  async function assertDatabaseWorkspace(workspaceKey, context, expectedBinding) {
+async function assertDatabaseWorkspace(workspaceKey, context, expectedBinding) {
     const route = await resolveRequestWorkspace(context || {workspaceKey});
     if (!route.ok && context?.pageOrigin) throw new Error('谷神地址或源码范围与项目登记不一致，请核对项目设置');
     if (!route.ok || route.workspace?.sourceMode !== 'database'
@@ -748,7 +747,15 @@ function startBridge({refreshDatabaseMirror} = {}) {
       throw new Error('项目来源或数据源配置已变化，请按原发布操作的绑定核对');
     }
     return route;
+}
+
+function assertDatabaseUploadEnabled(workspace) {
+  if (workspace.sourceUpload?.enabled !== true) {
+    throw new Error('当前项目已关闭源码上传，请在「当前项目 → 更多功能 → 源码上传」启用');
   }
+}
+
+function startBridge({refreshDatabaseMirror} = {}) {
   databasePublication = createDatabasePublication(path.join(BRIDGE_STATE_DIR, 'database-publication'), {
     assertDatabaseWorkspace,
     authorizeTarget: (workspaceKey, target, binding) => assertDatabaseWorkspace(workspaceKey, {
@@ -756,8 +763,11 @@ function startBridge({refreshDatabaseMirror} = {}) {
     }, binding),
     async resolveContext(workspaceKey, contextId, expectedBinding, readOnly) {
       const context = pageContexts.get(contextId, workspaceKey);
-      if (!readOnly && manualOrigin && context.pageOrigin !== manualOrigin.origin) throw new Error('该平台未获 DATABASE 手动上传授权');
-      await assertDatabaseWorkspace(workspaceKey, {workspaceKey, pageOrigin:context.pageOrigin}, expectedBinding);
+      const {workspace} = await assertDatabaseWorkspace(workspaceKey, {workspaceKey, pageOrigin:context.pageOrigin}, expectedBinding);
+      if (!readOnly) {
+        assertDatabaseUploadEnabled(workspace);
+        if (context.pageOrigin !== workspace.sourceUpload.origin) throw new Error('配对页签地址与当前项目的上传地址不一致');
+      }
       return context;
     },
     confirmCandidate: (key, candidate) => runToolCommand('legacy-source', ['publish-confirm'], '确认 DATABASE 候选', candidate, key),

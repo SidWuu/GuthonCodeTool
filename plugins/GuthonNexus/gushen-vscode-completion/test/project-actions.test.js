@@ -94,8 +94,10 @@ test('all three headers use native title actions with global and project submenu
   assert(!contributes.menus['gushenCompletion.projectImportExport']);
   assert(!contributes.menus['gushenCompletion.projectTools']);
   assert.deepEqual(items.filter(item=>!item.submenu).map(item=>item.command),['gushenCompletion.switchWorkspace',
-    'gushenCompletion.openProjectDirectory','gushenCompletion.projectMenuOpenCheckout','gushenCompletion.generateMcpConfiguration',
+    'gushenCompletion.openProjectDirectory','gushenCompletion.projectMenuOpenCheckout','gushenCompletion.configureSourceUpload','gushenCompletion.generateMcpConfiguration',
     'gushenCompletion.migrateProjectDocs']);
+  assert.equal(items.find(item=>item.command==='gushenCompletion.configureSourceUpload').when,
+    'view == gushenCompletion.projectDetails && gushenCompletion.hasCurrentProject');
   const wrappers=[...commands.keys()].filter(command=>command.startsWith('gushenCompletion.projectMenu'));
   assert.deepEqual(contributes.menus.commandPalette.map(x=>x.command).sort(),
     [...wrappers,'gushenCompletion.exportApiChanges','gushenCompletion.importApiChanges','gushenCompletion.repairApiIndex',

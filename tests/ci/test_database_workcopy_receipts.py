@@ -252,6 +252,47 @@ class DatabaseWorkcopyReceiptTest(WorkspaceCase):
         self.assertEqual([{"kind": "delete", "start": 1, "end": 1}, {"kind": "insert", "start": 2, "end": 3}],
                          result["lineChanges"])
 
+    def test_revert_rechecks_both_versions_and_restores_only_selected_workcopy_bytes(self):
+        row = {"source_table": "procedure", "source_id": "PROC-ONE", "source_alias_id": "demo.proc",
+               "fun_id": "run", "source_name": "run", "system_id": "SYS-FIXTURE",
+               "source_content": "first\nlast", "version_mac": "procedure-v1"}
+        with closing(legacy_source.connect_index_for_workspace(self.workspace)) as conn, conn:
+            legacy_source.upsert_source(conn, row, "PRODUCT", self.workspace["scopeId"],
+                                        self.workspace["projectId"], {}, {}, workspace=self.workspace)
+        procedure, = self.tool("legacy-source", key=self.key, args=["catalog", "--type", "procedure"])["items"]
+        for record, draft in ((self.pages["PG-ONE"], '{"pageId":"PG-ONE","compScript":"local()"}'),
+                              (procedure, "first\nlocal\nlast")):
+            with self.subTest(source_id=record["sourceId"]):
+                identity = {key: record[key] for key in ("recordId", "sourceId", "sourcePath")}
+                mirror = self.workspace["readonlyDir"] / identity["sourcePath"]
+                initial = self.tool("legacy-source", key=self.key, args=["edit-read"], payload=identity)
+                saved = self.tool("legacy-source", key=self.key, args=["edit-save"],
+                                  payload={**identity, "sourceHash": initial["sourceHash"], "content": draft})
+                target = Path(saved["path"])
+                metadata = target.with_name(legacy_source.WORK_COPY_META_FILE).read_bytes()
+                review = self.tool("legacy-source", key=self.key, args=["revert-preview"], payload=identity)
+                approved = {**identity, "reviewId": review["reviewId"]}
+
+                original_draft = target.read_bytes()
+                target.write_bytes(original_draft + b"\n")
+                with self.assertRaisesRegex(ValueError, "已变化"):
+                    self.tool("legacy-source", key=self.key, args=["revert-confirm"], payload=approved)
+                self.assertEqual(original_draft + b"\n", target.read_bytes())
+                target.write_bytes(original_draft)
+
+                mirror.write_bytes(mirror.read_bytes() + b"\n")
+                with self.assertRaisesRegex(ValueError, "已变化"):
+                    self.tool("legacy-source", key=self.key, args=["revert-confirm"], payload=approved)
+                self.assertEqual(original_draft, target.read_bytes())
+                review = self.tool("legacy-source", key=self.key, args=["revert-preview"], payload=identity)
+                restored = self.tool("legacy-source", key=self.key, args=["revert-confirm"],
+                                     payload={**identity, "reviewId": review["reviewId"]})
+                self.assertTrue(restored["restored"])
+                self.assertEqual(mirror.read_bytes(), target.read_bytes())
+                self.assertEqual(hashlib.sha256(mirror.read_bytes()).hexdigest(), restored["sourceHash"])
+                self.assertEqual(metadata, target.with_name(legacy_source.WORK_COPY_META_FILE).read_bytes())
+                self.assertEqual([], self.tool("legacy-source", key=self.key, args=["review-workcopies"])["items"])
+
     def test_line_changes_ignore_a_final_line_ending_and_keep_actual_line_changes(self):
         identity = self.pages["PG-TWO"]
         source_hash = self.request("PG-TWO")["baselineSourceHash"]

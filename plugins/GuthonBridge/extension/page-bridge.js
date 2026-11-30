@@ -19,18 +19,23 @@
     return params;
   }
 
-  async function postForm(url, payload) {
+  async function postForm(url, payload, signal) {
     const response = await fetch(url, {
       method: "POST",
       credentials: "include",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
       },
-      body: toFormBody(payload)
+      body: toFormBody(payload),
+      signal
     });
     const text = await response.text();
     try {
-      return JSON.parse(text);
+      const result = JSON.parse(text);
+      if (!response.ok && result?.code === 0) {
+        return { code: -1, message: `平台返回 HTTP ${response.status}` };
+      }
+      return result;
     } catch {
       return { code: -1, message: text };
     }
@@ -984,6 +989,7 @@
   }
 
   let copiedFields = null;
+  let nextFieldCopy = 0;
   let fieldBatchPreview = null;
   let nextFieldBatchPreview = 0;
 
@@ -1005,27 +1011,69 @@
       const vue = host && [host, ...host.querySelectorAll("*")]
         .map(getVueInstance)
         .find((item) => Array.isArray(item?.[fieldsKey]));
-      if (vue) return { vue, owner: vue, fieldsKey, fields: vue[fieldsKey],
+      if (vue) return { selected, vue, owner: vue, fieldsKey, fields: vue[fieldsKey],
         hiddenFields: Array.isArray(vue.hideFields) ? vue.hideFields : [] };
     }
     throw new Error("当前组件不支持字段平移");
   }
 
-  function findNativeFieldComponent(batch) {
-    const selected = selectedFieldsMoverComponent(true);
-    const hosts = Array.from(selected.children).filter(element => element.classList.contains(batch.componentType));
+  function readNativeFieldComponent(selected, componentType) {
+    const hosts = Array.from(selected.children).filter(element => element.classList.contains(componentType));
     const component = hosts.length === 1 ? getVueInstance(hosts[0]) : null;
-    const table = batch.componentType === "table-main" || batch.componentType === "table-item";
+    const table = componentType === "table-main" || componentType === "table-item";
     // The designer retains the wrapper GUID and gives the editable lists to
     // the child controls that the native PAGE serializer reads on save.
     const tableBase = table ? component?.$refs?.gdTableBase : null;
     const owner = table ? tableBase?.$refs?.table : component?.$refs?.gdInputBox;
     const fields = table ? owner?.columns : owner?.fields;
-    const identity = {guid: component?.info?.guid, id: table ? tableBase?.form?.id : owner?.param?.id};
+    if (!Array.isArray(fields)) return null;
+    const identity = {guid: component.info?.guid, id: table ? tableBase.form?.id : owner.param?.id};
+    return {vue: owner, owner, fields, hiddenFields: Array.isArray(owner.hideFields) ? owner.hideFields : [],
+      identity, type: componentType};
+  }
+
+  function findNativeFieldComponent(batch) {
+    const context = readNativeFieldComponent(selectedFieldsMoverComponent(true), batch.componentType);
     const identities = Object.entries(batch.componentIdentity);
-    if (!Array.isArray(fields) || !identities.every(([key, value]) => identity[key] === value))
+    if (!context || !identities.every(([key, value]) => context.identity[key] === value))
       throw new Error(`选中组件的原生身份无法与本地字段改动匹配，请选中 ${batch.component}`);
-    return {vue: owner, owner, fields, hiddenFields: Array.isArray(owner.hideFields) ? owner.hideFields : []};
+    return context;
+  }
+
+  async function readFieldsMoverSavedFields(context, pageId) {
+    if (!/^PG-[A-Za-z0-9-]{1,96}$/.test(pageId)) return;
+    const native = ["input-box", "search-box", "table-main", "table-item"]
+      .map(type => readNativeFieldComponent(context.selected, type))
+      .find(component => component?.owner === context.owner);
+    if (!native) return;
+    const { identity, type } = native;
+    const identityKeys = ["guid", "id"].filter(key => typeof identity[key] === "string" && identity[key].trim());
+    if (!identityKeys.length) return;
+
+    let designer = context.owner;
+    for (let depth = 0; designer && depth < 32; depth++, designer = designer.$parent) {
+      if (designer.pageId !== pageId || designer.pageBean?.pageId !== pageId) continue;
+      const version = designer.pageVersion;
+      if (typeof version !== "string" || !version) return;
+      let response;
+      try {
+        response = await postForm("/develop/dev/pages/getPageModuleXml.htm", {pageId}, AbortSignal.timeout(10000));
+      } catch {
+        return; // The caller retains the field and event that need the product script.
+      }
+      const source = response?.data;
+      const page = source?.bean;
+      if (response?.code !== 0 || page?.pageId !== pageId || source.version !== version ||
+          designer.pageVersion !== version || (page.systemId && designer.systemId && page.systemId !== designer.systemId)) return;
+
+      const matches = [];
+      walk(page.views, node => {
+        if (node.type === type && identityKeys.every(key => node[key] === identity[key])) matches.push(node);
+      });
+      if (matches.length !== 1 || !Array.isArray(matches[0].fields)) return;
+      const { fields, hideFields } = matches[0];
+      return Array.isArray(hideFields) ? fields.concat(hideFields) : fields;
+    }
   }
 
   function getFieldsMoverLabel(field, index) {
@@ -1045,15 +1093,37 @@
     }));
   }
 
-  function copyFieldsMoverSource(payload) {
-    const entries = getFieldsMoverEntries(findFieldsMoverContext());
+  async function copyFieldsMoverSource(payload) {
+    const context = findFieldsMoverContext();
+    const entries = getFieldsMoverEntries(context);
     const indexes = Array.isArray(payload?.indexes) ? payload.indexes : [];
     const chosen = [...new Set(indexes.map(Number))].filter((index) => Number.isInteger(index) && entries[index]);
     if (!chosen.length) throw new Error("请至少选择一个字段");
-    copiedFields = chosen.map((index) => ({
-      hidden: entries[index].hidden,
-      field: window.GuthonFieldsMoverCore.cloneFields([entries[index].field])[0]
+    const copyRequest = ++nextFieldCopy;
+    const selected = chosen.map(index => entries[index]);
+    const { cloneFields, MissingFieldProductSource } = window.GuthonFieldsMoverCore;
+    const cloneSelected = savedFields => selected.map(({field, hidden}) => ({
+      hidden, field: cloneFields([field], savedFields)[0]
     }));
+    let copies;
+    try {
+      copies = cloneSelected();
+    } catch (error) {
+      if (!(error instanceof MissingFieldProductSource)) throw error;
+      const pageId = getCurrentPageCode();
+      const savedFields = await readFieldsMoverSavedFields(context, pageId);
+      if (!savedFields) throw error;
+      if (copyRequest !== nextFieldCopy || pageId !== getCurrentPageCode())
+        throw new Error("来源页面或复制请求已变化，请重新选择字段");
+      const current = findFieldsMoverContext();
+      const currentEntries = getFieldsMoverEntries(current);
+      if (current.selected !== context.selected || current.owner !== context.owner ||
+          selected.some(({ field, hidden }, i) =>
+            currentEntries[chosen[i]]?.field !== field || currentEntries[chosen[i]].hidden !== hidden))
+        throw new Error("来源组件或字段已变化，请重新选择字段");
+      copies = cloneSelected(savedFields);
+    }
+    copiedFields = copies;
     return { copied: copiedFields.length };
   }
 
@@ -2470,5 +2540,5 @@
       delete window.GuthonProcedureNavigation;
     }
   };
-  window.__guthonPageBridgeReady = "20261127.3";
+  window.__guthonPageBridgeReady = "20261130.1";
 })();

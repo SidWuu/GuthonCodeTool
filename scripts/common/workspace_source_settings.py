@@ -74,7 +74,12 @@ def _summary(document, workspace):
 
 def run(home, key, payload, hub):
     key = validate_workspace_key(key)
-    if not isinstance(payload, dict) or payload.get("action") not in {"show", "save", "login", "scope-list", "scope-save"}:
+    action = payload.get("action") if isinstance(payload, dict) else None
+    if action in ("upload-show", "upload-save"):
+        from common.workspace_source_upload import configure
+
+        return configure(home, key, payload, hub)
+    if action not in ("show", "save", "login", "scope-list", "scope-save"):
         raise ValueError("需要连接设置或同步范围操作")
     if not config_store.unified(home):
         raise ValueError("请先升级到统一配置，再通过 Nexus 保存源码连接")

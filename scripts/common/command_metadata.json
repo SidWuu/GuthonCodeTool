@@ -313,7 +313,7 @@
     },
     "legacy-source": {
       "kind": "read",
-      "writeArguments": ["edit-save","sync-node","publish-refresh"],
+      "writeArguments": ["edit-save","sync-node","publish-refresh","revert-confirm"],
       "timeoutMs": 120000
     }
   },

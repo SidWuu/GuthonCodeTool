@@ -60,3 +60,16 @@ test("unknown or ambiguous inheritance fails before copying invalid source", () 
   assert.throws(() => core.cloneFields([{ pageEvents: { onChangeScript: "@inherit();" } }]), /缺少产品/);
   assert.throws(() => core.cloneFields([{ script: "@inherit();\n@inherit();", superScript: "product();" }]), /无法安全展开/);
 });
+
+test("saved product scripts follow native nested identities after reordering", () => {
+  const live = {fieldId: "PR_FIELD", bnts: [
+    {id: "second", script: "inherit();"}, {id: "first", script: "inherit();"}
+  ]};
+  const saved = {fieldId: "PR_FIELD", bnts: [
+    {id: "first", superScript: "first();"}, {id: "second", superScript: "second();"}
+  ]};
+  const [copy] = core.cloneFields([live], [saved]);
+  assert.deepEqual(copy.bnts.map(button => button.script), ["second();", "first();"]);
+  assert.throws(() => core.cloneFields([live], [{...saved, bnts: saved.bnts.slice(0, 1)}]),
+    /字段 PR_FIELD 的 bnts\.0\.script 缺少产品继承源码/);
+});

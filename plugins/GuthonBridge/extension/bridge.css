@@ -423,6 +423,12 @@ tr[data-guthon-bridge-system-script-selected="true"] > td.el-table__cell {
   padding: 8px 14px;
 }
 
+.guthon-bridge-fields-mover-error:not(:empty) {
+  padding: 6px 14px;
+  color: #ad2530;
+  overflow-wrap: anywhere;
+}
+
 .guthon-bridge-local-fields-input {
   display: block;
   box-sizing: border-box;

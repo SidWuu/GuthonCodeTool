@@ -472,7 +472,7 @@ test('DATABASE upload shows one approval and rechecks the reviewed mirror before
     for (const [availability, message] of [
         ['bridge-stopped', /还没启动.*命令面板/],
         ['bridge-unreachable', /无法通过 Guthon Bridge.*同一端口和配对令牌/],
-        ['closed', /没有启用 DATABASE 上传.*检查更新/],
+        ['closed', /当前项目已关闭源码上传.*更多功能/],
     ]) {
         mode = availability;
         await legacy.action(workspace, 'upload');
@@ -482,24 +482,145 @@ test('DATABASE upload shows one approval and rechecks the reviewed mirror before
     assert.equal(uploads.length, 1);
 });
 
-test('DATABASE batches PAGE and procedure uploads with one confirmation and no object open in Chrome', async t => {
+test('project upload menu requires the confirmed DATABASE address and writes only the current setting', async () => {
+    const { configureSourceUpload } = require('../src/workspace-source-upload');
+    const workspace = { workspaceKey: 'projects.db', displayName: 'Fixture', sourceMode: 'database' };
+    const origin = 'https://platform.test:8443';
+    let saved, checkedScope = false, confirm = false;
+    const options = {
+        workspace,
+        vscode: { window: {
+            showQuickPick: async choices => choices.find(choice => choice.enabled),
+            async showInputBox({ validateInput }) {
+                assert.ok(validateInput(origin + '/guthon'));
+                assert.equal(validateInput(origin), '');
+                return origin;
+            },
+            async showWarningMessage(_message, info, action) {
+                assert.ok(info.detail.includes(origin));
+                return confirm ? action : undefined;
+            },
+        } },
+        async assertScope() { checkedScope = true; },
+        async request(payload) {
+            const result = { ok: true, ...workspace, revision: 'reviewed-project', pageOrigins: [] };
+            if (payload.action === 'upload-show') return { ...result, sourceUpload: { enabled: false, origin: '' } };
+            assert.equal(checkedScope, true);
+            saved = payload;
+            return { ...result, sourceUpload: { enabled: true, origin } };
+        },
+    };
+    assert.equal(await configureSourceUpload(options), false);
+    assert.equal(saved, undefined);
+    confirm = true;
+    assert.equal(await configureSourceUpload(options), true);
+    assert.deepEqual(saved, { action: 'upload-save', revision: 'reviewed-project', enabled: true, origin });
+});
+
+function databaseScmFixture() {
+    const group = {};
+    const control = { inputBox: {}, createResourceGroup: () => group, dispose() { this.disposed = true; } };
+    return { control, group, scm: { createSourceControl: () => control } };
+}
+
+test('DATABASE SCM opens readonly diffs and restores only confirmed, current selected changes', async t => {
+    const { registerLegacyProjects } = require('../src/legacy-project');
+    const { control, group, scm } = databaseScmFixture();
+    const workspace = { workspaceKey: 'projects.db', sourceMode: 'database', displayName: 'Fixture',
+        root: '/fixture/db', readonlyDir: '/fixture/db/readonly', workcopyDir: '/fixture/db/workcopy',
+        capabilities: { 'workcopy.open': true } };
+    const page = { recordId: 1, sourceType: 'page', sourceId: 'PG-1', sourcePath: 'page/raw.json', name: 'Form' };
+    const procedure = { recordId: 2, sourceType: 'procedure', sourceId: 'PR-1', sourcePath: 'proc/source.vm', funId: 'run' };
+    const dirty = { ...page, recordId: 3, sourceId: 'PG-2', sourcePath: 'dirty/raw.json' };
+    const untouched = { ...page, recordId: 4, sourceId: 'PG-3', sourcePath: 'other/raw.json' };
+    const changes = new Map([page, procedure, dirty, untouched].map(item => [item.sourcePath, item]));
+    const subscriptions = [], sent = [], reports = [], diffs = [];
+    let approve = false;
+    let selected = workspace;
+    const legacy = registerLegacyProjects({
+        context: { subscriptions }, sourceTree: { refresh() {} }, getSelected: async () => selected,
+        getTool: () => ({ toolHome: '/fixture' }), getWorkspaces: async () => [workspace],
+        vscode: { scm, Uri: { from: value => value },
+            EventEmitter: class { event = () => ({ dispose() {} }); fire() {} dispose() {} },
+            workspace: {
+                textDocuments: [{ isDirty: true, uri: { scheme: 'file', fsPath: workspace.workcopyDir + '/' + dirty.sourcePath } }],
+                registerTextDocumentContentProvider() { return { dispose() {} }; },
+                async openTextDocument(document) { return document; },
+            },
+            commands: { async executeCommand(...args) { diffs.push(args); } },
+            window: {
+                async showWarningMessage(message, options, action) {
+                    assert.match(message, /2 项/);
+                    assert.match(options.detail, /dirty\/raw\.json · 已保留/);
+                    assert.doesNotMatch(options.detail, /other\/raw\.json/);
+                    if (approve) return action;
+                },
+                async showTextDocument(document) { reports.push(document.content); },
+            },
+        },
+        processClient: { async request(_tool, command, [action], key, input) {
+            assert.equal(command, 'legacy-source');
+            assert.equal(key, workspace.workspaceKey);
+            if (action === 'review-workcopies') return { ok: true, items: [...changes.values()] };
+            if (action === 'edit-comparison') {
+                assert.deepEqual(input, { recordId: 2, sourceId: procedure.sourceId, sourcePath: procedure.sourcePath,
+                    publicationDiff: false, compareMirror: true });
+                return { ok: true, available: true, changed: true, baseContent: 'mirror', content: 'local' };
+            }
+            assert.notEqual(input.sourceId, dirty.sourceId);
+            assert.notEqual(input.sourceId, untouched.sourceId);
+            if (action === 'revert-preview') return { ok: true, reviewId: input.sourceId };
+            assert.equal(action, 'revert-confirm');
+            assert.equal(input.reviewId, input.sourceId);
+            sent.push(input.sourceId);
+            if (input.sourceId === procedure.sourceId) throw new Error('同步镜像或工作副本已变化');
+            changes.delete(input.sourcePath);
+            return { ok: true, restored: true };
+        } },
+    });
+    t.after(() => subscriptions.forEach(subscription => subscription.dispose()));
+    await legacy.sync(workspace, [workspace]);
+    assert.equal(control.count, 4);
+    const rows = group.resourceStates.slice(0, 3);
+    await legacy.databaseScmAction('diff', rows[1].command.arguments);
+    assert.deepEqual(diffs[0].slice(0, 3).map(arg => arg.scheme || arg),
+        ['vscode.diff', 'guthon-database-review-diff', 'guthon-database-review-diff']);
+    await legacy.databaseScmAction('revert', rows);
+    assert.deepEqual(sent, []);
+    approve = true;
+    await legacy.databaseScmAction('revert', rows);
+    assert.deepEqual(sent, [page.sourceId, procedure.sourceId]);
+    assert.match(reports[0], /page\/raw\.json · 已恢复到同步镜像/);
+    assert.match(reports[0], /proc\/source\.vm · 退回未确认/);
+    assert.equal(control.count, 3);
+    selected = undefined;
+    await legacy.sync(undefined, [workspace]);
+    assert.equal(control.disposed, true);
+    await assert.rejects(legacy.databaseScmAction('revert', [rows[1]]), /请先选择/);
+});
+
+test('DATABASE SCM batches selected PAGE and procedure uploads with one confirmation and no object open in Chrome', async t => {
     const {registerLegacyProjects} = require('../src/legacy-project');
     const {createHash} = require('node:crypto');
-    const workspace = {workspaceKey:'projects.db', sourceMode:'database', root:'/fixture/db', displayName:'Fixture'};
+    const { group, scm } = databaseScmFixture();
+    const workspace = {workspaceKey:'projects.db', sourceMode:'database', root:'/fixture/db', displayName:'Fixture',
+        capabilities: {'workcopy.open':true}};
     const origin = 'https://platform.test';
     const page = {recordId:1, sourceType:'page', sourceId:'PG-FORM', sourcePath:'form/raw.json', name:'Form'};
     const procedure = {recordId:2, sourceType:'procedure', sourceId:'PR-FN', sourcePath:'proc/source.vm', name:'Function'};
     const blocked = {...page, recordId:3, sourceId:'PG-BLOCKED', sourcePath:'blocked/raw.json', name:'Blocked'};
     const conflicted = {...page, recordId:4, sourceId:'PG-CONFLICT', sourcePath:'conflict/raw.json', name:'Conflict'};
+    const unselected = {...page, recordId:5, sourceId:'PG-OTHER', sourcePath:'other/raw.json', name:'Other'};
     const nativePage = {pageId:'PG-FORM', pageAlias:'Form', systemId:'SYS-1', origin, version:'page-v1'};
     const nativeProcedure = {procedureId:'PR-1', procedureAlias:'pkg.proc', funId:'fn', systemId:'SYS-1',
         dataSourceId:'DS-1', origin, version:'proc-v1', contentHash:createHash('sha256').update('before').digest('hex')};
     const subscriptions = [], confirmations = [], sends = [], errors = [], reports = [];
     const legacy = registerLegacyProjects({
         context:{subscriptions}, getTool:() => ({toolHome:'/fixture'}), getWorkspaces:async () => [workspace],
-        sourceTree:{refresh() {}}, databasePublicationMode:async () => 'manual',
+        sourceTree:{refresh() {}}, getSelected:async () => workspace, databasePublicationMode:async () => 'manual',
         async reviewDatabaseUpload(_vscode, entries, _openDiff, options) {
-            assert.equal(options.selectAll, false);
+            assert.equal(options.selectAll, true);
+            assert.deepEqual(entries.map(item => item.path), [page, procedure, blocked, conflicted].map(item => item.sourcePath));
             return entries.map(item => item.path);
         },
         async databaseBridgeRequest(_home, route, input) {
@@ -524,7 +645,7 @@ test('DATABASE batches PAGE and procedure uploads with one confirmation and no o
             return input.sourceId === page.sourceId ? {target:nativePage, state:'VERIFIED'}
                 : {target:nativeProcedure, state:'NOT_WRITTEN', reason:'CHECKED_OUT_BY_OTHER'};
         },
-        vscode:{EventEmitter:class {event = () => ({dispose() {}}); fire() {} dispose() {}},
+        vscode:{scm, EventEmitter:class {event = () => ({dispose() {}}); fire() {} dispose() {}},
             Uri:{from:value => value},
             commands:{async executeCommand(command, _left, right) {
                 assert.equal(command,'vscode.diff');
@@ -545,7 +666,7 @@ test('DATABASE batches PAGE and procedure uploads with one confirmation and no o
         processClient:{async request(_tool, command, [action], key, input) {
             assert.equal(command, 'legacy-source');
             assert.equal(key, workspace.workspaceKey);
-            if (action === 'review-workcopies') return {ok:true, items:[page, procedure, blocked, conflicted]};
+            if (action === 'review-workcopies') return {ok:true, items:[page, procedure, blocked, conflicted, unselected]};
             if (action === 'catalog') return {ok:true, navigationGroups:{systemIdsByName:{'Other':'SYS-3'}}};
             if (action === 'edit-read') return {ok:true, language:'json', content:'{"pageType":1}'};
             assert.ok(['publish-preview', 'publish-confirm'].includes(action));
@@ -557,7 +678,8 @@ test('DATABASE batches PAGE and procedure uploads with one confirmation and no o
         }},
     });
     t.after(() => subscriptions.forEach(subscription => subscription.dispose()));
-    await legacy.action(workspace, 'upload');
+    await legacy.sync(workspace, [workspace]);
+    await legacy.databaseScmAction('upload', group.resourceStates.slice(0, 4));
     assert.deepEqual(errors, []);
     assert.deepEqual(sends, ['PG-FORM', 'PR-FN']);
     assert.equal(confirmations.length, 1);

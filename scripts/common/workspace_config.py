@@ -149,7 +149,7 @@ def change_source_mode(home, payload, gusen_hub):
         )
         source_fields = {"svn", "datasource", "systems", "include"}
         svn_setup_fields = {"url", "username", "scope", "credential_ref", "managed_scope_selection"}
-        requires_migration = (set(record) - {"name", "directory", "aliases", "sourceMode"} - source_fields
+        requires_migration = (set(record) - {"name", "directory", "aliases", "sourceMode", "sourceUpload"} - source_fields
                               or set(record.get("svn") or {}) - svn_setup_fields or _has_source_state(workspace))
         can_reset = mode == "api" and expected_mode in {"svn", "database"}
         if can_reset:
@@ -163,6 +163,7 @@ def change_source_mode(home, payload, gusen_hub):
             raise migrate_error
 
         record["sourceMode"] = mode
+        record.pop("sourceUpload", None)
         for field in source_fields:
             record.pop(field, None)
         updated = gusen_hub.resolve_workspace(config_store.resolve_document(home, document), key)

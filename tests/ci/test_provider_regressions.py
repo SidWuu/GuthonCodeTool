@@ -19,7 +19,7 @@ from common.database_exports import export_bill_type_sql as exporter
 from common.inheritance import SOURCE_CATALOG_VERSION
 from common.runtime_paths import runtime_home_context
 from common.workspace_selection import select_workspace
-from providers.api import native_page, page_source, sync as api_sync
+from providers.api import module_parameter_upload, native_page, page_source, sync as api_sync
 from providers.api.client import ApiError
 from providers.api.download import SourceFile
 from providers.api.store import ApiStore, digest
@@ -115,6 +115,55 @@ class WorkspaceRegistrationTest(WorkspaceCase):
                 self.assertTrue(link.is_symlink())
         self.assertEqual(list(shared.iterdir()), [])
         self.assertEqual(self.tool("workspaces")["workspaces"], [])
+
+
+class SourceUploadSettingsTest(WorkspaceCase):
+    def settings(self, workspace, **payload):
+        return self.tool("workspace-source-settings", key=workspace["workspaceKey"],
+                         payload=payload or {"action": "upload-show"})
+
+    def test_database_activation_registers_exact_origin_and_only_changes_one_project(self):
+        first = self.register("database")
+        other = self.tool("workspace-create", payload={"id": "another-database", "name": "另一个项目",
+                                                      "sourceMode": "database"})["workspace"]
+        current = self.settings(first)
+        self.assertFalse(current["sourceUpload"]["enabled"])
+        self.assertEqual([], current["pageOrigins"])
+        enable = {"action": "upload-save", "revision": current["revision"], "enabled": True}
+        for invalid in ("https://example.test/path", "https://user@example.test", "https://example.test/"):
+            with self.assertRaisesRegex(ValueError, "精确"):
+                self.settings(first, **enable, origin=invalid)
+        origin = "https://example.test:8443"
+        saved = self.settings(first, **enable, origin=origin)
+        self.assertEqual({"enabled": True, "origin": origin}, saved["sourceUpload"])
+        self.assertEqual([origin], saved["pageOrigins"])
+        self.assertFalse(self.settings(other)["sourceUpload"]["enabled"])
+        with self.assertRaisesRegex(SystemExit, "已变化"):
+            self.settings(first, **enable, origin=origin)
+        with self.assertRaisesRegex(ValueError, "已登记"):
+            self.settings(first, **{**enable, "revision": saved["revision"]}, origin="https://elsewhere.test")
+        route = self.tool("route", payload={"workspaceKey": first["workspaceKey"], "pageOrigin": origin})
+        self.assertEqual(saved["sourceUpload"], route["workspace"]["sourceUpload"])
+        self.assertFalse(self.tool("route", payload={"workspaceKey": other["workspaceKey"], "pageOrigin": origin})["ok"])
+
+    def test_api_and_svn_disable_at_the_actual_upload_entry_points(self):
+        for mode in ("api", "svn"):
+            with self.subTest(mode=mode):
+                workspace = self.register(mode)
+                current = self.settings(workspace)
+                self.assertTrue(current["sourceUpload"]["enabled"])
+                saved = self.settings(workspace, action="upload-save", revision=current["revision"], enabled=False)
+                resolved = gusen_hub.resolve_workspace(gusen_hub.load_config(), workspace["workspaceKey"])
+                self.assertEqual(saved["sourceUpload"], resolved["sourceUpload"])
+                if mode == "api":
+                    for upload in (api_sync.upload, module_parameter_upload.upload):
+                        with self.assertRaisesRegex(SystemExit, "已关闭源码上传") as error:
+                            upload(resolved, object(), {"confirm": True})
+                        self.assertEqual("SOURCE_UPLOAD_DISABLED", error.exception.error_code)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "已关闭源码上传"):
+                        scm.platform_save(resolved, session_id="confirmed", selection_token="confirmed",
+                                          candidate_ids=["fixture"], message="fixture")
 
 
 class WorkspaceSelectionTest(WorkspaceCase):

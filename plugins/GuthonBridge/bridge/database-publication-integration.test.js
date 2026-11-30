@@ -97,6 +97,12 @@ test(`DATABASE ${sourceType} publishes one frozen Workcopy through Nexus, paired
   const preflightReceipts = [];
   const identity = 'a'.repeat(32);
   const origin = 'https://platform.test';
+  const capabilities = '/databaseProcedureCapabilities?workspaceKey=' + encodeURIComponent(key);
+  const setUpload = async (enabled, address = origin) => {
+    const state = await call('workspace-source-settings', [], {action:'upload-show'});
+    return call('workspace-source-settings', [], {action:'upload-save', revision:state.revision, enabled,
+      ...(enabled ? {origin:address} : {})});
+  };
   const tab = {id:1,url:origin + '/guthon/'};
   const metadata = {mode:isPage ? 'platform' : 'procedure',systemId:isPage ? 'SYS-OTHER' : '',dataSourceId:isPage ? '' : 'DS-1'};
   const messages = [], errors = [], reports = [], subscriptions = [];
@@ -124,7 +130,7 @@ test(`DATABASE ${sourceType} publishes one frozen Workcopy through Nexus, paired
       }});`;
     server = spawn(process.execPath, simulated ? ['-e',start] : ['server.js'], {cwd:__dirname,
       env:{...process.env, GUTHON_TOOL_HOME:home, GUTHON_TOOL_PATH:python, GUTHON_TOOL_ENTRY:entry,
-        GUTHON_TOOL_MODE:mode, GUTHON_DATABASE_MANUAL_UPLOAD_ORIGIN:'',
+        GUTHON_TOOL_MODE:mode,
         GUTHON_BRIDGE_PORT:String(port), PYTHONDONTWRITEBYTECODE:'1'}, stdio:'ignore'});
     const deadline = Date.now() + 5000;
     while (true) {
@@ -256,6 +262,10 @@ test(`DATABASE ${sourceType} publishes one frozen Workcopy through Nexus, paired
     },
     context:{subscriptions}, getTool:() => tool, getWorkspaces:async () => [{...workspace,sourceMode}],
     sourceTree:{refresh() {}}, processClient:client,
+    databasePublicationMode:async (_home, workspaceKey) => {
+      assert.equal(workspaceKey, key);
+      return (await bridge(capabilities)).mode;
+    },
     async databaseBridgeRequest(_home, route, input) {
       const result = await bridge(route, input);
       if (route === '/databaseSourcePreflight') preflightReceipts.push(result.native);
@@ -312,29 +322,32 @@ test(`DATABASE ${sourceType} publishes one frozen Workcopy through Nexus, paired
   const list = () => bridge('/databaseProcedureOperations', {workspaceKey:key});
   const verify = operationId => bridge('/databaseProcedureVerify', {workspaceKey:key,contextId:browserContextId,operationId});
   await startBridge(false, false);
-  assert.equal((await bridge('/databaseProcedureCapabilities')).mode, 'closed');
-  for (const route of ['Publish','Verify','Operations','Payload']) {
-    await assert.rejects(bridge('/databaseProcedure' + route, {workspaceKey:key}), /上传当前关闭/);
-  }
+  assert.equal((await bridge(capabilities)).mode, 'closed');
+  await assert.rejects(bridge('/databaseProcedurePublish', {workspaceKey:key}), /当前项目已关闭源码上传/);
+  assert.deepEqual((await list()).operations, []);
+  assert.equal((await setUpload(true)).sourceUpload.origin, origin);
+  assert.equal((await bridge(capabilities)).mode, 'manual', 'packaged Bridge picks up the project setting without restart');
   await stopBridge();
   if (sourceType === 'form') {
     await startBridge(false, true, 'source-development');
-    assert.equal((await bridge('/databaseProcedureCapabilities')).mode, 'manual');
-    assert.deepEqual((await list()).operations, []);
     const review = await edit('publish-preview', {compareMirror:true});
     const configFile = workspace.configuration.path;
     const original = fs.readFileSync(configFile, 'utf8');
     const document = JSON.parse(original);
-    delete document.workspaces[key].page_origins;
+    const alternate = 'https://alternate.test';
+    document.workspaces[key].page_origins.push(alternate);
     fs.writeFileSync(configFile, JSON.stringify(document));
     try {
+      await setUpload(false);
+      assert.equal((await bridge(capabilities)).mode, 'closed', 'development also obeys the project switch');
+      await assert.rejects(bridge('/databaseProcedurePublish', {...source, workspaceKey:key}), /当前项目已关闭源码上传/);
+      await setUpload(true, alternate);
+      const selected = await edit('publish-preview', {compareMirror:true});
+      assert.notEqual(selected.reviewId, review.reviewId);
       await assert.rejects(bridge('/databaseProcedurePublish', {...source, workspaceKey:key, contextId:browserContextId,
-        reviewId:review.reviewId, sourceHash:review.sourceHash, compareMirror:true}), /基线或候选已变化/);
-      const unbound = await edit('publish-preview', {compareMirror:true});
-      await assert.rejects(bridge('/databaseProcedurePublish', {...source, workspaceKey:key, contextId:browserContextId,
-        reviewId:unbound.reviewId, sourceHash:unbound.sourceHash, compareMirror:true,
+        reviewId:selected.reviewId, sourceHash:selected.sourceHash, compareMirror:true,
         native:{origin, systemId:'SYS-1', pageId:sourceId, pageAlias:sourceId, pageType:'1', version:oldVersion}}),
-      /谷神地址或源码范围与项目登记不一致/);
+      /配对页签地址与当前项目的上传地址不一致/);
       assert.equal(writes, 0);
     } finally {
       fs.writeFileSync(configFile, original);
@@ -436,6 +449,13 @@ test(`DATABASE ${sourceType} publishes one frozen Workcopy through Nexus, paired
     else assert.match(reports.pop(), /三方合并冲突/);
     assert.equal(writes, 0);
     platform.content = baseline.content;
+    if (sourceType === 'form') {
+      confirmHook = async () => { await setUpload(false); };
+      await openChanges();
+      assert.match(reports.pop(), /当前项目已关闭源码上传/);
+      assert.equal(writes, 0);
+      await setUpload(true);
+    }
     confirmHook = () => {
       platform.version = 'page-stale';
       platform.content = editPage(JSON.parse(baseline.content), 'Changed after review');
@@ -541,6 +561,7 @@ test(`DATABASE ${sourceType} publishes one frozen Workcopy through Nexus, paired
     'matching content alone cannot prove which request wrote it');
   letReadProveOperation = true;
   choice = 'verify';
+  await setUpload(false);
   await openChanges();
   assert.deepEqual(errors, []);
   assert.match(messages.at(-1), /本地只读源码待更新.*继续检查上传结果/);

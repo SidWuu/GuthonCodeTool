@@ -17,6 +17,7 @@ from typing import Callable
 from urllib.parse import quote
 
 from common.page_projection import extract_page_scripts, pointer_parts, pointer_value
+from common.workspace_source_upload import require_enabled
 from providers.svn.checkout import (
     atomic_json,
     file_hash,
@@ -761,6 +762,7 @@ def preview(
         require_capability(workspace, "revert")
     elif action == "platform-save":
         require_capability(workspace, "platform_save")
+        require_enabled(workspace)
     else:
         raise SystemExit(f"Unsupported SVN selection action: {action}")
     session = load_session(workspace)
@@ -974,6 +976,7 @@ def platform_save(
     on_progress: ProgressCallback = None,
 ) -> dict:
     require_capability(workspace, "platform_save")
+    require_enabled(workspace)
     commit_message = str(message or "").strip()
     with operation_lock(workspace, "manifest-platform-save"):
         token_path, selected = _load_selection(
