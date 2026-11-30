@@ -1,4 +1,8 @@
 (function initFieldsMoverCore(global) {
+  const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
+  const fieldCode = value => typeof value === "string" && value.trim() !== "";
+  class MissingFieldProductSource extends Error {}
+
   function cloneValue(value, seen = new Map()) {
     if (value === null || typeof value !== "object") return value;
     if (seen.has(value)) return seen.get(value);
@@ -11,23 +15,38 @@
 
   // Only standalone inheritance statements are source expansion points. Mask
   // comments and literals first so their contents remain untouched.
-  function expandInheritedSource(source, product) {
+  function expandInheritedSource(source, product, location) {
     const masked = source.replace(
       /\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|##[^\r\n]*|'(?:\\[\s\S]|[^'\\])*'|"(?:\\[\s\S]|[^"\\])*"|`(?:\\[\s\S]|[^`\\])*`/g,
       (value) => value.replace(/[^\r\n]/g, " ")
     );
     const markers = [...masked.matchAll(/^[ \t]*(?:return[ \t]+)?@?inherit\(\);?[ \t]*\r?$/gm)];
     if (!markers.length && !/(?<![\w])@?inherit\s*\(/.test(masked)) return source;
-    if (markers.length !== 1) throw new Error("字段继承脚本无法安全展开，请核对源码");
+    if (markers.length !== 1) throw new Error(`${location} 的继承脚本无法安全展开，请核对源码`);
     const marker = markers[0];
     const remaining = masked.slice(0, marker.index) + masked.slice(marker.index + marker[0].length);
-    if (/(?<![\w])@?inherit\s*\(/.test(remaining)) throw new Error("字段继承脚本无法安全展开，请核对源码");
-    if (typeof product !== "string") throw new Error("字段缺少产品继承源码，无法复制");
+    if (/(?<![\w])@?inherit\s*\(/.test(remaining)) throw new Error(`${location} 的继承脚本无法安全展开，请核对源码`);
+    if (typeof product !== "string") throw new MissingFieldProductSource(`${location} 缺少产品继承源码，无法复制`);
     const expanded = source.slice(0, marker.index) + product + source.slice(marker.index + marker[0].length);
     return expanded.trim() ? expanded : "";
   }
 
-  function materializeFieldScripts(value, seen = new Set()) {
+  function productEvent(events, name) {
+    if (!record(events)) return undefined;
+    if (!Object.hasOwn(events, name)) return "";
+    return typeof events[name] === "string" ? events[name] : undefined;
+  }
+
+  function findSavedScriptNode(candidates, node, identityKeys) {
+    if (!Array.isArray(candidates) || !record(node)) return undefined;
+    const keys = identityKeys.filter(key => fieldCode(node[key]));
+    if (!keys.length) return undefined;
+    const matches = candidates.filter(candidate => record(candidate) && candidate.type === node.type &&
+      keys.every(key => candidate[key] === node[key]));
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  function materializeFieldScripts(value, saved, fieldId, path = "", seen = new Set()) {
     if (!value || typeof value !== "object" || seen.has(value)) return;
     seen.add(value);
     for (const [key, parentKey] of [["pageEvents", "superPageEvents"], ["serviceEvents", "superServiceEvents"]]) {
@@ -35,24 +54,31 @@
       const parent = value[parentKey];
       if (events && typeof events === "object") {
         Object.keys(events).forEach((name) => {
-          if (typeof events[name] === "string") {
-            const product = parent && typeof parent === "object" && !Array.isArray(parent)
-              ? (Object.hasOwn(parent, name) ? parent[name] : "") : undefined;
-            events[name] = expandInheritedSource(events[name], product);
-          }
+          if (typeof events[name] !== "string") return;
+          const product = productEvent(parent, name) ?? productEvent(saved?.[parentKey], name);
+          events[name] = expandInheritedSource(events[name], product, `字段 ${fieldId} 的 ${path}${key}.${name}`);
         });
       }
     }
-    if (typeof value.script === "string") value.script = expandInheritedSource(value.script, value.superScript);
+    if (typeof value.script === "string") {
+      const product = typeof value.superScript === "string" ? value.superScript : saved?.superScript;
+      value.script = expandInheritedSource(value.script, product, `字段 ${fieldId} 的 ${path}script`);
+    }
     Object.entries(value).forEach(([key, child]) => {
-      if (!["superPageEvents", "superServiceEvents", "superScript"].includes(key)) materializeFieldScripts(child, seen);
+      if (!child || typeof child !== "object" ||
+          ["pageEvents", "serviceEvents", "superPageEvents", "superServiceEvents", "superScript"].includes(key)) return;
+      // Designer lists can be reordered. An index is only useful in the diagnostic.
+      const savedChild = Array.isArray(value)
+        ? findSavedScriptNode(saved, child, ["id", "guid", "fieldId"]) : saved?.[key];
+      materializeFieldScripts(child, savedChild, fieldId, `${path}${key}.`, seen);
     });
   }
 
-  function cloneFields(fields) {
+  function cloneFields(fields, savedFields) {
     const copy = cloneValue(fields);
     copy.forEach((field) => {
-      materializeFieldScripts(field);
+      const saved = fieldCode(field?.fieldId) ? findSavedScriptNode(savedFields, field, ["fieldId", "id", "guid"]) : undefined;
+      materializeFieldScripts(field, saved, field?.fieldId || "（无编码）");
       if (field && "isProduct" in field) field.isProduct = 0;
     });
     return copy;
@@ -74,11 +100,9 @@
     return { toAppend, skippedDuplicate, skippedInvalid };
   }
 
-  const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
   const forbiddenKeys = new Set(["__proto__", "constructor", "prototype"]);
   const fixedFieldKeys = new Set(["fieldId", "id", "guid", "type", "isProduct", "tbId", "fdId",
     "colGroupType", "parentFieldId", "childFieldId", "bnts", "superScript", "superPageEvents", "superServiceEvents"]);
-  const fieldCode = value => typeof value === "string" && value.trim() !== "";
   const validIdentity = identity => record(identity) && fieldCode(identity.fieldId)
     && Object.entries(identity).every(([key, value]) => ["fieldId", "id", "guid"].includes(key) && fieldCode(value));
 
@@ -198,7 +222,7 @@
     return {writes, additions: additions.filter(entry => added.has(entry.field)), preview, already};
   }
 
-  const api = { cloneFields, planAppendFields, parseFieldBatch, planFieldBatch };
+  const api = { cloneFields, MissingFieldProductSource, planAppendFields, parseFieldBatch, planFieldBatch };
   global.GuthonFieldsMoverCore = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(globalThis);

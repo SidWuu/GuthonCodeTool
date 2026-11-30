@@ -141,7 +141,7 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
         await assertDatabaseWorkspace(workspaceKey, undefined, record.databaseIdentity.workspaceBinding);
         return journal.verify(workspaceKey, operationId, closeUnchanged);
       }
-      const context = await resolveContext(workspaceKey, contextId, record.databaseIdentity.workspaceBinding);
+      const context = await resolveContext(workspaceKey, contextId, record.databaseIdentity.workspaceBinding, true);
       if (context.pageOrigin !== record.target.origin) {
         throw new Error('核验页签与原发布操作不一致');
       }

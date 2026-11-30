@@ -43,14 +43,16 @@ def _entries(config):
 def _workspace(config, key, item, legacy):
     from common import gusen_hub as hub
     from common.workspace_layout import rules_directory
+    from common.workspace_source_upload import resolve_setting
     key = validate_workspace_key(key)
     metadata = config.get('_configuration', {})
     # Upgraded records retain the old provider options and layout as-is. Their
     # authoritative mode comes from the unified registration.
     mode_override = None
     layout = legacy
+    upload_setting = item.get('sourceUpload') if isinstance(item, dict) and not legacy else None
     if isinstance(item, dict) and 'legacyConfig' in item and legacy is None:
-        if metadata.get('schemaVersion') != 3 or set(item) != {'sourceMode', 'identity', 'legacyConfig'}:
+        if metadata.get('schemaVersion') != 3 or set(item) - {'sourceUpload'} != {'sourceMode', 'identity', 'legacyConfig'}:
             raise ValueError('Invalid upgraded workspace registration')
         identity = item['identity']
         modes = {'products': ('PRD', 'PRODUCT'), 'projects': ('PRJ', 'PROJECT')}
@@ -86,7 +88,7 @@ def _workspace(config, key, item, legacy):
             mode, mode_source = mode_override, 'unified-config'
         display = prefix + ' ' + item['name'].strip()
     else:
-        allowed = {'name', 'directory', 'aliases', 'datasource', 'systems', 'page_origins'}
+        allowed = {'name', 'directory', 'aliases', 'datasource', 'systems', 'page_origins', 'sourceUpload'}
         if metadata.get('schemaVersion', 2) == 3:
             allowed |= {'sourceMode', 'root', 'paths', 'svn', 'identity', 'include', 'exclude', 'extra_where'}
         if set(item) - allowed:
@@ -145,6 +147,7 @@ def _workspace(config, key, item, legacy):
     if mode == 'database':
         capabilities['source.read'] = True
     capabilities['database.diagnose'] = True
+    page_origins = item.get('page_origins') or []
     result = {'workspaceKey': key, 'id': identifier, 'name': item['name'].strip(), 'displayName': display,
               'aliases': list(dict.fromkeys(x.strip() for x in aliases)), 'kind': kind, 'layer': layer,
               'scopeId': identifier, 'type': 'project' if layer == 'PROJECT' else 'product' if layer == 'PRODUCT' else '',
@@ -156,7 +159,8 @@ def _workspace(config, key, item, legacy):
               'indexPath': context / 'index.db', 'statePath': context / 'state.json',
               'config': item, 'configDir': Path(CONFIG_DIR), 'configuration': metadata,
               'datasourceName': datasource_name, 'datasource': datasource,
-              'systemMappings': mappings, 'pageOrigins': item.get('page_origins') or [],
+              'systemMappings': mappings, 'pageOrigins': page_origins,
+              'sourceUpload': resolve_setting(upload_setting, mode, page_origins),
               'capabilities': capabilities, 'executionReady': True, **source}
     if mode == 'svn' and result['svn']['checkoutLayout'] == 'legacy-sparse':
         result['workcopyDir'] = root / 'source/workcopy'
@@ -397,6 +401,7 @@ def workspace_summary(config, workspace):
             "displayName",
             "aliases",
             "sourceMode",
+            "sourceUpload",
             "capabilities",
             "sourceModeSource",
         )

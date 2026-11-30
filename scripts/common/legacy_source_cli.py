@@ -256,7 +256,7 @@ def _run(command, args, config, workspace):
             print(json.dumps({"ok":True,"workspaceKey":workspace["workspaceKey"],**result},ensure_ascii=False))
             return 0
         if args and args[0] in {"edit-read", "edit-preview", "edit-save", "edit-comparison",
-                                 "publish-preview", "publish-confirm"}:
+                                 "publish-preview", "publish-confirm", "revert-preview", "revert-confirm"}:
             from common.database_workcopy_edit import run as workcopy_edit
 
             if len(args) != 1 or mode != "database" or not workspace["capabilities"].get("workcopy.open"):

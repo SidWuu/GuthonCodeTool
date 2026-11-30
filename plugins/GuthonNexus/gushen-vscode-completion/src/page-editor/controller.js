@@ -591,9 +591,10 @@ class PageEditorController {
       if (session.draft.operations().length) await this.save(session);
     }
   }
-  hasUnsavedDrafts(workspaceKey, home) {
+  hasUnsavedDrafts(workspaceKey, home, sourcePath) {
     return [...this.pages.values()].some(session =>
-      session.identity.workspaceKey === workspaceKey && session.identity.home === home && hasUnsavedDraft(session));
+      session.identity.workspaceKey === workspaceKey && session.identity.home === home
+      && (sourcePath === undefined || session.identity.sourcePath === sourcePath) && hasUnsavedDraft(session));
   }
   dispose() {
     if(this.disposed) return;

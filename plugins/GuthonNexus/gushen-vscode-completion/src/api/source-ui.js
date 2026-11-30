@@ -5,6 +5,7 @@ const {sourcePathAllowed}=require('./source-watcher');
 const {selectUploadFiles}=require('./upload-review');
 const {filterChildren}=require('./tree-filter');
 const {SourceDiffProvider}=require('./source-diff');
+const {UPLOAD_DISABLED}=require('../workspace-source-upload');
 const {MODULE_STYLES,SOURCE_CATEGORIES,sourceTreeIcon,sourceTreeIdentity,datasourceTreeName,compareDatasourceIds}=require('../source/tree-styles');
 
 const INHERITED_COMPANION_TYPES=new Set(['page-inherit','procedure-inherit','system-script-inherit']);
@@ -802,6 +803,7 @@ class ApiSourceUI {
     await this.updateScm(key);this.onUpdated?.();if(failure) throw failure;return results;
   }
   async upload(key, paths, {scmMode,remark=''}={}) {
+    if (this.workspaces.get(key)?.sourceUpload?.enabled === false) throw new Error(UPLOAD_DISABLED);
     const {selectionVersion,scopeGeneration}=this;
     const state=await this.status(key);
     const files=state.files || [];

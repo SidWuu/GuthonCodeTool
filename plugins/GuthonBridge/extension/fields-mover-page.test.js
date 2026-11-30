@@ -4,20 +4,21 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const core = require("./fields-mover-core");
 
-function mover(source) {
+function mover(source, fetch = async () => { throw new Error("unexpected platform request"); }) {
   let current = source;
   let currentPage = "PG-FIXTURE";
   const code = fs.readFileSync(require.resolve("./page-bridge.js"), "utf8");
   const selected = {get children() {return current.children || [];}, querySelector: selector =>
     current.columns && selector === ".input-box" ? null : {querySelectorAll: () => []}};
   const context = { window: { GuthonFieldsMoverCore: core }, getVueInstance: element => element?.vue || current,
-    getCurrentPageCode: () => currentPage, isVisible: () => true,
+    getCurrentPageCode: () => currentPage, isVisible: () => true, fetch, URLSearchParams, AbortSignal,
     document: { querySelectorAll: () => [selected] } };
+  vm.runInNewContext(code.slice(code.indexOf("  function toFormBody"), code.indexOf("  function collectMatches")), context);
   vm.runInNewContext(code.slice(code.indexOf("  let copiedFields = null;"), code.indexOf("  function getAllVueInstances()")), context);
   return { context, select: (value) => { current = value; }, openPage: id => { currentPage = id; } };
 }
 
-test("hidden fields are selectable and paste into hideFields with cross-list deduplication", () => {
+test("hidden fields are selectable and paste into hideFields with cross-list deduplication", async () => {
   const source = { fields: [{ fieldId: "A", label: "Visible" }], hideFields: [
     { fieldId: "B", label: "Hidden", pageEvents: { onChangeScript: "@inherit();" }, superPageEvents: {} },
     { fieldId: "C" }
@@ -28,7 +29,7 @@ test("hidden fields are selectable and paste into hideFields with cross-list ded
     { index: 1, label: "Hidden", fieldId: "B", hidden: true },
     { index: 2, label: "C", fieldId: "C", hidden: true }
   ]);
-  context.copyFieldsMoverSource({ indexes: [0, 1, 2, 1] });
+  await context.copyFieldsMoverSource({ indexes: [0, 1, 2, 1] });
   const target = { fields: [{ fieldId: "C" }], hideFields: [{ fieldId: "A" }] };
   select(target);
   const result = context.pasteFieldsMoverSource();
@@ -38,6 +39,77 @@ test("hidden fields are selectable and paste into hideFields with cross-list ded
   assert.equal(target.hideFields[1].pageEvents.onChangeScript, "");
   assert.equal(source.hideFields[0].pageEvents.onChangeScript, "@inherit();");
   assert.equal(context.pasteFieldsMoverSource().pasted, 0);
+});
+
+test("field copy recovers product scripts from the exact native PAGE component in one read", async () => {
+  const pageId = "PG-FIXTURE", version = "designer-version", systemId = "SYS-FIXTURE";
+  const live = { columns: [{ fieldId: "PR_ITEM", type: "text", id: "field-a",
+    pageEvents: { onChangeScript: "@inherit();\nunsavedProjectChange();" } }], hideFields: [
+    { fieldId: "PR_HIDDEN", type: "text", serviceEvents: { beforeSaveScript: "@inherit();" } },
+    { fieldId: "PR_LOCAL", type: "text", pageEvents: { onChangeScript: "inherit();" },
+      superPageEvents: { onChangeScript: "designerParent();" } }
+  ], $parent: { pageId, pageVersion: version, systemId, pageBean: {pageId} } };
+  const component = { info: {guid: "selected-component"}, $refs: {
+    gdTableBase: {form: {id: "table-id"}, $refs: {table: live}}
+  } };
+  live.children = [{classList: {contains: type => type === "table-main"}, vue: component}];
+  const saved = {type: "table-main", id: "table-id", guid: "selected-component", fields: [
+    {...live.columns[0], pageEvents: {onChangeScript: "savedProjectChange();"},
+      superPageEvents: {onChangeScript: "productChange();"}},
+    {...live.hideFields[0], superServiceEvents: {beforeSaveScript: "productSave();"}},
+    {...live.hideFields[1], superPageEvents: {onChangeScript: "savedParent();"}}
+  ]};
+  const decoy = {...saved, guid: "other-component", id: "other-table",
+    fields: [{...saved.fields[0], superPageEvents: {onChangeScript: "wrongParent();"}}]};
+  const bean = {pageId, systemId, views: {rows: [{component: decoy}, {component: saved}]}};
+  const calls = [];
+  const { context, select } = mover(live, async (url, request) => {
+    calls.push({url, method: request.method, credentials: request.credentials, body: request.body.toString()});
+    return {ok: true, text: async () => JSON.stringify({code: 0, data: {bean, version}})};
+  });
+  assert.equal((await context.copyFieldsMoverSource({indexes: [2]})).copied, 1);
+  assert.equal(calls.length, 0);
+  assert.equal((await context.copyFieldsMoverSource({indexes: [0, 1, 2]})).copied, 3);
+  assert.deepEqual(calls, [{url: "/develop/dev/pages/getPageModuleXml.htm", method: "POST",
+    credentials: "include", body: "pageId=PG-FIXTURE"}]);
+  const target = { columns: [], hideFields: [] };
+  select(target);
+  assert.equal(context.pasteFieldsMoverSource().pasted, 3);
+  assert.equal(target.columns[0].pageEvents.onChangeScript, "productChange();\nunsavedProjectChange();");
+  assert.equal(target.hideFields[0].serviceEvents.beforeSaveScript, "productSave();");
+  assert.equal(target.hideFields[1].pageEvents.onChangeScript, "designerParent();");
+  assert.equal(live.columns[0].pageEvents.onChangeScript, "@inherit();\nunsavedProjectChange();");
+});
+
+test("missing or unverified product scripts report the field and event before copying the batch", async () => {
+  const pageId = "PG-FIXTURE", version = "designer-version";
+  const live = {param: {id: "form-id"}, fields: [{fieldId: "GOOD"}, {fieldId: "PR_ITEM", id: "field-a",
+    pageEvents: {onChangeScript: "@inherit();"}}], $parent: {pageId, pageVersion: version, pageBean: {pageId}}};
+  live.children = [{classList: {contains: type => type === "input-box"}, vue: {
+    info: {guid: "form-guid"}, $refs: {gdInputBox: live}
+  }}];
+  const saved = {type: "input-box", id: "form-id", guid: "form-guid", fields: [
+    {...live.fields[1], superPageEvents: {onChangeScript: "product();"}}
+  ]};
+  const fixture = (component, overrides = {}) => ({version,
+    bean: {pageId, views: {rows: [{component}]}}, ...overrides});
+  const missing = /字段 PR_ITEM 的 pageEvents\.onChangeScript 缺少产品继承源码/;
+  const scenarios = [
+    fixture(saved, {version: "other-version"}),
+    fixture({...saved, guid: "other-component"}),
+    fixture({...saved, fields: [{...saved.fields[0], id: "other-field"}]}),
+    fixture({...saved, fields: [...saved.fields, ...saved.fields]}),
+    fixture({...saved, fields: live.fields}),
+    null
+  ];
+  for (const data of scenarios) {
+    const {context} = mover(live, async () => {
+      if (!data) throw new Error("network error");
+      return {ok: true, text: async () => JSON.stringify({code: 0, data})};
+    });
+    await assert.rejects(context.copyFieldsMoverSource({indexes: [0, 1]}), missing);
+    assert.throws(() => context.pasteFieldsMoverSource(), /没有已复制的字段/);
+  }
 });
 
 const batch = {
@@ -138,10 +210,10 @@ test("first fields reach the native lists read by search, input and table serial
   }
 });
 
-test("table columns and missing target hidden array use the same copy flow", () => {
+test("table columns and missing target hidden array use the same copy flow", async () => {
   const source = { columns: [{ fieldId: "A" }], hideFields: [{ fieldId: "B" }] };
   const { context, select } = mover(source);
-  context.copyFieldsMoverSource({ indexes: [0, 1] });
+  await context.copyFieldsMoverSource({ indexes: [0, 1] });
   let reactiveSets = 0;
   const target = { columns: [], $set: (object, key, value) => { reactiveSets++; object[key] = value; } };
   select(target);

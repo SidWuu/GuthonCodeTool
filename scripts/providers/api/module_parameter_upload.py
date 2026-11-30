@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from common.persistence import atomic_text, file_lock
+from common.workspace_source_upload import require_enabled
 from .client import ApiError
 from .download import records
 from .store import ApiStore, digest
@@ -92,6 +93,7 @@ def prepare(workspace, client, payload):
 
 
 def upload(workspace, client, payload):
+    require_enabled(workspace)
     plan_id=_identifier(payload.get("planId"));directory,_=api_paths(workspace)
     plan=json.loads((directory/"module-upload-plans"/(plan_id+".json")).read_text())
     calculated=digest(json.dumps({key:value for key,value in plan.items() if key!="planHash"},sort_keys=True,ensure_ascii=False))

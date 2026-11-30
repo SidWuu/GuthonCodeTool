@@ -102,7 +102,7 @@ async function ensurePageBridge() {
       }
       clearTimeout(timer);
       window.removeEventListener("message", onMessage);
-      resolve({ ready: Boolean(data.ok), fieldsMover: Boolean(data.data?.fieldsMover) && data.data?.ready === "20261127.3" });
+      resolve({ ready: Boolean(data.ok), fieldsMover: Boolean(data.data?.fieldsMover) && data.data?.ready === "20261130.1" });
     }
 
     window.addEventListener("message", onMessage);
@@ -114,7 +114,7 @@ async function ensurePageBridge() {
   async function injectPageScript(name) {
     await new Promise((resolve, reject) => {
       const script = document.createElement("script");
-      script.src = `${runtime.getURL(name)}?v=20261127.3`;
+      script.src = `${runtime.getURL(name)}?v=20261130.1`;
       script.dataset.source = "guthon-bridge";
       script.onload = () => { script.remove(); resolve(); };
       script.onerror = () => { script.remove(); reject(new Error("页面桥接脚本加载失败")); };
@@ -554,6 +554,7 @@ async function showFieldsMoverOverlay(root) {
     <div class="guthon-bridge-fields-mover-panel">
       <div class="guthon-bridge-fields-mover-head"><strong>复制字段</strong><button type="button" class="el-button el-button--default el-button--mini is-plain guthon-bridge-fields-mover-close">关闭</button></div>
       <div class="guthon-bridge-fields-mover-list">${fields.map((field) => `<label class="guthon-bridge-fields-mover-item${field.hidden ? " is-hidden" : ""}"><input type="checkbox" data-index="${field.index}" /><span>${escapeHtml(field.label)}${field.hidden ? "（隐藏）" : ""} <span class="guthon-bridge-fields-mover-meta">${escapeHtml(field.fieldId || "无字段编码")}</span></span></label>`).join("") || "当前组件没有字段"}</div>
+      <div class="guthon-bridge-fields-mover-error" role="alert"></div>
       <div class="guthon-bridge-fields-mover-actions"><button type="button" class="el-button el-button--default el-button--mini is-plain guthon-bridge-fields-mover-select-all">全选</button><button type="button" class="el-button el-button--default el-button--mini is-plain guthon-bridge-fields-mover-copy">复制</button><button type="button" class="el-button el-button--default el-button--mini is-plain guthon-bridge-fields-mover-cancel">取消</button></div>
     </div>`;
   const close = () => removeNode(FIELDS_MOVER_OVERLAY_ID);
@@ -562,11 +563,17 @@ async function showFieldsMoverOverlay(root) {
   overlay.querySelector(".guthon-bridge-fields-mover-select-all").addEventListener("click", () => {
     overlay.querySelectorAll("input[data-index]").forEach((item) => { item.checked = true; });
   });
-  overlay.querySelector(".guthon-bridge-fields-mover-copy").addEventListener("click", async () => {
+  const copyButton = overlay.querySelector(".guthon-bridge-fields-mover-copy");
+  const copyError = overlay.querySelector(".guthon-bridge-fields-mover-error");
+  copyButton.addEventListener("click", async () => {
     const indexes = Array.from(overlay.querySelectorAll("input[data-index]:checked")).map((item) => Number(item.dataset.index));
+    copyError.textContent = "";
+    copyButton.disabled = true;
     const copied = await runPageCommand("copyFieldsMoverSource", { indexes });
+    copyButton.disabled = false;
+    if (!overlay.isConnected) return;
     if (!copied?.ok) {
-      setMessage(root, copied?.message || "复制字段失败", "error");
+      copyError.textContent = copied?.message || "复制字段失败";
       return;
     }
     setMessage(root, `已复制 ${copied.data.copied} 个字段`, "success");

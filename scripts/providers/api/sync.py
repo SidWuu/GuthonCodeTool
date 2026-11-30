@@ -12,6 +12,7 @@ import stat
 import uuid
 from urllib.parse import quote
 from common.persistence import atomic_bytes, atomic_text, file_lock
+from common.workspace_source_upload import require_enabled
 from .client import ApiError
 from . import baseline, page_source
 from .download import download, download_prefixes, fetch_object, fetch_system_menu, files_from_item, records, BASE
@@ -607,6 +608,7 @@ UPLOADS = {
 
 
 def upload(workspace, client, payload):
+    require_enabled(workspace)
     store = ApiStore(workspace)
     directory, _ = api_paths(workspace)
     paths = payload.get("paths")
