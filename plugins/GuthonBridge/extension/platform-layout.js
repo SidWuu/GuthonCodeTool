@@ -5,11 +5,40 @@
     'gdpaas_sys_views', 'gdpaas_basesetup_scheduler', 'gdpaas_basesetup_billcode', 'gdpaas_basesetup_codes'
   ]);
   const prefix = 'guthon-layout-';
+  const fixedColumnMetrics = {
+      '--guthon-layout-body-height': body => body.clientHeight,
+      '--guthon-layout-horizontal-scrollbar': body => body.offsetHeight - body.clientHeight,
+      '--guthon-layout-vertical-scrollbar': body => body.offsetWidth - body.clientWidth,
+  };
+
+  function fixedColumns(table) {
+      return Array.from(table.children).filter(child => child.matches('.el-table__fixed, .el-table__fixed-right'));
+  }
+
+  function clearFixedColumnMetrics(table) {
+      for (const property of Object.keys(fixedColumnMetrics)) table.style.removeProperty(property);
+  }
 
   function start() {
     const marked = new Map();
+    let observedBodies = new Map();
     let frame = null;
     let stopped = false;
+    const bodyResize = new ResizeObserver(entries => {
+        for (const { target: body } of entries) {
+            const table = observedBodies.get(body);
+            if (!table) continue;
+            // Element's fixed columns mirror the body scroll. Reserve the actual scrollbar space.
+            const sizes = Object.entries(fixedColumnMetrics).map(([property, measure]) => [property, `${measure(body)}px`]);
+            for (const [property, size] of sizes) {
+                if (table.style.getPropertyValue(property) !== size) table.style.setProperty(property, size);
+            }
+            for (const column of fixedColumns(table)) {
+                const copy = column.querySelector('.el-table__fixed-body-wrapper');
+                if (copy && copy.scrollTop !== body.scrollTop) copy.scrollTop = body.scrollTop;
+            }
+        }
+    });
     function visible(element) {
       // Vue v-show can hide an ancestor previously marked display:flex !important.
       for (let node = element; node; node = node.parentElement) {
@@ -21,6 +50,7 @@
       frame = null;
       if (stopped) return;
       const desired = new Map();
+      const desiredBodies = new Map();
       const mark = (element, role) => {
         if (!desired.has(element)) desired.set(element, new Set());
         desired.get(element).add(prefix + role);
@@ -63,8 +93,13 @@
             if (node === root) break;
           }
           for (const child of list.children) {
-            if (cards && child.matches('.table-context')) mark(child, 'scroller');
-            else if (child.matches('.el-table')) mark(child, 'table');
+            if (cards && child.matches('.table-context')) {
+                mark(child, 'scroller');
+            } else if (child.matches('.el-table')) {
+                mark(child, 'table');
+                const body = Array.from(child.children).find(node => node.matches('.el-table__body-wrapper'));
+                if (body && fixedColumns(child).length) desiredBodies.set(body, child);
+            }
           }
         }
         if (lists.length) {
@@ -87,6 +122,15 @@
       }
       marked.clear();
       for (const entry of desired) marked.set(...entry);
+      for (const [body, table] of observedBodies) {
+          if (desiredBodies.get(body) === table) continue;
+          bodyResize.unobserve(body);
+          clearFixedColumnMetrics(table);
+      }
+      for (const [body, table] of desiredBodies) {
+          if (observedBodies.get(body) !== table) bodyResize.observe(body);
+      }
+      observedBodies = desiredBodies;
     }
     function schedule() {
       if (frame === null && !stopped) frame = requestAnimationFrame(refresh);
@@ -102,6 +146,9 @@
     return () => {
       stopped = true;
       observer.disconnect();
+      bodyResize.disconnect();
+      for (const table of observedBodies.values()) clearFixedColumnMetrics(table);
+      observedBodies.clear();
       if (frame !== null) cancelAnimationFrame(frame);
       window.removeEventListener('resize', schedule);
       window.removeEventListener('hashchange', schedule);

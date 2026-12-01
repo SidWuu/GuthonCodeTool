@@ -278,9 +278,10 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
     const rightUri = editable ? await databaseCodeEditor().uriFor({
         ...identity, ...(identity.sourceType === 'page' && extension === 'gss' ? {jsonPointer:'/compScript'} : {}),
     }) : undefined;
-    return databaseDiffEditor.show(before, after, {
+    await databaseDiffEditor.show(before, after, {
         beforeName:`baseline.${extension}`, afterName:`workcopy.${extension}`, title, rightUri, editorOptions,
     });
+    return rightUri;
   }
   async function showDatabaseRawPageDiff() {
     const input = vscode.window.tabGroups?.activeTabGroup?.activeTab?.input;
@@ -298,7 +299,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
     }
     return showRawDatabaseDiff({...snapshot, title:`${snapshot.title} · 原始源码对比`});
   }
-  async function showDatabaseDiff(identity, result, title, editable = false, editorOptions) {
+  async function showDatabaseDiff(identity, result, title, {editable = false, editorOptions, raw = false} = {}) {
     const isPage = identity.sourceType === 'page';
     const snapshot = {identity, before:result.baseContent, after:result.content, title,
       extension:isPage ? 'json' : 'gss', editable, editorOptions, sourceHash:result.sourceHash};
@@ -310,6 +311,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
         const [before, after] = models.map(model => model.compScript ?? '');
         return showRawDatabaseDiff({...snapshot, before, after, extension:'gss'});
       }
+      if (raw) return showRawDatabaseDiff(snapshot);
       const {before, after} = snapshot;
       const projection = await databaseRequest(identity, 'page-diff', {before, after, ...(identity.pageAlias ? {pageAlias:identity.pageAlias} : {})});
       if (projection.view === 'readable') {
@@ -334,7 +336,8 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
       return;
     }
     const base=compareMirror?'当前同步镜像':result.trustedBaseline?'编辑基线':'当前同步镜像（历史基线未知）';
-    return showDatabaseDiff(identity, result, `${identity.documentName} · ${base} ↔ Workcopy`, editable, editorOptions);
+    await showDatabaseDiff(identity, result, `${identity.documentName} · ${base} ↔ Workcopy`, {editable, editorOptions});
+    return result;
   }
   async function resolveDatabaseMerge(workspace, record) {
       const home = getTool()?.toolHome;
@@ -351,35 +354,61 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
       if (!fresh || !(fresh.needsMerge || fresh.needsReview)) {
           return vscode.window.showInformationMessage('此源码没有需要处理的双边改动');
       }
+      await checkScope();
       const identity = databaseEditIdentity(workspace, {record:fresh}, home);
+      const item = {record:fresh};
+      const comparison = await compareDatabaseSource(workspace, item, true);
+      if (!comparison) return;
+      await checkScope();
+      const keep = '保留本地内容';
+      const mirror = '采用同步镜像内容';
+      const edit = '打开原始源码手工合并';
       const picked = await vscode.window.showQuickPick([
+          {label:keep, action:'manual', description:'使用已保存的 Workcopy，并将当前同步镜像设为编辑基线'},
+          {label:mirror, action:'mirror', description:'以当前同步镜像覆盖 Workcopy'},
+          {label:edit, action:'edit', description:'在右侧编辑并保存 Workcopy'},
           {label:'自动合并', action:'auto', description:'根据编辑基线合并两边的改动，预览后保存到 Workcopy'},
-          {label:'打开差异手工合并', action:'edit', description:'在右侧编辑并保存 Workcopy'},
-          {label:'标记人工合并已完成', action:'manual', description:'审阅已保存的结果，并将同步镜像登记为新基线'},
-      ], {title:`处理 DATABASE 源码冲突 · ${changeLabel(record)}`});
+      ], {title:`处理 DATABASE 源码冲突 · ${changeLabel(record)}`, placeHolder:'左侧为当前同步镜像，右侧为已保存的 Workcopy'});
       if (!picked) return;
       await checkScope();
-      if (picked.action === 'edit') return compareDatabaseSource(workspace, {record:fresh}, true, true);
-      const resolution = picked.action;
-      const preview = await databaseRequest(identity, 'merge-preview', {resolution});
-      if (preview.state === 'CONFLICT' || preview.state === 'NO_BASELINE') {
-          const detail = preview.state === 'CONFLICT' ? describeDatabaseConflicts(preview) : '缺少可核验的编辑基线';
-          const manual = '打开差异手工合并';
-          if (await vscode.window.showWarningMessage('此源码需要人工合并', {modal:true, detail}, manual) === manual) {
-              await checkScope();
-              return compareDatabaseSource(workspace, {record:fresh}, true, true);
+      let resolution = picked.action;
+      let preview;
+      if (resolution !== 'edit') {
+          preview = await databaseRequest(identity, 'merge-preview', {resolution,
+              expectedMirrorHash:comparison.baseHash, expectedSourceHash:comparison.sourceHash});
+          if (preview.state === 'CONFLICT' || preview.state === 'NO_BASELINE') {
+              const detail = preview.state === 'CONFLICT' ? describeDatabaseConflicts(preview) : '缺少可核验的编辑基线';
+              if (await vscode.window.showWarningMessage('此源码需要人工合并', {modal:true, detail}, edit) !== edit) return;
+              resolution = 'edit';
           }
-          return;
       }
-      if (preview.state !== 'READY') return vscode.window.showInformationMessage('此源码没有需要处理的双边改动');
-      await checkScope();
-      if (resolution === 'auto') {
-          await showDatabaseDiff(identity, preview, `${identity.documentName} · Workcopy ↔ 自动合并候选`);
-      } else {
-          await compareDatabaseSource(workspace, {record:fresh}, true);
+      const manualEditing = resolution === 'edit';
+      if (manualEditing) {
+          await checkScope();
+          const rightUri = await showDatabaseDiff(identity, comparison,
+              `${identity.documentName} · 当前同步镜像 ↔ Workcopy · 手工合并`, {editable:true, raw:true});
+          if (!comparison.baseHash) return;
+          if (await vscode.window.showInformationMessage(`${changeLabel(record)} · 在右侧保存合并结果后，选择保留本地内容`, keep) !== keep) return;
+          await checkScope();
+          resolution = 'manual';
+          const expectedSourceHash = databaseCodeEditor().record(rightUri).value.sourceHash;
+          preview = await databaseRequest(identity, 'merge-preview', {resolution, expectedMirrorHash:comparison.baseHash, expectedSourceHash});
       }
-      const confirm = resolution === 'auto' ? '保存自动合并结果' : '确认人工合并完成';
-      if (await vscode.window.showInformationMessage(`${changeLabel(record)} · 核对差异后确认本地合并`, confirm) !== confirm) return;
+      if (preview.state !== 'READY') {
+          await refreshDatabaseChanges(workspace.workspaceKey);
+          return vscode.window.showInformationMessage('此源码没有需要处理的双边改动');
+      }
+      if (!manualEditing) {
+          await checkScope();
+          if (resolution === 'mirror') {
+              if (await vscode.window.showWarningMessage(
+                  `${changeLabel(record)} · 使用当前同步镜像覆盖 Workcopy 的已保存内容？`, {modal:true}, mirror) !== mirror) return;
+          } else {
+              if (resolution === 'auto') await showDatabaseDiff(identity, preview, `${identity.documentName} · Workcopy ↔ 自动合并候选`);
+              const confirm = resolution === 'auto' ? '保存自动合并结果' : keep;
+              if (await vscode.window.showInformationMessage(`${changeLabel(record)} · 核对差异后确认本地合并`, confirm) !== confirm) return;
+          }
+      }
       await checkScope();
       const result = await databaseRequest(identity, 'merge-confirm', {resolution, reviewId:preview.reviewId});
       if (!['MERGED','BASELINE_PENDING'].includes(result.state)) throw new Error('同步镜像或工作副本已变化，请重新审阅后合并');
@@ -388,7 +417,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
       if (result.state === 'MERGED') return vscode.window.showInformationMessage('本地合并已完成');
   }
   const databaseTree=createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelected,getTool,
-    edit:editDatabase,compareSource:compareDatabaseSource,
+    edit:editDatabase,compareSource:compareDatabaseSource,resolveConflict:resolveDatabaseMerge,
     openCopy:(workspace,item)=>databaseCodeEditor().open(databaseEditIdentity(workspace,item,getTool()?.toolHome))});
   function sourceSettingsRequest(workspace) {
     const home = getTool()?.toolHome;
@@ -999,7 +1028,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
               sourceHash:preview.sourceHash,
           };
           const title = `${identity.documentName} · 谷神最新源码 ↔ ${merged ? '三方合并候选' : 'Workcopy'}`;
-          return showDatabaseDiff(identity, compare, title, !merged && (latestContent !== undefined || merge?.state === 'CONFLICT'));
+          return showDatabaseDiff(identity, compare, title, {editable:!merged && (latestContent !== undefined || merge?.state === 'CONFLICT')});
       };
       let chosen = [...byPath.keys()];
       if (!scmScope) {
@@ -1224,7 +1253,9 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
           return resolveDatabaseMerge(workspace, selectedChanges.get(paths[0]));
       }
       if (action === 'diff' && paths.length === 1) {
-          return compareDatabaseSource(workspace, { record: selectedChanges.get(paths[0]) }, true, false, editorOptions);
+          const record = selectedChanges.get(paths[0]);
+          if (record.needsMerge || record.needsReview) return resolveDatabaseMerge(workspace, record);
+          return compareDatabaseSource(workspace, { record }, true, false, editorOptions);
       }
       if (scope.mutating) throw new Error('当前项目正在审阅或处理 DATABASE 源码，请等待本次操作结束');
       scope.mutating = true;

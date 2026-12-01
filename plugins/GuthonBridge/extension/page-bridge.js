@@ -383,22 +383,16 @@
     }
   }
 
-  function requestProcedureCallers(target) {
-    const key = `${target.procedureKeyword}.${target.funId}`;
-    if (lastCallersRequest === key) {
+  function requestCallRelations() {
+    const now = Date.now();
+    if (now - lastCallRelationRequest < 500) {
       return;
     }
-    lastCallersRequest = key;
-    setTimeout(() => {
-      if (lastCallersRequest === key) {
-        lastCallersRequest = "";
-      }
-    }, 500);
+    lastCallRelationRequest = now;
     window.postMessage(
       {
         source: "guthon-page-bridge",
-        event: "procedure-callers-request",
-        data: target
+        event: "call-relations-request"
       },
       location.origin
     );
@@ -416,6 +410,25 @@
   }
 
   async function openModuleCaller(payload) {
+    let platformPage;
+    if (payload.systemId) {
+        const base = await postForm("/develop/dev/pages/getPageBaseInfo.htm", { pageId: payload.source_id });
+        const page = base?.data?.page;
+        if (base.code === 0 && page?.pageId === payload.source_id && page.systemId === payload.systemId) {
+            platformPage = page;
+        } else {
+            const tree = await postForm("/develop/dev/models/list.htm", { systemId: payload.systemId });
+            if (tree.code !== 0 || !Array.isArray(tree.data?.list)) throw new Error("无法读取目标系统的模块目录");
+            const matches = [];
+            walk(tree.data.list, item => {
+                if (item.pageId === payload.source_id && (!item.systemId || item.systemId === payload.systemId)) {
+                    matches.push(item);
+                }
+            });
+            if (matches.length !== 1) throw new Error("目标系统内没有唯一的 PAGE 身份");
+            platformPage = { ...matches[0], systemId: payload.systemId };
+        }
+    }
     const router = findVueRouter();
     if (!router) {
       throw new Error("未找到谷神页面路由");
@@ -447,7 +460,10 @@
         const matches = new Map();
         for (const candidate of instances.filter(vm => Array.isArray(vm.modules))) {
           walk(candidate.modules, item => {
-            if (String(item.pageId || '') === payload.source_id) matches.set(item, candidate);
+            if (String(item.pageId || '') === payload.source_id && (!payload.systemId
+                || (item.systemId || candidate.$store?.state?.modeDev?.systemId) === payload.systemId)) {
+                matches.set(item, candidate);
+            }
           });
         }
         if (matches.size > 1) throw new Error('平台对象树存在多个精确 PAGE 候选，请先选择应用系统');
@@ -456,7 +472,7 @@
       const developVm = instances.find(
         (vm) => vm?.$options?.name === "gdpaas_dev_modules" && typeof vm.onOpenPage === "function"
       ) || (typeof treeVm?.$parent?.onOpenPage === "function" ? treeVm.$parent : null);
-      let page = exactPage;
+      let page = exactPage || platformPage;
       if (!payload.exact) walk(treeVm?.modules, (item) => {
         if (String(item.pageId || "") === String(payload.source_id || "")) {
           page = item;
@@ -489,7 +505,7 @@
   let navigationBusy = false;
   const minimizedScriptEditors = new Map();
   let suppressContextMenuUntil = 0;
-  let lastCallersRequest = "";
+  let lastCallRelationRequest = 0;
   let procedureTitleLink = null;
   const procedureTitleHighlight = "guthon-procedure-title-link";
 
@@ -799,7 +815,7 @@
     }
     event.preventDefault();
     event.stopPropagation();
-    requestProcedureCallers(target);
+    requestCallRelations();
   }
 
   function onProcedureTitleMove(event) {
@@ -973,7 +989,7 @@
               minimizeScriptEditor(element);
               await openModuleCaller({ source_id: hit.component.componentId, exact: true });
             } else if (hit.definition) {
-              requestProcedureCallers(hit.target);
+              requestCallRelations();
             } else {
               await navigateToProcedure(hit.target, element);
             }
@@ -1614,6 +1630,50 @@
     return result;
   }
 
+  function inspectRelationTarget() {
+      const selection = Array.from(document.querySelectorAll('[role="tab"][aria-selected="true"][id^="tab-PR-"]')).find(isVisible);
+      const functionTab = /^tab-(PR-[A-Za-z0-9-]+)@([A-Za-z_$][\w$]*)$/.exec(selection?.id || "");
+      if (functionTab) {
+          const source = inspectCurrentProcedure();
+          const [_, procedureId, funId] = functionTab;
+          return { kind: "procedure", procedureId, funId, dataSourceId: source.dataSourceId || getDataSourceId(),
+              alias: source.procedureId === procedureId && source.funId === funId ? source.procedureKeyword : "" };
+      }
+      const pageId = getActivePageTabCode();
+      if (pageId) {
+          const pane = Array.from(document.querySelectorAll('[role="tabpanel"][id^="pane-PG-"]'))
+              .find(element => element.id === "pane-" + pageId && isVisible(element));
+          const vm = getVueInstance(pane);
+          const systemId = vm?.page?.systemId || vm?.item?.systemId || vm?.systemId || "";
+          return { kind: "page", pageId, systemId };
+      }
+      throw new Error("请先在谷神打开一个服务组件或过程函数");
+  }
+
+  async function openRelationNode({ target, position } = {}) {
+      if (target?.kind === "page" && /^PG-[A-Za-z0-9-]{1,96}$/.test(target.pageId || "")
+          && /^[A-Za-z0-9_-]{1,128}$/.test(target.systemId || "")) {
+          await openModuleCaller({ source_id: target.pageId, systemId: target.systemId, exact: true });
+          return;
+      }
+      if (target?.kind !== "procedure" || !/^PR-[A-Za-z0-9-]{1,96}$/.test(target.procedureId || "")
+          || !/^[A-Za-z0-9_-]{1,128}$/.test(target.dataSourceId || "")
+          || !/^[A-Za-z_$][A-Za-z0-9_.$]{0,255}$/.test(target.alias || "")
+          || !/^[A-Za-z_$][\w$]{0,127}$/.test(target.funId || "")) throw new Error("缺少精确的平台定位身份");
+      await navigateToProcedure({ ...target, procedureKeyword: target.alias }, null);
+      if (!position || position.path || position.layer || !target.version || !Number.isSafeInteger(position.line) || position.line < 1) return;
+      const selected = getSelectedTabInfo();
+      if (selected?.procedureId !== target.procedureId || selected.funId !== target.funId
+          || inspectCurrentProcedure().versionMac !== target.version) return;
+      const editors = Array.from((selected.panel || document).querySelectorAll(".script-editor")).filter(isVisible).map(element => {
+          const vm = getVueInstance(element);
+          return vm?.editor || vm?.$refs?.editor?.editor;
+      }).filter(editor => editor?.getModel?.());
+      if (editors.length !== 1 || position.line > editors[0].getModel().getLineCount()) return;
+      editors[0].setPosition?.({ lineNumber: position.line, column: 1 });
+      editors[0].revealLineInCenter?.(position.line);
+  }
+
   async function openSourceTarget(payload) {
     if (payload?.type === 'page' && /^PG-[A-Za-z0-9-]{1,96}$/.test(payload.pageId)) {
       return openModuleCaller({source_id: payload.pageId, exact: true});
@@ -2154,6 +2214,7 @@
 
       return {
         procedureId: fun?.procedureId || (funId === selectedFunId ? selectedTab?.procedureId : ""),
+        dataSourceId: String(fun?.dataSourceId || localFun?.dataSourceId || ""),
         procedureName: procedureKeyword,
         procedureKeyword,
         fullName: parsed.fullName,
@@ -2418,6 +2479,8 @@
     "inspect-current": inspectCurrent,
     "inspect-hub-source": inspectCurrentHubSource,
     "inspect-page-context": inspectPageContext,
+    "inspect-relation-target": inspectRelationTarget,
+    "open-relation-node": openRelationNode,
     "open-source-target": openSourceTarget,
     "pull": pullCurrentProcedure,
     "pull-page-source": pullPageSource,

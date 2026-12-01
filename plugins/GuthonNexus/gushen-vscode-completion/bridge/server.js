@@ -726,6 +726,27 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  if (req.method === "POST" && req.url === "/querySourceRelations") {
+      try {
+          const { target, direction, pageOrigin, workspaceKey } = await readBody(req);
+          if (typeof pageOrigin !== "string" || !pageOrigin || !["procedure", "page"].includes(target?.kind)
+                  || !["up", "down"].includes(direction)) throw new Error("缺少调用关系身份或查询方向");
+          const identity = target.kind === "procedure"
+              ? { dataSourceId: target.dataSourceId, mode: "procedure" }
+              : { systemId: target.systemId, mode: "page-source" };
+          if (!/^[A-Za-z0-9_-]{1,128}$/.test(identity.dataSourceId || identity.systemId || "")) {
+              throw new Error("调用关系缺少可路由的平台身份");
+          }
+          const route = await resolveRequestWorkspace({ ...identity, pageOrigin, workspaceKey });
+          if (!route.ok) return sendJson(res, 200, { ok: false, code: route.code, message: "没有匹配唯一的本地源码工作区" });
+          if (route.workspace?.capabilities?.["source.read"] !== true) throw new Error("工作区未授权源码查询");
+          const result = await runToolCommand("source-relations", [], "查询本地调用关系", { target, direction }, route.workspaceKey);
+          return sendJson(res, 200, result);
+      } catch (error) {
+          return sendJson(res, 400, { ok: false, message: error.message });
+      }
+  }
+
   return sendJson(res, 404, { ok: false, message: "接口不存在" });
 });
 

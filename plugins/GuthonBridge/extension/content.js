@@ -1,7 +1,7 @@
 (function () {
 if (!globalThis.GuthonBridgeHost?.isAllowed(location.href)) return;
 globalThis.__guthonContentCleanup?.();
-for (const id of ['guthon-bridge-floating-root', 'guthon-bridge-copy-overlay', 'guthon-bridge-fields-mover-overlay', 'guthon-bridge-callers-overlay']) document.getElementById(id)?.remove();
+for (const id of ['guthon-bridge-floating-root', 'guthon-bridge-copy-overlay', 'guthon-bridge-fields-mover-overlay', 'guthon-bridge-relations-overlay']) document.getElementById(id)?.remove();
 const stopPlatformLayout = globalThis.GuthonBridgePlatformLayout?.start();
 const stopTabSorter = globalThis.GuthonBridgeTabSorter?.start();
 const documentListeners = [];
@@ -17,7 +17,6 @@ const OUTPUT_DIR_STORAGE_KEY = "guthonBridgeOutputDir";
 const FLOATING_ROOT_ID = "guthon-bridge-floating-root";
 const COPY_OVERLAY_ID = "guthon-bridge-copy-overlay";
 const FIELDS_MOVER_OVERLAY_ID = "guthon-bridge-fields-mover-overlay";
-const CALLERS_OVERLAY_ID = "guthon-bridge-callers-overlay";
 const PAGE_CONTEXT_HEARTBEAT_MS = 60000;
 
 let gIntervalId = null;
@@ -29,6 +28,7 @@ let gObservedToolbarContext = "";
 let gTreeScrollListenerInstalled = false;
 let gSystemScriptSelectionInstalled = false;
 let toolbarWorkspaceKey = "";
+let callRelationPanel;
 
 function getRuntime() {
   try {
@@ -68,11 +68,12 @@ function stopExtensionLoops() {
   window.removeEventListener("popstate", refreshToolbarButtonsSafely);
     window.removeEventListener("focus", refreshToolbarButtonsSafely);
     globalThis.chrome?.storage?.onChanged?.removeListener(onToolbarSettingsChanged);
-  window.removeEventListener("message", onPageCallersMessage);
+  window.removeEventListener("message", onPageCallRelationMessage);
+  callRelationPanel?.close();
   getRuntime()?.onMessage?.removeListener(onExtensionMessage);
   for (const [type, listener, options] of documentListeners) document.removeEventListener(type, listener, options);
   documentListeners.length = 0;
-  for (const id of [FLOATING_ROOT_ID, COPY_OVERLAY_ID, FIELDS_MOVER_OVERLAY_ID, CALLERS_OVERLAY_ID]) document.getElementById(id)?.remove();
+  for (const id of [FLOATING_ROOT_ID, COPY_OVERLAY_ID, FIELDS_MOVER_OVERLAY_ID]) document.getElementById(id)?.remove();
 }
 globalThis.__guthonContentCleanup = stopExtensionLoops;
 
@@ -358,6 +359,7 @@ function installFloatingToolbar() {
                 <summary>Bridge <span data-mode-label></span></summary>
                 <div class="guthon-bridge-tools-body">
                     <button type="button" data-action="workspace" hidden>选择项目</button>
+                    <button type="button" data-action="call-relations" hidden>调用关系</button>
                     <div class="field-action-row" data-group="sync" role="group" aria-label="源码同步" hidden>
                         <span>源码同步</span>
                         <div class="field-action-buttons">
@@ -388,6 +390,7 @@ function installFloatingToolbar() {
             "paste-fields": () => pasteCopiedFields(root),
             "copy-mode": () => showCopyOverlay(),
             "local-fields": () => showLocalFieldBatch(root),
+            "call-relations": () => showCallRelations(),
             locate: button => locateCurrentInNexus(root, button),
         };
         for (const [name, action] of Object.entries(actions)) {
@@ -434,11 +437,12 @@ function renderFloatingToolbar(root, route) {
     modeLabel.textContent = sourceMode?.toUpperCase() || "";
     modeLabel.title = workspace?.displayName || "";
     root.querySelector('[data-group="sync"]').hidden = !canRefresh;
+    root.querySelector('[data-action="call-relations"]').hidden = !isSourceEditor;
     root.querySelector('[data-group="fields"]').hidden = !isModule;
     root.querySelector('[data-action="local-fields"]').hidden = !canPasteLocal;
     root.querySelector('[data-action="locate"]').hidden = !canLocate;
     root.querySelector('[data-group="ide"]').hidden = !canPasteLocal && !canLocate;
-    root.hidden = !(isModule || canRefresh || canLocate || !choose.hidden);
+    root.hidden = !(isSourceEditor || canRefresh || !choose.hidden);
 }
 
 async function applyInlineWorkspaceMode(root) {
@@ -773,82 +777,30 @@ function escapeHtml(value) {
     .replaceAll('"', "&quot;");
 }
 
-function callerLabel(caller) {
-  if (caller.source_table === "page") {
-    return `模块开发 · ${caller.source_name || caller.source_alias_id || caller.source_id}`;
-  }
-  return `过程函数 · ${caller.source_alias_id}.${caller.fun_id}`;
-}
-
-function callerMeta(caller) {
-  const layer = caller.source_layer === "PROJECT" ? "项目层" : "产品层";
-  const location = caller.line_no ? `第 ${caller.line_no} 行` : "未记录行号";
-  return `${layer} · ${location}`;
-}
-
-async function showProcedureCallers(target) {
-  removeNode(CALLERS_OVERLAY_ID);
-  const overlay = document.createElement("div");
-  overlay.id = CALLERS_OVERLAY_ID;
-  overlay.innerHTML = `
-    <div class="guthon-bridge-callers-panel">
-      <div class="guthon-bridge-callers-head">
-        <strong>${escapeHtml(target.procedureKeyword)}.${escapeHtml(target.funId)} 的调用方</strong>
-        <button type="button" class="el-button el-button--default el-button--mini is-plain">关闭</button>
-      </div>
-      <div class="guthon-bridge-callers-list">
-        <div class="guthon-bridge-callers-state">正在查询调用方...</div>
-      </div>
-    </div>
-  `;
-  overlay.querySelector(".guthon-bridge-callers-head button").addEventListener("click", () => removeNode(CALLERS_OVERLAY_ID));
-  document.body.appendChild(overlay);
-
-  const list = overlay.querySelector(".guthon-bridge-callers-list");
-  list.innerHTML = '<button type="button">查询调用方</button>';
-  await new Promise((resolve) => list.querySelector("button").addEventListener("click", (event) => {
-    if (event.isTrusted) resolve();
-  }));
-  list.textContent = "正在查询调用方...";
-  const result = await sendWorkspaceRequest(
-    "query-procedure-callers",
-    { alias: target.procedureKeyword, funId: target.funId }
-  );
-  if (!result?.ok) {
-    throw new Error(result?.message || "调用方查询失败");
-  }
-  const callers = Array.isArray(result.callers) ? result.callers : [];
-  if (!callers.length) {
-    list.innerHTML = '<div class="guthon-bridge-callers-state">未找到静态调用方</div>';
-    return;
-  }
-  list.innerHTML = callers.map((caller, index) => `
-    <button type="button" class="guthon-bridge-caller" data-index="${index}">
-      <strong>${escapeHtml(callerLabel(caller))}</strong>
-      <span class="guthon-bridge-caller-meta">${escapeHtml(callerMeta(caller))}</span>
-    </button>
-  `).join("");
-  list.addEventListener("click", async (event) => {
-    const button = event.target.closest(".guthon-bridge-caller");
-    if (!button) {
-      return;
-    }
-    const caller = callers[Number(button.dataset.index)];
-    button.disabled = true;
-    try {
-      const opened = await runPageCommand(
-        caller.source_table === "page" ? "open-module-caller" : "open-procedure-caller",
-        caller
-      );
-      if (!opened?.ok) {
-        throw new Error(opened?.message || "跳转失败");
-      }
-      removeNode(CALLERS_OVERLAY_ID);
-    } catch (error) {
-      button.disabled = false;
-      list.insertAdjacentHTML("afterbegin", `<div class="guthon-bridge-callers-state">${escapeHtml(error?.message || "跳转失败")}</div>`);
-    }
-  });
+async function showCallRelations() {
+    const inspected = await runPageCommand("inspect-relation-target");
+    if (!inspected.ok) throw new Error(inspected.message);
+    const initial = GuthonBridgeCallRelationCore.validateTarget(inspected.data);
+    callRelationPanel?.close();
+    const reader = GuthonBridgePlatformCallRelations.createReader();
+    callRelationPanel = GuthonBridgeCallRelationPanel.show({
+        initial,
+        lookup: (request, options) => GuthonBridgePlatformCallRelations.findRelations(reader, request, {
+            ...options,
+            async local(target, direction) {
+                const identity = target.kind === "procedure" ? { dataSourceId: target.dataSourceId } : { systemId: target.systemId };
+                const route = await sendWorkspaceRequest("route-workspace", identity, { allowWorkspaceSelection: false });
+                if (!route?.ok || route.workspace?.capabilities?.["source.read"] !== true) return null;
+                return sendRuntimeMessage({ type: "query-source-relations", payload: { target, direction,
+                    workspaceKey: route.workspaceKey } });
+            },
+        }),
+        async open(target, position) {
+            const result = await runPageCommand("open-relation-node", { target, position });
+            if (!result.ok) throw new Error(result.message || "平台对象打开失败");
+        },
+        dispose() { callRelationPanel = undefined; },
+    });
 }
 
 function renderTableCell(value) {
@@ -1181,24 +1133,15 @@ function onExtensionMessage(message, sender, sendResponse) {
 }
 getRuntime()?.onMessage?.addListener(onExtensionMessage);
 
-function onPageCallersMessage(event) {
-  const message = event.data;
-  if (
-    event.source === window
-    && event.origin === location.origin
-    && message?.source === "guthon-page-bridge"
-    && message?.event === "procedure-callers-request"
-  ) {
-    showProcedureCallers(message.data).catch((error) => {
-      const state = document.querySelector(`#${CALLERS_OVERLAY_ID} .guthon-bridge-callers-state`);
-      if (state) {
-        state.textContent = pageActionError(error);
-      }
-      console.error("谷神桥接：调用方查询失败");
+function onPageCallRelationMessage(event) {
+    if (event.source !== window || event.origin !== location.origin ||
+        event.data?.source !== "guthon-page-bridge" || event.data?.event !== "call-relations-request") return;
+    showCallRelations().catch(error => {
+        const toolbar = document.getElementById(FLOATING_ROOT_ID);
+        if (toolbar) setMessage(toolbar, error.message, "error");
     });
-  }
 }
-window.addEventListener("message", onPageCallersMessage);
+window.addEventListener("message", onPageCallRelationMessage);
 
 observeToolbarContext();
 refreshToolbarButtonsSafely();

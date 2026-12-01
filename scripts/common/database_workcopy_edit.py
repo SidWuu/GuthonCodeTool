@@ -224,8 +224,11 @@ def _merge_workcopy(workspace, row, source_path, source, target, action, payload
     mirror, current = _bytes(source), _bytes(target)
     mirror_hash, current_hash = _digest(mirror), _digest(current)
     resolution = payload.get("resolution")
-    if resolution not in ("auto", "manual"):
-        raise ValueError("请选择自动合并或确认人工合并")
+    if resolution not in ("auto", "manual", "mirror"):
+        raise ValueError("请选择自动合并、保留本地内容或采用同步镜像内容")
+    if (payload.get("expectedMirrorHash", mirror_hash) != mirror_hash
+            or payload.get("expectedSourceHash", current_hash) != current_hash):
+        raise ValueError("同步镜像或工作副本已变化，请重新比较后合并")
     ancestor, base = workcopy_baseline(workspace, row, source_path, current_hash, match_candidate=False)
     is_page = row["source_table"] == "page"
     source_id = row["source_id"]
@@ -246,7 +249,7 @@ def _merge_workcopy(workspace, row, source_path, source, target, action, payload
     if ancestor and same_workcopy_source(row, mirror, base):
         return {"state": "LOCAL_ONLY"}
 
-    candidate = current
+    candidate = mirror if resolution == "mirror" else current
     if resolution == "auto":
         if ancestor is None or ancestor["candidateHash"] != current_hash:
             return {"state": "NO_BASELINE"}
@@ -503,6 +506,7 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                     text = json.dumps(data, ensure_ascii=False, sort_keys=True, indent=4) + "\n" if format_page else projected
                 return {**result, "available": before is not None, "trustedBaseline": baseline is not None,
                         "changed": changed,
+                        **({"baseHash": _digest(before)} if before is not None else {}),
                         "baseContent": original, "content": text, "formattedPage": format_page}
             if not design or payload.get("sourceHash") != source_hash:
                 raise ValueError("PAGE 已变化，请重新打开后比较")

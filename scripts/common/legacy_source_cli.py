@@ -310,6 +310,7 @@ def _run(command, args, config, workspace):
         parser.add_argument("--fun-id", default="")
         parser.add_argument("--pointer", default="")
         parser.add_argument("--export-key", default="")
+        parser.add_argument("--workcopy-path", default="")
         parser.add_argument("--keyword", default="")
         parser.add_argument("--locations", action="store_true")
         parsed = parser.parse_args(args)
@@ -327,7 +328,8 @@ def _run(command, args, config, workspace):
                                                     source_path=parsed.source_path, export_key=parsed.export_key)
         elif parsed.action in {"read", "fragments"}:
             result = legacy_source_read.read(workspace, parsed.record_id, limit=200000, source_id=parsed.source_id,
-                pointer=parsed.pointer, export_key=parsed.export_key, fragments=parsed.action == "fragments")
+                pointer=parsed.pointer, export_key=parsed.export_key, fragments=parsed.action == "fragments",
+                workcopy_path=parsed.workcopy_path)
         elif parsed.action == "search" and mode == "database":
             result = legacy_source_read.search(workspace, parsed.keyword, source_type=parsed.type)
         elif parsed.action == "search":

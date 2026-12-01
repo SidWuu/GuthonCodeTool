@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-function fixture(id = 'gdpaas_dev_moduleConfigList', { cards = false, platform = 2, version = '', legacyShell = false, treeClass = 'system-tree', wrappedCategory = false, outerTree = true, tip = false } = {}) {
+function fixture(id = 'gdpaas_dev_moduleConfigList', { cards = false, platform = 2, version = '', legacyShell = false, treeClass = 'system-tree', wrappedCategory = false, outerTree = true, tip = false, fixed = false } = {}) {
   function element(classes = '', children = []) {
     const names = new Set(classes.split(' ').filter(Boolean));
     const styles = new Map();
@@ -22,8 +22,12 @@ function fixture(id = 'gdpaas_dev_moduleConfigList', { cards = false, platform =
     for (const c of children) c.parentElement = e;
     return e;
   }
-  const table = element(cards ? 'table-context' : 'el-table', cards ? []
-    : [element('el-table__header-wrapper'), element('el-table__body-wrapper')]);
+  const tableBody = element('el-table__body-wrapper');
+  const fixedBodies = fixed ? [element('el-table__fixed-body-wrapper'), element('el-table__fixed-body-wrapper')] : [];
+  const table = element(cards ? 'table-context' : 'el-table', cards ? [] : [
+      element('el-table__header-wrapper'), tableBody,
+      ...fixedBodies.map((body, index) => element(index === 0 ? 'el-table__fixed' : 'el-table__fixed-right', [body])),
+  ]);
   const grid = element(cards ? 'table-free-view' : 'gd-page-data-table', [table]);
   const category = element('tree-box');
   const context = element('context-box', [wrappedCategory ? element('el-col', [category]) : category, element('main-box', [grid])]);
@@ -36,7 +40,9 @@ function fixture(id = 'gdpaas_dev_moduleConfigList', { cards = false, platform =
   const tab = element();
   tab.id = 'tab-' + id;
   const events = new Map();
+  const observedBodies = new Set();
   let notify, pending, disconnected = false, stoppedFrames = 0;
+  let reportBodySize;
   const shell = { querySelector: selector => selector === '.gs-version-info'
     ? (version || legacyShell ? { textContent: `版本号：${version}发布日：` } : null)
     : selector === ':scope > .menu-root' ? (platform === 2 ? {} : null)
@@ -48,11 +54,19 @@ function fixture(id = 'gdpaas_dev_moduleConfigList', { cards = false, platform =
     getComputedStyle: () => ({ visibility: 'visible' }),
     requestAnimationFrame: f => { pending = f; return 1; },
     cancelAnimationFrame: () => { pending = null; stoppedFrames++; },
-    MutationObserver: class { constructor(f) { notify=f; } observe() {} disconnect() { disconnected=true; } }
+    MutationObserver: class { constructor(f) { notify=f; } observe() {} disconnect() { disconnected=true; } },
+    ResizeObserver: class {
+        constructor(callback) { reportBodySize = callback; }
+        observe(body) { observedBodies.add(body); }
+        unobserve(body) { observedBodies.delete(body); }
+        disconnect() { observedBodies.clear(); }
+    },
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('./platform-layout.js'), 'utf8'), sandbox);
   const stop = sandbox.GuthonBridgePlatformLayout.start();
   return {root, grid, table, tab, split, context, systems, queryColumn, dialogTable, events, stop,
+    tableBody, fixedBodies, observedBodies,
+    resizeBody: () => reportBodySize([{ target: tableBody }]),
     notify: () => notify(), flush: () => { const f=pending; pending=null; f?.(); },
     state: () => ({pending, disconnected, stoppedFrames})};
 }
@@ -128,6 +142,41 @@ test('views, scheduler and bill types share bounded wide grids', () => {
     f.stop();
     assert.equal(f.grid.classList.contains('guthon-layout-wide-grid'), false);
   }
+});
+
+test('fixed columns follow the body viewport and scroll when native scrollbars appear', () => {
+    for (const version of ['1.5.0', '2.0.0']) {
+        const f = fixture('gdpaas_sys_views', { version, fixed: true });
+        assert.deepEqual([...f.observedBodies], [f.tableBody]);
+        Object.assign(f.tableBody, { clientHeight: 450, offsetHeight: 450, clientWidth: 900, offsetWidth: 900 });
+        f.resizeBody();
+        assert.equal(f.table.style.getPropertyValue('--guthon-layout-body-height'), '450px');
+        assert.equal(f.table.style.getPropertyValue('--guthon-layout-horizontal-scrollbar'), '0px');
+        assert.equal(f.table.style.getPropertyValue('--guthon-layout-vertical-scrollbar'), '0px');
+
+        Object.assign(f.tableBody, { clientHeight: 435, clientWidth: 891, scrollTop: 110 });
+        f.resizeBody();
+        assert.equal(f.table.style.getPropertyValue('--guthon-layout-body-height'), '435px');
+        assert.equal(f.table.style.getPropertyValue('--guthon-layout-horizontal-scrollbar'), '15px');
+        assert.equal(f.table.style.getPropertyValue('--guthon-layout-vertical-scrollbar'), '9px');
+        assert.deepEqual(f.fixedBodies.map(body => body.scrollTop), [110, 110]);
+
+        f.tab.id = 'tab-gdpaas_dev_modules';
+        f.notify(); f.flush();
+        assert.equal(f.observedBodies.size, 0);
+        f.resizeBody();
+        for (const property of ['body-height', 'horizontal-scrollbar', 'vertical-scrollbar']) {
+            assert.equal(f.table.style.getPropertyValue('--guthon-layout-' + property), '');
+        }
+
+        f.tab.id = 'tab-gdpaas_sys_views';
+        f.notify(); f.flush();
+        assert.deepEqual([...f.observedBodies], [f.tableBody]);
+        f.resizeBody();
+        f.stop();
+        assert.equal(f.observedBodies.size, 0);
+        assert.equal(f.table.style.getPropertyValue('--guthon-layout-body-height'), '');
+    }
 });
 
 test('bill types preserve the datasource tree beside the query and list column', () => {

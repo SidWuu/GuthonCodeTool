@@ -81,7 +81,7 @@ test('DATABASE source updates reveal live output and report each backend stage b
 function fixture(t, {cancel = false, confirmed = false, readError = false, setupMode = 'setup',
   workspaceDirectory, namedRootSupported = true, direct = false, localExecutable = false, badExecutable = false,
   preferredMode = 'packaged', workbenchTargetsNewHome = false, invalidFallback = false, cancelTeam = false,
-  unified = true, trusted = true, authAction, selectedMode = 'packaged'} = {}) {
+  unified = true, trusted = true, authAction, selectedMode = 'packaged', reconnectFolder, reconnectError} = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-runtime-selection-'));
   t.after(() => fs.rmSync(directory, {recursive:true, force:true}));
   const oldHome = path.join(directory, 'old-svn'), newHome = path.join(directory, 'new-api');
@@ -110,10 +110,13 @@ function fixture(t, {cancel = false, confirmed = false, readError = false, setup
   const config = {get:(key,fallback)=>local[key] ?? values[key] ?? fallback,inspect:key=>({workspaceValue:local[key]}),
     update:async(key,value,scope)=>{writes.push({key,value,scope});(scope===2?local:values)[key]=value;}};
   let pickerCalls = 0;const invocations=[],probes=[],messages=[],modeChoices=[],teamSourceSelections=[],savedSources=new Map(),terminals=[];
+  const requests=[],reselected=[];
   const vscode = {workspace:{isTrusted:trusted,getConfiguration:()=>config,workspaceFolders:[{uri:{scheme:'file',fsPath:opened}}]},
     ConfigurationTarget:{Global:1,Workspace:2,WorkspaceFolder:3},Uri:{file:fsPath=>({fsPath})},ProgressLocation:{Window:10},
     window:{showOpenDialog:async options=>{
-      pickerCalls++;assert.equal(options.canSelectFolders,false);
+      pickerCalls++;
+      if (reconnectFolder && options.canSelectFolders) return [{fsPath:path.join(newHome,reconnectFolder)}];
+      assert.equal(options.canSelectFolders,false);
       const file = selectedMode === 'script' ? scriptPath : (direct || workspaceDirectory) ? fallback : apiTool;
       return cancel ? undefined : [{ fsPath: file }];
     },withProgress:async(_options,operation)=>operation(),
@@ -125,17 +128,30 @@ function fixture(t, {cancel = false, confirmed = false, readError = false, setup
   const context = {module:{exports:{}},process:{ ...process, env:{ ...process.env, GUTHON_TEAM_MARKETPLACE_URL:undefined }},
     path,fs,vscode,...runtime,windowToolHome,workspaceSetupCard,hasWorkspaceConfigFiles,
     context:{globalStorageUri:{fsPath:directory},globalState:{get:key=>savedSources.get(key),update:async(key,value)=>savedSources.set(key,value)}},
-    configuredToolFromSettings:()=>({mode:'packaged',toolPath:apiTool,toolHome:newHome}),
+    configuredToolFromSettings:()=>reconnectFolder ? {mode:'script',toolPath:apiTool,toolEntry:scriptPath,toolHome:oldHome}
+      : {mode:'packaged',toolPath:apiTool,toolHome:newHome},
     prepareScriptRuntime: async file => ({ runtime: { mode: 'script', toolPath: apiTool, toolEntry: file } }),
     verifyExecutable:async file=>{probes.push(file);assert.ok(fs.existsSync(file));if(badExecutable)throw Error('fixture rejected');},
-    prepareWorkspaceSetup:direct ? prepareWorkspaceSetup : async()=>({mode:setupMode,toolHome:newHome,workspaceDirectory}),
+    prepareWorkspaceSetup:direct || reconnectFolder ? prepareWorkspaceSetup : async()=>({mode:setupMode,toolHome:newHome,workspaceDirectory}),
     workspaceTeamSource:async(_window,configured,edit)=>{
       teamSourceSelections.push(configured);
       return cancelTeam ? undefined : edit ? teamSource : configured || (authAction ? 'http://example.test/team.git' : teamSource);
     },
     openTeamSyncTerminal:(_window,tool,args)=>terminals.push({tool,args}),
-    selection:{clear(){}},refreshGeneration:0,projectCard:{invalidate(){}},apiServices:{reset:async()=>{},sourceTree:{refresh(){}}},
-    processClient:{stop:async()=>{},request:async(_tool,command)=>{if(readError)throw new Error('fixture unreadable');return {
+    selection:{clear(){},select:async(key)=>reselected.push(key)},workspaceRegistry:{invalidate(){}},
+    refreshGeneration:0,projectCard:{invalidate(){}},apiServices:{reset:async()=>{},sourceTree:{refresh(){}}},
+    processClient:{stop:async()=>{},request:async(tool,command,args,key,input)=>{
+      requests.push({tool,command,args,key,input});
+      if(readError)throw new Error('fixture unreadable');
+      if(reconnectFolder && command==='workspaces') {
+        const root=path.join(newHome,'dev/workspace/yh');
+        return {ok:true,workspaces:[{workspaceKey:'ws_yh',sourceMode:'api',checkoutPath:path.join(root,'checkout'),contextDir:path.join(root,'context')}]};
+      }
+      if(reconnectFolder && command==='api') {
+        if(reconnectError)throw new Error(reconnectError);
+        return {ok:true,workspaceKey:key};
+      }
+      return {
       ok:true,workspaces:[], ...(command==='configuration-info' && namedRootSupported
         ? {workspaceRoot:path.join(newHome,'var'),initialized:true,mode:unified?'unified':'legacy'} : {})};}},
     refreshLocalWorkspaceViews:async()=>{},refreshToolData(){},refreshApiWorkspaces:async()=>{},bridge:{isRunning:()=>false},
@@ -163,7 +179,7 @@ function fixture(t, {cancel = false, confirmed = false, readError = false, setup
   const selectModeEnd=source.indexOf("vscode.commands.registerCommand('gushenCompletion.restartDevelopmentToolHost',",selectModeStart);
   const switchMode=vm.runInNewContext(source.slice(selectModeStart,selectModeEnd).trim().replace(/,$/,''),context);
   return {handler,sync,switchMode,modeChoices,teamSourceSelections,configuredTool:context.module.exports.configuredTool,oldHome,newHome,oldTool,apiTool,values,local,writes,
-    invocations,probes,messages,sibling,fallback,opened,terminals,scriptPath,
+    invocations,probes,messages,sibling,fallback,opened,terminals,scriptPath,requests,reselected,
     pickerCalls:()=>pickerCalls,assertOldDescriptor:()=>assert.deepEqual(fs.readFileSync(oldDescriptor),descriptorBefore)};
 }
 
@@ -345,6 +361,51 @@ test('debug mode reconnects a window whose saved home points at the opened var',
   assert.equal(descriptor.workspaceRoot, f.opened);
   assert.deepEqual(descriptor.command, [f.apiTool, f.scriptPath]);
   assert.equal(fs.existsSync(path.join(f.opened, 'var')), false);
+});
+
+test('path recovery normalizes known subdirectories and verifies the same API project before rebinding', async t => {
+  for (const [folder,error,written] of [
+    ['config',undefined,true],
+    ['dev/workspace/yh','fixture path still conflicts',false],
+    ['uninitialized',undefined,false],
+  ]) {
+    await t.test(folder, async t => {
+      const f=fixture(t,{preferredMode:'script',reconnectFolder:folder,reconnectError:error});
+      const config=path.join(f.newHome,'config/guthon.json');
+      fs.mkdirSync(path.dirname(config),{recursive:true});
+      fs.writeFileSync(config,'{"schemaVersion":3,"workspaceDirectory":"dev"}');
+      for (const part of ['checkout','context']) fs.mkdirSync(path.join(f.newHome,'dev/workspace/yh',part),{recursive:true});
+      if(folder==='uninitialized')fs.mkdirSync(path.join(f.newHome,folder));
+      await f.handler('reconnect','ws_yh');
+      assert.equal(f.pickerCalls(),1);
+      assert.equal(f.modeChoices.length,0);
+      assert.equal(f.invocations.length,0);
+      f.assertOldDescriptor();
+      if(folder==='uninitialized') {
+        assert.equal(f.requests.length,0);
+        assert.match(f.messages[0],/已有本地数据目录/);
+      } else {
+        assert.deepEqual(f.requests.map(request=>request.command),['workspaces','api']);
+        const check=f.requests[1];
+        assert.equal(check.tool.toolHome,fs.realpathSync(f.newHome));
+        assert.equal(check.tool.mode,'script');
+        assert.equal(check.tool.toolEntry,f.scriptPath);
+        assert.equal(check.key,'ws_yh');
+        assert.equal(check.input.summaryOnly,true);
+      }
+      if(written) {
+        assert.deepEqual(f.writes,[{key:'toolHome',value:fs.realpathSync(f.newHome),scope:2}]);
+        assert.deepEqual(f.reselected,['ws_yh']);
+        const descriptor=JSON.parse(fs.readFileSync(path.join(f.newHome,'dev/nexus/tool-runtime.json'),'utf8'));
+        assert.deepEqual(descriptor.command,[f.apiTool,f.scriptPath]);
+      } else {
+        assert.deepEqual(f.writes,[]);
+        assert.deepEqual(f.reselected,[]);
+        if(error)assert.ok(f.messages[0].includes(error));
+        assert.equal(fs.existsSync(path.join(f.newHome,'dev/nexus/tool-runtime.json')),false);
+      }
+    });
+  }
 });
 
 test('a broken neighboring executable reports its path and never starts setup or falls back to an old runtime',async t=>{

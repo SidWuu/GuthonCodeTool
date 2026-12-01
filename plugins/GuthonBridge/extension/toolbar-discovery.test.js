@@ -14,7 +14,7 @@ const matched = workspace => ({ ok: true, workspaceKey: 'projects.demo', workspa
 function toolbarFixture(mode = 'module') {
     const nodes = new Map(
         ['[data-mode-label]', ...['sync', 'fields', 'ide'].map(group => `[data-group="${group}"]`),
-            ...['workspace', 'local-fields', 'locate'].map(action => `[data-action="${action}"]`)]
+            ...['workspace', 'local-fields', 'locate', 'call-relations'].map(action => `[data-action="${action}"]`)]
             .map(selector => [selector, {}])
     );
     const root = {
@@ -49,10 +49,10 @@ function toolbarFixture(mode = 'module') {
 test('module toolbar separates field transfer from IDE actions and follows provider capabilities', () => {
     const { root, visible, context, modeLabel } = toolbarFixture();
     for (const [workspace, expected] of [
-        [api, ['sync', 'fields', 'ide', 'locate']],
-        [svn, ['fields', 'ide', 'locate']],
-        [database, ['sync', 'fields', 'ide', 'local-fields', 'locate']],
-        [{ sourceMode: 'database', capabilities: {} }, ['fields']],
+        [api, ['sync', 'fields', 'ide', 'locate', 'call-relations']],
+        [svn, ['fields', 'ide', 'locate', 'call-relations']],
+        [database, ['sync', 'fields', 'ide', 'local-fields', 'locate', 'call-relations']],
+        [{ sourceMode: 'database', capabilities: {} }, ['fields', 'call-relations']],
     ]) {
         context.renderFloatingToolbar(root, matched(workspace));
         assert.deepEqual(visible(), expected);
@@ -64,7 +64,7 @@ test('procedure and management tabs show only the operations each provider suppo
     const { root, visible, context } = toolbarFixture('procedure');
     for (const workspace of [api, database, svn]) {
         context.renderFloatingToolbar(root, matched(workspace));
-        assert.deepEqual(visible(), workspace === svn ? ['ide', 'locate'] : ['sync', 'ide', 'locate']);
+        assert.deepEqual(visible(), workspace === svn ? ['ide', 'locate', 'call-relations'] : ['sync', 'ide', 'locate', 'call-relations']);
     }
     for (const mode of ['table', 'views', 'system-scripts']) {
         root.dataset.mode = mode;
@@ -85,24 +85,24 @@ test('discovery keeps local positioning available and removes connection-depende
     const target = state.target;
     state.target = { ok: false };
     await refresh();
-    assert.deepEqual(visible(), ['fields', 'ide', 'locate']);
+    assert.deepEqual(visible(), ['fields', 'ide', 'locate', 'call-relations']);
     assert.equal(state.routed.length, 0);
     state.target = target;
     state.route = matched(database);
     await refresh();
-    assert.deepEqual(visible(), ['sync', 'fields', 'ide', 'local-fields', 'locate']);
+    assert.deepEqual(visible(), ['sync', 'fields', 'ide', 'local-fields', 'locate', 'call-relations']);
     assert.equal(state.published.length, 1);
     assert.equal(state.published[0].metadata, target.data);
     assert.equal(context.toolbarWorkspaceKey, 'projects.demo');
     state.route = { ok: false, message: 'Failed to fetch' };
     await refresh();
-    assert.deepEqual(visible(), ['fields', 'ide', 'locate']);
+    assert.deepEqual(visible(), ['fields', 'ide', 'locate', 'call-relations']);
     assert.equal(context.toolbarWorkspaceKey, '');
     assert.equal(modeLabel.textContent, '');
     assert.equal(state.published.length, 1);
     state.route = matched(svn);
     await refresh();
-    assert.deepEqual(visible(), ['fields', 'ide', 'locate']);
+    assert.deepEqual(visible(), ['fields', 'ide', 'locate', 'call-relations']);
     assert.equal(state.published.length, 2);
 });
 
@@ -110,7 +110,7 @@ test('ambiguous capability discovery offers project selection and does not choos
     const { root, visible, state, context } = toolbarFixture();
     state.route = { ok: false, code: 'WORKSPACE_AMBIGUOUS', candidates: [api, database] };
     await context.applyInlineWorkspaceMode(root);
-    assert.deepEqual(visible(), ['fields', 'ide', 'workspace', 'locate']);
+    assert.deepEqual(visible(), ['fields', 'ide', 'workspace', 'locate', 'call-relations']);
     assert.equal(state.published.length, 0);
 });
 
@@ -128,6 +128,6 @@ test('ignores an old route result after switching platform tabs', async () => {
     state.tab = 'second';
     finishRoute(matched(database));
     await refresh;
-    assert.deepEqual(visible(), ['fields', 'ide', 'locate']);
+    assert.deepEqual(visible(), ['fields', 'ide', 'locate', 'call-relations']);
     assert.equal(state.published.length, 0);
 });

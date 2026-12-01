@@ -1112,18 +1112,23 @@ function activate(context) {
         return vscode.window.showErrorMessage(`团队规则同步失败：${error.message}`);
       }
     }),
-    vscode.commands.registerCommand('gushenCompletion.setupTool', async (action) => {
+    vscode.commands.registerCommand('gushenCompletion.setupTool', async (action, workspaceKey) => {
       const config = vscode.workspace.getConfiguration('gushenCompletion');
       const previousToolHome = config.get('toolHome', '');
       const folders = localWorkspaceFolders();
       const toolHome = windowToolHome(config, folders);
+      const reconnect = action === 'reconnect';
+      const currentTool = reconnect ? configuredToolFromSettings() : undefined;
+      if (reconnect && (!currentTool || typeof workspaceKey !== 'string' || !workspaceKey)) {
+        return vscode.window.showErrorMessage('请先选择可用的工具入口和需要重新连接的 API 项目');
+      }
       let setup;
       try {
-        const target = action !== 'browse' && (action === 'current' || !hasWorkspaceConfigFiles(toolHome))
+        const target = !reconnect && action !== 'browse' && (action === 'current' || !hasWorkspaceConfigFiles(toolHome))
           ? workspaceSetupCard(folders, toolHome) : undefined;
         setup = await prepareWorkspaceSetup(config, vscode.window, {
           toolHome, directory: target?.directory, workspaceDirectory: target?.workspaceDirectory,
-          browse: action === 'browse',
+          browse: action === 'browse', existingOnly: reconnect,
         });
       } catch (error) {
         return vscode.window.showErrorMessage(error.message);
@@ -1133,7 +1138,8 @@ function activate(context) {
       const binding = config.inspect?.('executionMode');
       const reuseSelection = setup.workspaceDirectory &&
         (binding?.workspaceFolderValue !== undefined || binding?.workspaceValue !== undefined);
-      const selected = await initializationRuntime(config, setup.toolHome, context.globalStorageUri?.fsPath, reuseSelection);
+      const selected = reconnect ? { runtime: currentTool, configuration: {} }
+        : await initializationRuntime(config, setup.toolHome, context.globalStorageUri?.fsPath, reuseSelection);
       if (!selected) return;
       const tool = { ...selected.runtime, toolHome: setup.toolHome, env: installedToolEnvironment(setup.toolHome) };
       let workspaces;
@@ -1144,6 +1150,17 @@ function activate(context) {
             throw new Error('工作区列表无效：缺少 ok=true 或 workspaces 数组');
           }
           workspaces = result.workspaces;
+          if (reconnect) {
+            const project = workspaces.find(item => item.workspaceKey === workspaceKey && (item.sourceMode || 'api') === 'api');
+            if (!project) throw new Error('所选数据目录没有登记当前 API 项目');
+            for (const directory of [project.checkoutPath, project.contextDir]) {
+              if (typeof directory !== 'string' || !path.isAbsolute(directory) || !fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory()) {
+                throw new Error(`原项目的源码或项目数据目录不可用：${directory || project.name || workspaceKey}`);
+              }
+            }
+            const status = await processClient.request(tool, 'api', ['status', '--stdin'], workspaceKey, { summaryOnly: true, changesOnly: true });
+            if (status?.ok !== true || status.workspaceKey !== workspaceKey) throw new Error('无法确认原 API 项目的本地状态');
+          }
         } catch (error) {
           return vscode.window.showErrorMessage(`读取已有工作空间失败：${error.message}`);
         }
@@ -1168,16 +1185,37 @@ function activate(context) {
         if (!completed) return;
       }
       try {
-        if (previousToolHome !== tool.toolHome) {selection.clear();refreshGeneration++;projectCard?.invalidate();await apiServices.reset();await processClient.stop();}
-        const localBinding = folders?.length && (setup.workspaceDirectory || !windowToolHome({get: () => tool.toolHome}, folders));
+        if (reconnect) {
+          const activeTool = configuredToolFromSettings();
+          if (!activeTool || ['toolHome','toolPath','toolEntry','mode'].some(key => activeTool[key] !== currentTool[key])) {
+            throw new Error('当前运行入口或本地数据目录已更改，请重新连接');
+          }
+        }
+        if (previousToolHome !== tool.toolHome) {
+          await apiServices.reset();
+          await processClient.stop();
+          selection.clear();
+          refreshGeneration++;
+          projectCard?.invalidate();
+        }
+        const localBinding = folders?.length && (reconnect || setup.workspaceDirectory || !windowToolHome({get: () => tool.toolHome}, folders));
         const scope = localBinding ? vscode.ConfigurationTarget.Workspace : undefined;
         await applyRuntimeSelection(config, selected, scope);
         writeRuntimeDescriptor(tool);
-        await config.update('toolHome', tool.toolHome, scope ?? runtimeConfigurationTarget(config, 'toolHome', vscode.ConfigurationTarget));
+        const homeScope = runtimeConfigurationTarget(config, 'toolHome', vscode.ConfigurationTarget);
+        await config.update('toolHome', tool.toolHome, homeScope === vscode.ConfigurationTarget.WorkspaceFolder ? homeScope : scope ?? homeScope);
       } catch (error) {
         return vscode.window.showErrorMessage(`Nexus 保存工作空间配置失败：${error.message}`);
       }
       if (bridge.isRunning() && previousToolHome !== tool.toolHome) await bridge.restart(tool);
+      if (reconnect) {
+        workspaceRegistry.invalidate();
+        try {
+          await selection.select(workspaceKey, { switchWindow: true });
+        } catch (error) {
+          return vscode.window.showErrorMessage(`数据目录已连接，恢复项目选择失败：${error.message}`);
+        }
+      }
       await refreshLocalWorkspaceViews();
       if (!vscode.workspace.workspaceFolders?.length) {
         const next = await vscode.window.showInformationMessage(
@@ -1199,6 +1237,7 @@ function activate(context) {
         }
       }
       if (setup.mode === 'switch') {
+        if (reconnect) return vscode.window.showInformationMessage(`已连接本地数据目录：${tool.toolHome}`);
         return vscode.window.showInformationMessage(`已读取 ${workspaces.length} 个工作区及其现有索引状态`);
       }
     }),

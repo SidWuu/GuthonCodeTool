@@ -62,11 +62,17 @@ def api_paths(workspace):
         workspace["providerSourceRoot"],
     )
     public = tool_source_root()
-    if checkout.resolve().is_relative_to(public) or directory.resolve().is_relative_to(
-        public
-    ):
+    paths = {"checkoutPath": checkout.resolve(), "apiContextPath": directory.resolve()}
+    conflicts = {
+        name: str(target)
+        for name, target in paths.items()
+        if target.is_relative_to(public)
+    }
+    if conflicts:
         raise ApiError(
-            "API_PRIVATE_HOME_REQUIRED", "API配置和源码必须在工具仓库之外的显式toolHome"
+            "API_PRIVATE_HOME_REQUIRED",
+            "API配置和源码必须在工具仓库之外的显式toolHome",
+            details={"codeRoot": str(public), **conflicts},
         )
     return directory, checkout
 

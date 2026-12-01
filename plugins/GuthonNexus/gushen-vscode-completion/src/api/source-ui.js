@@ -12,6 +12,11 @@ const INHERITED_COMPANION_TYPES=new Set(['page-inherit','procedure-inherit','sys
 const API_UPLOAD_TYPES={page:'页面',procedure:'过程函数',table:'表',view:'视图','system-script':'系统脚本'};
 const READONLY_SCHEME='guthon-api-readonly';
 
+function isStructuredPage(object) {
+    return object?.sourceType==='page' && !['native-page-minimal','unsupported'].includes(object.sourceFormat)
+        && (['json','xml','native-xml'].includes(object.sourceFormat) || /\.(?:json|xml)$/i.test(object.path || object.sourcePath));
+}
+
 function isLocalModification(change) {
   return change.inScope!==false && change.state==='MODIFIED' && !change.readonly;
 }
@@ -354,7 +359,7 @@ class ApiSourceUI {
     const serviceComponent=isPageObject && (object.sourceFormat==='script' || /\.gss$/i.test(object.path));
     const pageIcon=isPageObject ? (serviceComponent ? 'symbol-event' : MODULE_STYLES.pages.icon) : undefined;
     const pendingPage=isPageObject && object.pageSource==='batch-export';
-    const isPage=isPageObject && !['native-page-minimal','unsupported'].includes(object.sourceFormat) && (['json','xml','native-xml'].includes(object.sourceFormat) || /\.(?:json|xml)$/i.test(object.path));
+    const isPage=isStructuredPage(object);
     const name=object?.name===object?.path ? '' : object?.name;
     const display=object?.sourceType==='procedure' ? procedureTreeDisplay(object,name,item.label)
       : object ? sourceTreeIdentity(name,object.sourceId,item.label)
@@ -424,7 +429,7 @@ class ApiSourceUI {
       const promise=this.loadCatalog(item,epoch).finally(()=>{if(this.treeLoads.get(item.key)?.promise===promise)this.treeLoads.delete(item.key);});
       this.treeLoads.set(item.key,{epoch,promise});return promise;
     }
-    if(item.object?.sourceType==='page' && !['native-page-minimal','unsupported'].includes(item.object.sourceFormat) && (['json','xml','native-xml'].includes(item.object.sourceFormat) || /\.(?:json|xml)$/i.test(item.object.path))) {
+    if(isStructuredPage(item.object)) {
       if(item.fragments) return item.fragments;
       if(!item.fragmentPromise) item.fragmentPromise=(async()=>{
         const snapshot=await this.run(item.key,'page',{action:'outline',path:item.object.path});
@@ -1094,4 +1099,4 @@ class ApiSourceUI {
   clear(){this.treeView?.setScope?.(undefined);this.scopeGeneration++;for(const [key,generation] of this.scmGenerations)this.scmGenerations.set(key,generation+1);this.invalidate();this.treeCache.clear();this.treeLoads.clear();this.indexGenerations.clear();this.rootItems=null;for(const {control,refreshTimer} of this.controls.values()) {clearTimeout(refreshTimer);control.dispose();}this.controls.clear();this.sourceChanges.clear();this.stagedChanges.clear();this.scmUploadRequests.clear();this.scmUploadDrafts.clear();this.scmProjects.clear();for(const watcher of this.watchers.values()) watcher.dispose();this.watchers.clear();this.readonlyDocuments.clear();this.indexDiagnostics.clear();this.menuAttempts.clear();this.workspaces.clear();this.sourceNames.clear();this.filters.clear();this.decorationEmitter?.fire();this.refresh();}
   dispose(){if(this.disposed)return;this.disposed=true;this.clear();this.diffProvider.dispose();this.configurationListener?.dispose();this.emitter?.dispose();this.decorationEmitter?.dispose();}
 }
-module.exports={ApiSourceUI,READONLY_SCHEME,assertClean,buildCatalogTree,dirtyDocuments,filePath,identity,showReport,sourceLabel,sourceSyncLines,uploadRecoveryLines};
+module.exports={ApiSourceUI,READONLY_SCHEME,assertClean,buildCatalogTree,dirtyDocuments,filePath,identity,isStructuredPage,showReport,sourceLabel,sourceSyncLines,uploadRecoveryLines};
