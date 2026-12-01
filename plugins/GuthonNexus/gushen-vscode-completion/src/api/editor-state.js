@@ -76,7 +76,8 @@ class ApiEditorState {
   }
   async reset() {
     for(const [key,state] of this.workspaces) {
-      await this.flush(key);
+      await state.tail.catch(()=>{});
+      if(state.token) await this.flush(key);
       if(this.documents(key,state).some(item=>item.dirty)) throw new Error('存在未保存的 API 源码或页面草稿，请先处理');
     }
     for(const [key,state] of this.workspaces) if(state.token) await this.run(key,'editor-state',{pid:process.pid,documents:[],editorToken:state.token,close:true});

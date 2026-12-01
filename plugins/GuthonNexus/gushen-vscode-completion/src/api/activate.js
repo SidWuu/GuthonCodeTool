@@ -223,8 +223,12 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
   const editorState = new ApiEditorState({vscode,run:(key,_action,input)=>stateClient.run(key,'api',['editor-state','--stdin'],input),onError:error=>vscode.window.showErrorMessage(`编辑状态登记失败：${error.message}`)});
   async function readProjectSummary(key,current) {
     current ||= await resolveRequestContext();
-    const value=await boundClient(current,stateProcessClient,'谷神 API 编辑状态').run(key,'api',['status','--stdin'],{summaryOnly:true,changesOnly:true});
-    await assertRequestContext(current);
+    let value;
+    try {
+      value=await boundClient(current,stateProcessClient,'谷神 API 编辑状态').run(key,'api',['status','--stdin'],{summaryOnly:true,changesOnly:true});
+    } finally {
+      await assertRequestContext(current);
+    }
     const cached=lastStatus.get(key),scanned=cached?.identity===current.identity ? cached.result : undefined;
     const summary=scanned?.checkoutPath===value.checkoutPath && require('node:util').isDeepStrictEqual(scanned.settings,value.settings)
       ? {...value,summary:scanned.summary,summaryComplete:true,statusKind:'last-scan'} : value;

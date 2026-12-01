@@ -12,7 +12,7 @@ const {ApiEditorState}=require('../src/api/editor-state');
 function fixture(t) {
   const extension=path.resolve(__dirname,'../src/extension.js'),requireFromExtension=createRequire(extension);
   const source=fs.readFileSync(extension,'utf8'),activate=fs.readFileSync(path.resolve(__dirname,'../src/api/activate.js'),'utf8');
-  const requests=[],commands=[],state=new Map();let registryReads=0;let cardProvider,failedKey;let response={ok:true,workspaces:[
+  const requests=[],commands=[],state=new Map();let registryReads=0;let cardProvider,failedKey,statusError,summaryError;let response={ok:true,workspaces:[
     {workspaceKey:'a',name:'甲',sourceMode:'api',root:'/home/var/a',checkoutPath:'/home/var/a/checkout'},
     {workspaceKey:'b',name:'乙',sourceMode:'api',root:'/home/var/b',checkoutPath:'/home/var/b/checkout'},
     {workspaceKey:'old',name:'旧项目',sourceMode:'svn',root:'/home/var/old',executionReady:false}],configErrors:[]};
@@ -26,7 +26,7 @@ function fixture(t) {
   const context={extensionPath:path.resolve(__dirname,'..'),workspaceState:{get:(key,fallback)=>state.get(key)??fallback,update:async(key,value)=>state.set(key,value)}};
   const run=async(key,action,payload)=>{
     requests.push({key,action,payload});
-    if(action==='status' && key===failedKey)throw new Error('当前项目状态无法读取');
+    if(action==='status' && key===failedKey)throw statusError || new Error('当前项目状态无法读取');
     if(action==='editor-state')return {editorToken:'token-'+key};
     if(action==='session')return {authenticated:true,session:{userName:'Fixture'}};
     if(action==='catalog')return {objects:[{path:'test.gss',sourceType:'procedure'}]};
@@ -39,7 +39,10 @@ function fixture(t) {
   const syncStart=activate.indexOf('  async function syncWorkspaces('),syncEnd=activate.indexOf('  return {run,readProjectSummary',syncStart);
   const syncContext=vm.createContext({ui,path,getTool:async()=>tool,mcpSessionHost:{sync:async()=>{}},workspaceSyncGeneration:0});
   vm.runInContext(activate.slice(syncStart,syncEnd)+';globalThis.synchronize=syncWorkspaces;',syncContext);
-  const api={sourceTree:ui,run,editorState,syncWorkspaces:syncContext.synchronize,readProjectSummary:key=>run(key,'status')};
+  const api={sourceTree:ui,run,editorState,syncWorkspaces:syncContext.synchronize,readProjectSummary:async key=>{
+    if(summaryError)throw summaryError;
+    return run(key,'status');
+  }};
   const localWorkspaceFolders=()=>vscode.workspace.workspaceFolders.map(item=>item.uri.fsPath);
   const sandbox=vm.createContext({path,vscode,context,WorkspaceRegistry,WindowWorkspaceSelection,
     localWorkspaceFolders,windowToolHome,workspaceSetupCard,
@@ -61,7 +64,8 @@ function fixture(t) {
   t.after(async()=>{views.projectCard.dispose();views.projectOverview.dispose();ui.dispose();await editorState.close();});
   return {views,ui,api,requests,commands,state,document,editorState,cardView,
     setFolder(directory){vscode.workspace.workspaceFolders=[{uri:{scheme:'file',fsPath:directory}}];},
-    get registryReads(){return registryReads;},setResponse(value,{invalidate=true}={}){response=value;if(invalidate)views.workspaceRegistry.invalidate();},failStatus(key){failedKey=key;},get response(){return response;}};
+    get registryReads(){return registryReads;},setResponse(value,{invalidate=true}={}){response=value;if(invalidate)views.workspaceRegistry.invalidate();},
+    failStatus(key,error){failedKey=key;statusError=error;},failSummary(error){summaryError=error;},get response(){return response;}};
 }
 
 test('root view lists all projects, keeps one current source and retains dirty A documents when choosing B or SVN',async t=>{
@@ -167,6 +171,36 @@ test('a current-project state failure preserves the other selectable projects',a
   assert.equal(f.views.cardProvider.currentKey,undefined);assert.match(f.cardView.webview.html,/状态无法读取/);
   await f.views.selection.select('b',{switchWindow:true});await f.views.refresh();
   assert.equal(f.views.cardProvider.currentKey,'b');assert.equal(f.ui.selectedWorkspaceKey,'b');
+});
+
+test('API path failures retain the project and route recovery to its validated paths',async t=>{
+  const f=fixture(t);await f.views.selection.select('a',{switchWindow:true});await f.views.refresh();
+  const codeRoot=path.resolve('tool'),checkoutPath=path.join(codeRoot,'<checkout>');
+  const error=Object.assign(new Error('API配置和源码必须在工具仓库之外的显式toolHome'),{
+    code:'API_PRIVATE_HOME_REQUIRED',details:{codeRoot,checkoutPath},
+  });
+  f.failSummary(error);
+  await f.views.cardProvider.refresh();
+  assert.equal(f.views.projectOverview.provider.selectedKey,'a');
+  assert.match(f.cardView.webview.html,/<h2>甲<\/h2>/);
+  assert.match(f.cardView.webview.html,/&lt;checkout&gt;/);
+  assert.doesNotMatch(f.cardView.webview.html,/请从项目总览选择/);
+  assert.match(f.cardView.webview.html,/切换本地数据目录/);
+  await f.cardView.receive({workspaceKey:'b',action:'reconnect'});
+  await f.cardView.receive({workspaceKey:'a',action:'openConflict',path:'/ignored'});
+  await f.cardView.receive({workspaceKey:'a',action:'reconnect'});
+  assert.deepEqual(f.commands.filter(([command])=>['gushenCompletion.openWorkspace','gushenCompletion.setupTool'].includes(command)),[
+    ['gushenCompletion.openWorkspace',checkoutPath],['gushenCompletion.setupTool','reconnect','a'],
+  ]);
+  f.failStatus('a',error);
+  await f.views.refresh();
+  assert.match(f.cardView.webview.html,/&lt;checkout&gt;/);
+  assert.match(f.cardView.webview.html,/API_PRIVATE_HOME_REQUIRED/);
+  f.failSummary(undefined);
+  f.failStatus(undefined);
+  await f.views.refresh();
+  assert.equal(f.views.cardProvider.currentKey,'a');
+  assert.doesNotMatch(f.cardView.webview.html,/切换本地数据目录/);
 });
 
 test('legacy project service sends updates to SVN or DATABASE while keeping the selected key', async () => {
@@ -1019,21 +1053,32 @@ test('DATABASE conflict action previews a local merge and confirms only while th
                 return {dispose() {}};
             }}, commands:{async executeCommand(command, left, right, title) {
                 assert.equal(command, 'vscode.diff');
-                assert.equal(provider.provideTextDocumentContent(left), resolution === 'auto' ? 'local' : 'mirror');
-                assert.equal(provider.provideTextDocumentContent(right), resolution === 'auto' ? 'merged' : 'local');
-                assert.match(title, resolution === 'auto' ? /自动合并候选/ : /当前同步镜像/);
+                const candidate = title.includes('自动合并候选');
+                assert.equal(provider.provideTextDocumentContent(left), candidate ? 'local' : 'mirror');
+                assert.equal(provider.provideTextDocumentContent(right), candidate ? 'merged' : 'local');
+                assert.match(title, /自动合并候选|当前同步镜像/);
             }}, window:{showQuickPick:async items => items.find(item => item.action === resolution),
                 async showInformationMessage(_message, confirm) {
                     if (dirty && confirm) documents.push({isDirty:true, uri:{scheme:'file', fsPath:`${workspace.workcopyDir}/${record.sourcePath}`}});
+                    return approve ? confirm : undefined;
+                },
+                async showWarningMessage(_message, options, confirm) {
+                    assert.equal(options.modal, true);
+                    assert.equal(confirm, '采用同步镜像内容');
                     return approve ? confirm : undefined;
                 }}},
         processClient:{async request(_tool, command, [action], _key, input) {
             assert.equal(command, 'legacy-source');
             if (action === 'review-workcopies') return {ok:true, items:[record]};
-            if (action === 'edit-comparison') return {ok:true, available:true, changed:true, baseContent:'mirror', content:'local'};
+            if (action === 'edit-comparison') return {ok:true, available:true, changed:true, baseContent:'mirror', content:'local',
+                baseHash:'mirror-hash', sourceHash:'local-hash'};
             calls.push(action);
             assert.equal(input.resolution, resolution);
-            if (action === 'merge-preview') return {ok:true,state:'READY',reviewId:resolution, baseContent:'local', content:'merged'};
+            if (action === 'merge-preview') {
+                assert.equal(input.expectedMirrorHash, 'mirror-hash');
+                assert.equal(input.expectedSourceHash, 'local-hash');
+                return {ok:true,state:'READY',reviewId:resolution, baseContent:'local', content:'merged'};
+            }
             assert.equal(action, 'merge-confirm');
             assert.equal(input.reviewId, resolution);
             return {ok:true,state:'MERGED'};
@@ -1053,6 +1098,73 @@ test('DATABASE conflict action previews a local merge and confirms only while th
     resolution = 'manual';
     await legacy.resolveDatabaseMerge(workspace, record);
     assert.deepEqual(calls.slice(2), ['merge-preview','merge-confirm','merge-preview','merge-confirm']);
+    resolution = 'mirror';
+    await legacy.resolveDatabaseMerge(workspace, record);
+    assert.deepEqual(calls.slice(-2), ['merge-preview','merge-confirm']);
+});
+
+test('DATABASE PAGE conflict from the source tree opens editable JSON and confirms the saved Workcopy in place', async t => {
+    const {registerLegacyProjects} = require('../src/legacy-project');
+    const workspace = {workspaceKey:'projects.db', sourceMode:'database', root:'/fixture/project',
+        workcopyDir:'/fixture/project/source/workcopy', capabilities:{'workcopy.open':true}};
+    const record = {recordId:4, sourceId:'PG-1', sourceType:'page', sourcePath:'page/raw.json',
+        name:'Page', needsMerge:true};
+    const page = value => JSON.stringify({pageId:record.sourceId,pageType:'1',value});
+    const subscriptions = [], diffs = [], calls = [];
+    let editor, saved = false;
+    const legacy = registerLegacyProjects({
+        context:{subscriptions}, getTool:() => ({toolHome:'/fixture'}), getWorkspaces:async () => [workspace],
+        getSelected:async () => workspace, sourceTree:{refresh() {}},
+        vscode:{EventEmitter:class {event = () => ({dispose() {}}); fire() {} dispose() {}},
+            Uri:{from:value => ({...value, toString:() => JSON.stringify(value)})}, FileChangeType:{Changed:1},
+            workspace:{textDocuments:[], registerTextDocumentContentProvider() {return {dispose() {}};},
+                registerFileSystemProvider(_scheme, value) {editor = value; return {dispose() {}};}},
+            commands:{async executeCommand(command, left, right) {
+                assert.equal(command, 'vscode.diff');
+                diffs.push([left,right]);
+            }},
+            window:{showQuickPick:async items => items.find(item => item.label === '打开原始源码手工合并'),
+                async showInformationMessage(_message, action) {
+                    if (!action) return;
+                    assert.equal(action, '保留本地内容');
+                    const [left,right] = diffs.at(-1);
+                    assert.match(left.path, /baseline\.json$/);
+                    assert.equal(right.scheme, 'guthon-database-edit');
+                    await editor.writeFile(right, Buffer.from(page('merged')));
+                    return action;
+                }}},
+        processClient:{async request(_tool, _command, [action], _key, input) {
+            calls.push(action);
+            if (action === 'review-workcopies') return {ok:true,items:[record]};
+            if (action === 'edit-comparison') return {ok:true,available:true,changed:true,baseHash:'mirror-hash',
+                sourceHash:'local-hash',baseContent:page('mirror'),content:page('local')};
+            if (action === 'page-diff') return {ok:true,view:'readable',before:'mirror projection',after:'local projection'};
+            if (action === 'edit-read') return {ok:true,editable:true,language:'json',content:page(saved?'merged':'local'),
+                sourceHash:saved?'saved-hash':'local-hash'};
+            if (action === 'edit-save') {
+                assert.equal(input.sourceHash, 'local-hash');
+                assert.equal(input.content, page('merged'));
+                saved = true;
+                return {ok:true,sourceHash:'saved-hash'};
+            }
+            if (action === 'merge-preview') {
+                assert.equal(input.resolution, 'manual');
+                assert.equal(input.expectedMirrorHash, 'mirror-hash');
+                assert.equal(input.expectedSourceHash, 'saved-hash');
+                return {ok:true,state:'READY',reviewId:'saved-review'};
+            }
+            assert.equal(action, 'merge-confirm');
+            assert.equal(input.reviewId, 'saved-review');
+            return {ok:true,state:'MERGED'};
+        }},
+    });
+    t.after(() => subscriptions.forEach(subscription => subscription.dispose()));
+    await legacy.openWorkcopy({kind:'legacy-database-object',workspace,record,conflict:true}, true);
+    assert.equal(diffs.length, 2);
+    assert.match(diffs[0][0].path, /baseline\.md$/);
+    assert.equal(calls.filter(action => action === 'page-diff').length, 1);
+    assert.deepEqual(calls.filter(action => action === 'edit-save' || action.startsWith('merge-')),
+        ['edit-save','merge-preview','merge-confirm']);
 });
 
 test('successful DATABASE sync opens comparison against the new mirror and keeps Workcopy editable', async t => {

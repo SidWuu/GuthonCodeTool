@@ -1,4 +1,3 @@
-const path=require('node:path');
 const {MODULE_STYLES,SOURCE_CATEGORIES,sourceTreeIcon,sourceTreeIdentity,datasourceTreeName,sourceGroupDatasourceId,compareDatasourceIds}=require('./source/tree-styles');
 const {filterChildren}=require('./api/tree-filter');
 const {showWorkspaceSearch}=require('./workspace-search');
@@ -58,7 +57,7 @@ function buildTree(records, category, byName, changes) {
   return category.children;
 }
 
-function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelected,getTool,edit,openCopy,compareSource}) {
+function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelected,getTool,edit,openCopy,compareSource,resolveConflict}) {
   const catalog=new Map();
   const changes=new Map();
   const query=(workspace,...args)=>run(workspace,'legacy-source',args);
@@ -165,21 +164,25 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
   }
   async function open(item, requireCurrent=true) {
     const workspace=await current(item,requireCurrent);
-    if(workspace.capabilities?.['workcopy.open'] && !item.record.exportKey && item.kind!=='legacy-database-preview'
-      && (item.record.sourceType==='procedure' || item.record.sourceType==='page' && (item.kind==='legacy-database-object' || item.pointer))) {
-      return edit(workspace,item);
+    const {record,pointer}=item;
+    const projection=record.sourceLayer==='workcopy' && (record.exportKey || record.workcopyPath!==record.sourcePath)
+        ? record.workcopyPath : undefined;
+    if (workspace.capabilities?.['workcopy.open'] && !projection && !record.exportKey && item.kind!=='legacy-database-preview'
+        && (record.sourceType==='procedure' || record.sourceType==='page' && (item.kind==='legacy-database-object' || pointer))) {
+        return edit(workspace,item);
     }
     const home=getTool()?.toolHome;
-    const result=await query(workspace,'read',...identityArgs(item.record),...(item.pointer?['--pointer='+item.pointer]:[]));
-    if(home!==getTool()?.toolHome)throw new Error('本地数据目录已切换，请重新打开源码');
+    const result=await query(workspace,'read',...identityArgs(record),...(pointer?['--pointer='+pointer]:[]),
+        ...(projection?['--workcopy-path='+projection]:[]));
+    if (home!==getTool()?.toolHome) throw new Error('本地数据目录已切换，请重新打开源码');
     await current(item,requireCurrent);
-    if(result.truncated)vscode.window.showInformationMessage('本地源码预览已截断');
+    if (result.truncated) vscode.window.showInformationMessage('本地源码预览已截断');
     const params=result.procedureSignature?.parameters;
-    const title=params ? `${item.record.funId}(${params.join(', ')})` : item.label || label(item.record);
-    const extension=({json:'json',sql:'sql',javascript:'js','guthon-gss':'gss'})[result.language] || 'txt';
+    const title=params ? `${record.funId}(${params.join(', ')})` : item.label || label(record);
+    const extension=({json:'json',sql:'sql',javascript:'js','guthon-gss':'gss',css:'css'})[result.language] || 'txt';
     const filename=(title || '源码').replace(/[\\/:*?"<>|]/g,'_')+'.'+extension;
-    const source=item.record.sourcePath || item.record.sourceId;
-    const previewPath=`database/${source}/${encodeURIComponent(item.pointer || '')}/${filename}`;
+    const source=record.sourcePath || record.sourceId;
+    const previewPath=`database/${projection?'workcopy/':''}${source}/${encodeURIComponent(pointer || '')}/${filename}`;
     return sourceTree.openReadonly(workspace.workspaceKey,previewPath,result.content,item.line);
   }
   async function search(workspace) {
@@ -191,26 +194,20 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
         return {...result,items:result.items.map(record=>({kind:'source',label:label(record),
           description:[record.sourceLayer==='workcopy'?'Workcopy':'',record.pointer || record.sourcePath].filter(Boolean).join(' · '),detail:record.excerpt,record}))};
       }});
-    if(chosen) {
-      const record=chosen.item.record;
-      if(record.sourceLayer==='workcopy' && record.workcopyPath) {
-        await current({workspace});
-        const file=path.resolve(workspace.workcopyDir,record.workcopyPath);
-        const relative=path.relative(workspace.workcopyDir,file);
-        if(!relative || relative==='..' || relative.startsWith('..'+path.sep) || path.isAbsolute(relative))
-          throw new Error('工作副本路径不属于当前项目');
-        const document=await vscode.workspace.openTextDocument(vscode.Uri.file(file));
-        return vscode.window.showTextDocument(document);
-      }
-      const kind=record.pointer?'legacy-database-fragment':'legacy-database-object';
-      return open({...record,workspace,record,kind});
+    if (chosen) {
+        const {record}=chosen.item;
+        const kind=record.pointer?'legacy-database-fragment':'legacy-database-object';
+        return open({workspace,record,kind,pointer:record.pointer,line:record.line});
     }
   }
   async function workcopy(item,diff=false) {
     const workspace=await current(item);
     if(!workspace.capabilities?.['workcopy.open'])throw new Error('当前项目没有 DATABASE Workcopy 能力');
     const record=item.record;
-    if(diff) return compareSource(workspace,item,true);
+    if (diff) {
+        if (item.conflict || item.needsReview) return resolveConflict(workspace, record);
+        return compareSource(workspace,item,true);
+    }
     await run(workspace,'create-workcopy',['--type',record.sourceType,'--source-id='+record.sourceId,
       ...(record.funId?['--fun='+record.funId]:[]),'--json']);
     return openCopy(workspace,item);

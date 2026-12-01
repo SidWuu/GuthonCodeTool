@@ -16,7 +16,7 @@ import zipfile
 from pathlib import Path
 from importlib.resources import files
 from functools import lru_cache
-from common.command_errors import error_code
+from common.command_errors import error_payload
 from common.runtime_paths import tool_source_root
 from common.operation_control import (
     OperationCancelled,
@@ -134,6 +134,7 @@ CLI_COMMANDS = tuple(
             "workspaces",
             "workspace-resolve",
             "source-direct-edit",
+            "source-relations",
             "workspace-summary",
             "route",
             "search",
@@ -183,6 +184,7 @@ STDIN_JSON_COMMANDS = {
     "database-dbx-import",
     "parser-feedback",
     "route",
+    "source-relations",
 }
 
 
@@ -673,6 +675,13 @@ def run(
 
 
 def _run_workspace_command(command, extra_args, gusen_hub, config, workspace):
+    if command == "source-relations":
+        from common.source_relation_index import query
+
+        if extra_args:
+            raise SystemExit("source-relations does not accept extra arguments")
+        print(json.dumps(query(workspace, json.load(sys.stdin)), ensure_ascii=False))
+        return 0
     if command == "source-direct-edit":
         from common.direct_source_edit import run
 
@@ -1036,15 +1045,10 @@ def serve_stdio(home: Path) -> int:
                 "id": request_id,
                 "type": "result",
                 "ok": False,
-                "error": {
-                    "code": error_code(
-                        error,
-                        "INVALID_REQUEST"
-                        if isinstance(error, ValueError)
-                        else "COMMAND_FAILED",
-                    ),
-                    "message": str(error),
-                },
+                "error": error_payload(
+                    error,
+                    "INVALID_REQUEST" if isinstance(error, ValueError) else "COMMAND_FAILED",
+                ),
             }
         requests.finish(queued_id, control)
         reply(response)
@@ -1200,7 +1204,7 @@ def main(argv=None) -> int:
             json.dumps(
                 {
                     "ok": False,
-                    "error": {"code": error_code(error), "message": str(error)},
+                    "error": error_payload(error),
                 }
             ),
             command=args.command,

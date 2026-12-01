@@ -77,9 +77,9 @@ function workspaceSetupCard(folders, attachedHome) {
     directory: parent, workspaceDirectory: path.basename(folder), workspaceRoot: folder, action: '初始化此文件夹' };
 }
 
-async function prepareWorkspaceSetup(config, window, { toolHome = config.get('toolHome', ''), directory, workspaceDirectory, browse = false } = {}) {
+async function prepareWorkspaceSetup(config, window, { toolHome = config.get('toolHome', ''), directory, workspaceDirectory, browse = false, existingOnly = false } = {}) {
   const initialized = hasWorkspaceConfiguration(toolHome);
-  if (directory && workspaceDirectory) {
+  if (directory && workspaceDirectory && !existingOnly) {
     const home = parentToolHome(directory);
     if (home) throw new Error(`请打开已绑定的开发目录：${workspaceRoot(home)}`);
     if (hasWorkspaceConfigFiles(directory)) {
@@ -87,8 +87,8 @@ async function prepareWorkspaceSetup(config, window, { toolHome = config.get('to
     }
     return { mode: 'setup', toolHome: directory, workspaceDirectory };
   }
-  if (directory) return workspaceSetupTarget(directory);
-  if (initialized && !browse) {
+  if (directory) return workspaceSetupTarget(directory, existingOnly);
+  if (initialized && !browse && !existingOnly) {
     const confirmed = await window.showWarningMessage(
       `当前工作空间已设置：${toolHome}\n请选择刷新当前状态或切换工作空间。`,
       { modal: true },
@@ -103,19 +103,29 @@ async function prepareWorkspaceSetup(config, window, { toolHome = config.get('to
     canSelectFiles: false,
     canSelectFolders: true,
     canSelectMany: false,
-    title: initialized
+    title: existingOnly ? '选择已有的 GuthonCodeTool 本地数据目录' : initialized
       ? '选择新的 GuthonCodeTool 本地数据工作空间'
       : '选择 GuthonCodeTool 本地数据工作空间',
   });
   if (!selected?.length) return undefined;
 
-  return workspaceSetupTarget(selected[0].fsPath);
+  return workspaceSetupTarget(selected[0].fsPath, existingOnly);
 }
 
-function workspaceSetupTarget(selectedHome) {
+function workspaceSetupTarget(selectedHome, existingOnly = false) {
   const toolHome = parentToolHome(selectedHome) || selectedHome;
   if (hasWorkspaceConfiguration(toolHome)) {
     return { mode: 'switch', toolHome };
+  }
+  if (existingOnly) {
+    const directory = canonicalPath(selectedHome);
+    for (let folder = directory; path.dirname(folder) !== folder; folder = path.dirname(folder)) {
+      const parent = path.dirname(folder);
+      const selectedConfig = folder === directory && path.relative(path.join(parent, 'config'), folder) === '';
+      const home = selectedConfig ? parent : parentToolHome(folder);
+      if (hasWorkspaceConfiguration(home)) return { mode: 'switch', toolHome: home };
+    }
+    throw new Error('请选择包含 config/ 和开发目录的已有本地数据目录');
   }
   if (hasWorkspaceConfigFiles(toolHome)) {
     throw new Error('旧配置不完整，请核对 products/projects、sync、datasource 和 source-tables；不会创建或转换配置');

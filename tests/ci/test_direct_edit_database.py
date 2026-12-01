@@ -178,6 +178,14 @@ class DatabaseDirectEditTest(WorkspaceCase):
         hit, = legacy_source_read.search(self.workspace, "projection-only")["items"]
         self.assertEqual(("workcopy", "/compScript", plain.relative_to(self.workspace["workcopyDir"]).as_posix()),
                          (hit["sourceLayer"], hit["pointer"], hit["workcopyPath"]))
+        preview = self.tool("legacy-source", key=self.workspace["workspaceKey"], args=[
+            "read", "--record-id", str(hit["recordId"]), "--source-id=" + hit["sourceId"],
+            "--pointer=" + hit["pointer"], "--workcopy-path=" + hit["workcopyPath"],
+        ])
+        self.assertEqual(("#return('projection-only')", "guthon-gss"), (preview["content"], preview["language"]))
+        with self.assertRaisesRegex(ValueError, "请重新搜索"):
+            legacy_source_read.read(self.workspace, hit["recordId"], source_id=hit["sourceId"],
+                                    pointer="/unrelated", workcopy_path=hit["workcopyPath"])
         for name in ("sql.sql", "onClickScript.js"):
             fragment = next(fragment for fragment in fragments if fragment.name == name)
             self.assertFalse(inspect_file(self.workspace, fragment, refresh=True)["modified"])
@@ -258,10 +266,14 @@ class DatabaseDirectEditTest(WorkspaceCase):
         hit, = legacy_source_read.search(self.workspace, "cssworkcopy", source_type="system-script")["items"]
         self.assertEqual(("workcopy", "system-script", copy.relative_to(self.workspace["workcopyDir"]).as_posix()),
                          (hit["sourceLayer"], hit["sourceType"], hit["workcopyPath"]))
+        preview = legacy_source_read.read(self.workspace, 0, export_key=hit["exportKey"], workcopy_path=hit["workcopyPath"])
+        self.assertEqual(("body { color: cssworkcopy; }", "css"), (preview["content"], preview["language"]))
         with closing(sqlite3.connect(self.workspace["indexPath"])) as conn, conn:
             conn.execute("""CREATE TRIGGER corrupt_direct_export AFTER UPDATE ON database_direct_edit_export_body
                 BEGIN UPDATE database_direct_edit_export_body SET source_hash='incorrect' WHERE relative_path=NEW.relative_path; END""")
         copy.write_text("body { color: changed; }", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "请重新搜索"):
+            legacy_source_read.read(self.workspace, 0, export_key=hit["exportKey"], workcopy_path=hit["workcopyPath"])
         with self.assertRaisesRegex(ValueError, "索引回读"):
             inspect_file(self.workspace, copy, refresh=True)
         with closing(sqlite3.connect(self.workspace["indexPath"])) as conn:

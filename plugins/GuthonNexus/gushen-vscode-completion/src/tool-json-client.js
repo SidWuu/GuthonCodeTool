@@ -7,6 +7,7 @@ function payloadError(payload) {
   const error=new Error(payload?.errors?.map(item=>item.error).join('; ') || payload?.error?.message || payload?.message || '后端返回 ok=false');
   const code=payload?.error?.code || payload?.errorCode || payload?.code;
   if(typeof code==='string' && /^[A-Z][A-Z0-9_]{2,63}$/.test(code))error.code=code;
+  error.details=payload?.error?.details;
   return error;
 }
 

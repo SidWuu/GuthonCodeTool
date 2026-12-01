@@ -47,6 +47,20 @@ test('reuses one ToolHost for consecutive requests and stops it on dispose', asy
   assert.equal(client.child, null);
 });
 
+test('retains the resolved API path conflict from a ToolHost error', async () => {
+  const details = { codeRoot: '/tool', apiContextPath: '/tool/project/context/api' };
+  const response = {code:'API_PRIVATE_HOME_REQUIRED',message:'API local path conflict',details};
+  const host = fakeHost.replace('ok:true,result:{command:request.command,kind:request.requestKind}', 'ok:false,error:' + JSON.stringify(response));
+  const client = new ToolProcessClient({
+    spawnProcess: () => spawn(process.execPath, ['-e', host], { stdio: ['pipe', 'pipe', 'pipe'] }),
+  });
+  try {
+    await assert.rejects(client.request({toolPath:'/fixture',toolHome:'/data'}, 'api', ['status'], 'ws_fixture'), response);
+  } finally {
+    await client.stop();
+  }
+});
+
 test('replaces an idle development ToolHost when VERSION changes at the same path', async t => {
   const children = [];
   const client = new ToolProcessClient({spawnProcess: () => {

@@ -310,7 +310,8 @@ p code,li code,h3 code,h4 code{overflow-wrap:anywhere;word-break:break-word}
 <p>从上到下查看“项目总览”“当前项目”和“项目源码”。点击项目行同步切换卡片和源码树。总览筛选只影响列表，已打开的编辑器和草稿继续属于原项目。</p>
 <h4 id="project-details">当前项目卡片</h4>
 <p>从卡片查看同步范围、源码数量和本地修改，打开搜索源码、本地修改、操作记录、同步范围、索引管理和环境检查。</p>
-<p>点击“搜索源码”并输入关键词。API、SVN 清单模式和 DATABASE 项目可点搜索框右上角的漏斗，选择“页面”“过程函数”“表”或其他类型。切换类型会保留关键词并重新查询，选“全部类型”可清除筛选。API 项目可在列表末尾选择“加载更多结果”。在 DATABASE 项目选中带脚本路径的结果并回车，Nexus 会打开对应的代码编辑器并定位到命中行。</p>
+<p id="api-project-data-directory">API 项目的本地路径冲突时，卡片会显示项目名和冲突目录。点击“打开冲突目录”核对文件位置。原项目已保存在合适的数据目录中时，点击“切换本地数据目录”，选择包含 <code>config/</code> 和开发目录的根目录。Nexus 读取同一项目的本地状态后，连接该目录并恢复选择。需要移动文件时，先按<a href="#workspace-move-delete">移动本地数据目录</a>保存完整数据。</p>
+<p>点击“搜索源码”并输入关键词。API、SVN 清单模式和 DATABASE 项目可用搜索框右上角的漏斗按类型筛选。切换类型会保留关键词，选“全部类型”可清除筛选。API 项目可在列表末尾选择“加载更多结果”。选中结果并回车，Nexus 会打开对应的页面、代码编辑器或只读预览。有命中行号时会定位到对应行，例如 DATABASE 过程函数的 Workcopy 正文匹配。<a href="GuthonCodeTool_全功能说明.html#bounded-query-reference">搜索结果的打开方式</a>。</p>
 <div class="manual-shots">
 <figure class="manual-shot"><button type="button" class="manual-shot-button" aria-haspopup="dialog" aria-label="放大：PRD 期现产品的项目总览、当前项目卡片和项目源码分类"><img src="nexus-manual-images/panels-filtered.png" width="905" height="1388" alt="PRD 期现产品的项目总览、当前项目卡片和项目源码分类" loading="lazy"></button><figcaption>选中项目后，卡片上方可更新源码，下方可打开同步范围、索引管理和其他常用操作。</figcaption></figure>
 <figure class="manual-shot"><button type="button" class="manual-shot-button" aria-haspopup="dialog" aria-label="放大：索引管理包含重建索引、查看索引诊断和重试待更新文件"><img src="nexus-manual-images/index.png" width="1210" height="287" alt="索引管理包含重建索引、查看索引诊断和重试待更新文件" loading="lazy"></button><figcaption>从卡片点「索引管理」打开实际选项。</figcaption></figure>
@@ -443,6 +444,7 @@ p code,li code,h3 code,h4 code{overflow-wrap:anywhere;word-break:break-word}
 <h3 id="4-1-安装-chrome-扩展">4.1 安装 Chrome 扩展</h3><p>需要网页辅助时加载 GuthonBridge 扩展；Windows 首次加载见<a href="GuthonCodeTool_Windows安装步骤.html#one-click-bridge">安装步骤</a>。日常源码同步、编辑和检查可以直接在 Nexus 完成。需要已登录页签的操作会指明当前动作；按下节完成配对后继续。</p><h3 id="4-2-启动与验证">4.2 启动与配对</h3><ol><li>更换本地数据目录前，在持有旧 Bridge 服务的 Nexus 窗口点击“项目总览 → … → 停止浏览器增强”，等待停止；同一端口不能同时监听两套数据目录。端口仍被占用时，按<a href="GuthonCodeTool_QA.html?q=EADDRINUSE">端口占用问答</a>核对原窗口和进程。</li><li>在目标数据目录对应的 Nexus 窗口点击“项目总览 → … → 启动浏览器增强”（命令面板名称为“Guthon Nexus: 启动 Guthon Bridge”），等待启动成功，再点击“复制配对令牌”。</li><li>打开 Chrome 扩展弹窗后，“Bridge 配对设置”默认展开。填写与 Nexus 相同的端口，粘贴配对令牌，再点击“保存并连接”。确认显示“Bridge 配对成功”后，可点击标题收起配对设置。</li><li>更新或重新加载 Chrome 扩展后，先保存平台编辑再刷新平台页面；执行一次所需的只读定位，核对返回工作区与对象。</li></ol><h3 id="4-3-使用网页辅助">4.3 使用网页辅助</h3>
 <p>在受支持的谷神页面，可以复制字段、滚动列表和<span id="bridge-tab-sort">拖动标签排序</span>。点击谷神页面左下角的“Bridge”标题可收起或展开工具栏。与 Nexus 配对并匹配项目后，工具栏显示该同步方式和页签支持的操作。模块开发中的“字段平移”包含“复制字段”和“粘贴字段”。在“IDE联动”中，点击“定位本地源码”在 Nexus 打开当前 PAGE 或过程函数。DATABASE 项目在模块开发打开目标 PAGE 并选中组件后，可点击“粘贴本地改动”。弹窗中的“源码刷新与导出”默认收起。打开过程函数后可导出已保存的正文，并查看导出目录。适用范围见<a href="GuthonCodeTool_全功能说明.html#8-1-页面能力">Bridge 功能说明</a>。</p>
 <p id="bridge-procedure-navigation">在模块开发的页面后台脚本中，按住 Ctrl（macOS 为 Cmd）点击可识别的过程函数调用。过程函数打开后，点击页面顶部浮条的“返回页面”，回到发起跳转的 PAGE。</p>
+<p id="bridge-call-relations">在谷神打开服务组件或过程函数，点击左下角“Bridge → 调用关系”。选择“查上级”查看当前账号在多个系统中可见的调用方，或选择“查下级”查看该对象调用的服务组件和过程函数。选择结果可在平台打开对象，点击“查看调用关系”可继续查下一层。扫描期间可取消。<a href="GuthonCodeTool_全功能说明.html#bridge-call-relations-reference">查询范围和结果来源</a>。</p>
 </section>
 
 <section class="wiki-section">
@@ -498,8 +500,8 @@ codex mcp get guthon-source-helper</code></pre></div>
 <li>打开 Nexus 的“源代码管理”，选择当前项目的“谷神 DATABASE 源码”存储库。已保存的普通页面、服务组件和过程函数改动显示在“本地修改”。外部编辑后可用存储库标题栏的刷新按钮。</li>
 <li>点击文件或“本地修改”组右侧的“+”暂存源码。点击暂存区文件或组右侧的“−”可以取消暂存。暂存后又修改了文件时，右键该条目选择“重新暂存”。</li>
 <li>点击条目查看差异。左侧是当前同步镜像，右侧是已保存的 Workcopy。普通 PAGE 默认按字段查看改动，页面事件和 SQL 按代码行显示。需要核对 JSON 时，在对比页右上角点击“查看原始源码对比”。</li>
-<li>在项目源码树或源代码管理中右键标记双边改动的文件，选择“处理 DATABASE 源码冲突”。也可从“当前项目 → 本地修改”选中该项。选择“自动合并”并审阅候选，确认后结果会写入 Workcopy。</li>
-<li>遇到重叠冲突或缺少历史基线时，选择“打开差异手工合并”。普通 PAGE 先查看可读差异，再点“查看原始源码对比”打开可编辑的 Workcopy。在右侧编辑后保存。再次进入同一菜单，选择“标记人工合并已完成”，核对当前同步镜像与合并后的 Workcopy，再确认。合并后的本地改动可继续从上传清单审阅。</li>
+<li>在项目源码树右键标记双边改动或待核对的文件，选择“查看差异”或“处理 DATABASE 源码冲突”。也可在源代码管理或“当前项目 → 本地修改”中点击对应文件。核对左右版本后，可以“保留本地内容”，或确认“采用同步镜像内容”覆盖已保存的 Workcopy。选择“自动合并”时，先审阅候选再保存。</li>
+<li>要自行合并两边的改动，选择“打开原始源码手工合并”。在右侧可编辑的 Workcopy 中修改并保存，再点击本次提示中的“保留本地内容”，完成本地合并。合并后的本地改动可继续从上传清单审阅。</li>
 <li>选中一个或多个条目，右键选择“退回 DATABASE 本地修改”。要退回整组，点击“本地修改”右侧的退回按钮。核对确认框中的路径后点击“退回本地修改”。该操作把选中的 Workcopy 恢复到当前同步镜像。</li>
 <li>核对本地修改列表。某项有未保存内容，或确认期间源码发生变化时，按结果提示处理后再次比较。<a href="GuthonCodeTool_全功能说明.html#database-scm-reference">查看适用范围和版本校验</a>。</li>
 </ol>
@@ -549,7 +551,7 @@ codex mcp get guthon-source-helper</code></pre></div>
 </ol>
 <p>完整输入、核对范围和恢复机制见<a href="GuthonCodeTool_全功能说明.html#svn-api-migration-reference">SVN 切换参考</a>。</p>
 <h4 id="workspace-move-delete">移动本地数据目录或删除工作区</h4>
-<p>移动已有 API 环境时，分别保存项目源码、本地数据目录、API 基线及所需凭据迁移材料；不要将密码直接复制到公开目录。升级后如 AI 客户端仍保留失效的旧源码服务配置，先核对该客户端的实际配置再移除；安装器保留已有人工配置。删除工作区前先审阅范围与保留内容。</p>
+<p>移动已有 API 环境时，先完成运行中的操作并关闭相关窗口。将原 <code>config/</code> 和完整开发目录复制到新的本地数据根，保留项目源码、API 基线和本地修改。所需的凭据迁移材料保存在私有位置。核对项目登记中的自定义绝对路径，指向相应的新位置，再<a href="#api-project-data-directory">重新连接</a>。确认原项目可以查看源码和修改后，再处理旧目录。升级后如 AI 客户端仍保留失效的旧源码服务配置，先核对该客户端的实际配置再移除。安装器保留已有人工配置。删除工作区前先审阅范围与保留内容。</p>
 <h4 id="index-storage">索引空间</h4><p>索引是派生数据；整理前核对项目并保留源码和基线。</p><h3 id="7-3-常见问题">7.3 遇到问题</h3><p>查看当前构建、首条错误及目标身份，在<a href="GuthonCodeTool_QA.html">问题解决中心</a>按关键词搜索。</p><h3 id="7-4-验收清单">7.4 首次使用检查</h3><p>分别确认工具启动、项目登录、范围、拉取与索引、编辑上传回读以及平台业务结果；各项互不替代。</p>
 </section>
 

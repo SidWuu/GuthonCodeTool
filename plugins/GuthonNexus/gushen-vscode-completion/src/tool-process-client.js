@@ -161,6 +161,7 @@ class ToolProcessClient {
         else {
           const error = new Error(message.error?.message || 'ToolHost 命令失败');
           error.code = message.error?.code;
+          error.details = message.error?.details;
           job.reject(error);
         }
       }

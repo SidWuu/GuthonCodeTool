@@ -77,6 +77,10 @@
       "writeArguments": ["refresh"],
       "timeoutMs": 120000
     },
+    "source-relations": {
+      "kind": "read",
+      "timeoutMs": 10000
+    },
     "database-query-readonly": {
       "kind": "read",
       "timeoutMs": 120000,

@@ -15,9 +15,10 @@ from .progress import request as request_progress
 
 
 class ApiError(RuntimeError):
-    def __init__(self, code, message):
+    def __init__(self, code, message, *, details=None):
         super().__init__(message)
         self.code = code
+        self.details = details
 
 
 def server_url(value):

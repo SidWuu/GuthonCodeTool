@@ -312,69 +312,90 @@ tr[data-guthon-bridge-system-script-selected="true"] > td.el-table__cell {
     color: #21643a;
 }
 
-#guthon-bridge-callers-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 2147483647;
-  display: grid;
-  place-items: start center;
-  box-sizing: border-box;
-  padding: 10vh 24px 24px;
-  background: rgba(15, 23, 42, 0.42);
+#guthon-bridge-relations-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 2147483647;
+    display: grid;
+    place-items: start center;
+    box-sizing: border-box;
+    padding: 8vh 20px 20px;
+    background: rgba(15, 23, 42, 0.42);
 }
 
-#guthon-bridge-callers-overlay .guthon-bridge-callers-panel {
-  display: flex;
-  flex-direction: column;
-  width: min(720px, 100%);
-  max-height: calc(90vh - 48px);
-  border: 1px solid #dcdfe6;
-  background: #fff;
-  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.2);
+.guthon-relation-panel {
+    display: flex;
+    flex-direction: column;
+    width: min(780px, 100%);
+    max-height: 84vh;
+    color: #172640;
+    background: #fff;
+    border: 1px solid #dce5ef;
+    border-radius: 9px;
+    box-shadow: 0 12px 30px rgba(15, 23, 42, 0.2);
 }
 
-#guthon-bridge-callers-overlay .guthon-bridge-callers-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 14px;
-  border-bottom: 1px solid #ebeef5;
+.guthon-relation-heading {
+    display: flex;
+    align-items: start;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 14px;
+    border-bottom: 1px solid #e2e8f0;
 }
 
-#guthon-bridge-callers-overlay .guthon-bridge-callers-list {
-  overflow: auto;
-  padding: 8px;
+.guthon-relation-heading [data-part="object"] {
+    display: block;
+    margin-top: 4px;
+    overflow-wrap: anywhere;
+    color: #475569;
 }
 
-#guthon-bridge-callers-overlay .guthon-bridge-caller {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  width: 100%;
-  margin: 0 0 6px;
-  padding: 9px 10px;
-  border: 1px solid #ebeef5;
-  color: #303133;
-  background: #fff;
-  cursor: pointer;
-  text-align: left;
+.guthon-relation-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
 }
 
-#guthon-bridge-callers-overlay .guthon-bridge-caller:hover {
-  border-color: #409eff;
-  background: #ecf5ff;
+.guthon-relation-panel > .guthon-relation-controls {
+    padding: 10px 14px 0;
 }
 
-#guthon-bridge-callers-overlay .guthon-bridge-caller-meta,
-#guthon-bridge-callers-overlay .guthon-bridge-callers-state {
-  color: #909399;
-  font-size: 12px;
+.guthon-relation-panel button {
+    padding: 4px 9px;
+    border: 1px solid #c6d7ec;
+    border-radius: 5px;
+    color: #194b81;
+    background: #edf4fc;
+    cursor: pointer;
+    font: inherit;
 }
 
-#guthon-bridge-callers-overlay .guthon-bridge-callers-state {
-  padding: 16px;
+.guthon-relation-panel button:is(:hover, [aria-pressed="true"]):not(:disabled) {
+    border-color: #409eff;
+    background: #dcecff;
+}
+
+.guthon-relation-panel button:disabled { cursor: wait; }
+
+.guthon-relation-status,
+.guthon-relation-details {
+    color: #475569;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}
+
+.guthon-relation-status { margin: 10px 14px; }
+.guthon-relation-results { overflow: auto; padding: 0 14px 12px; }
+
+.guthon-relation-results article {
+    display: grid;
+    gap: 6px;
+    margin-bottom: 6px;
+    padding: 8px 10px;
+    border: 1px solid #e2e8f0;
+    border-radius: 5px;
+    overflow-wrap: anywhere;
 }
 
 #guthon-bridge-fields-mover-overlay {
@@ -948,21 +969,25 @@ tr[data-guthon-bridge-system-script-selected="true"] > td.el-table__cell {
 }
 .guthon-layout-table > .el-table__fixed,
 .guthon-layout-table > .el-table__fixed-right {
-  height: 100% !important;
+    height: calc(100% - var(--guthon-layout-horizontal-scrollbar, 0px)) !important;
 }
-.guthon-layout-table .el-table__fixed-body-wrapper {
-  height: auto !important;
-  max-height: none !important;
-  bottom: 0;
+.guthon-layout-table > .el-table__fixed-right {
+    right: var(--guthon-layout-vertical-scrollbar, 0px) !important;
+}
+.guthon-layout-table > :is(.el-table__fixed, .el-table__fixed-right) > .el-table__fixed-body-wrapper {
+    height: var(--guthon-layout-body-height, auto) !important;
+    max-height: none !important;
+    bottom: 0;
 }
 
-/* The table catalog also has a card view without an Element table wrapper. */
+/* The catalog's absolute dropdown triggers must scroll with their cards. */
 .guthon-layout-scroller {
-  flex: 1 1 0 !important;
-  min-height: 0 !important;
-  min-width: 0 !important;
-  overflow: auto !important;
-  overscroll-behavior: contain;
+    position: relative !important;
+    flex: 1 1 0 !important;
+    min-height: 0 !important;
+    min-width: 0 !important;
+    overflow: auto !important;
+    overscroll-behavior: contain;
 }
 
 /* Checkout navigation uses Element's native column sizing and row rendering. */

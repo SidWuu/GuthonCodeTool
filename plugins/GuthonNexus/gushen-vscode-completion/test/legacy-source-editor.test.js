@@ -106,6 +106,14 @@ test('DATABASE tree and search open pages and fragments in the corresponding Nex
     {pointer:'/views/rows/0/component/sql',content:'SELECT\n  1 AS enabled',language:'sql',extension:'.sql',line:2},
     {pointer:buttons,content:'[{"name":"enabled"}]',language:'json',extension:'.json'},
   ];
+  const procedure={sourceId:'PROC-Save',sourceType:'procedure',funId:'save',name:'保存',
+    sourcePath:'procedure/save/source.vm',recordId:3};
+  const procedureHit={...procedure,sourceLayer:'workcopy',workcopyPath:procedure.sourcePath,line:2,excerpt:'local'};
+  const projectionHit={...records[1],pointer:fragments[0].pointer,sourceLayer:'workcopy',
+    workcopyPath:'page/PG-Form/scripts/afterSaveScript.vm',line:2,excerpt:'standalone'};
+  const cssHit={sourceId:'30',sourceType:'system-script',name:'CSS',exportKey:'css',
+    sourcePath:'System/scripts/30-style/source.css',sourceLayer:'workcopy',
+    workcopyPath:'System/scripts/30-style/source.css',line:2,excerpt:'local-css'};
   const subscriptions=[],requests=[],opened=[],documents=[],selections=[];
   let databaseFs,picker;
   const host={...vscode,Uri:{...vscode.Uri,file:fsPath=>({fsPath})},ViewColumn:{Active:1},
@@ -116,6 +124,7 @@ test('DATABASE tree and search open pages and fragments in the corresponding Nex
         return disposable;
       },
       async openTextDocument(uri){
+        assert.equal(uri.scheme,'guthon-database-edit');
         const text=String(await databaseFs.readFile(uri));
         const doc={uri,lineCount:text.split('\n').length,text};
         documents.push(doc);
@@ -133,16 +142,33 @@ test('DATABASE tree and search open pages and fragments in the corresponding Nex
   const legacy=registerLegacyProjects({
     vscode:host,context:{subscriptions,extensionPath:'/fixture/extension',workspaceState:{get(){}}},
     getTool:()=>({toolHome:'/fixture'}),getSelected:async()=>workspace,getWorkspaces:async()=>[workspace],
-    sourceTree:{refresh(){}},processClient:{async request(_tool,command,args,key,input){
+    sourceTree:{refresh(){},openReadonly(key,path,content,line){
+        opened.push({key,path,text:content,line});
+    }},processClient:{async request(_tool,command,args,key,input){
       assert.equal(command,'legacy-source');
       assert.equal(key,workspace.workspaceKey);
       const ok={ok:true};
       if (args[0]==='local-changes') return {...ok,items:[]};
       if (args[0]==='catalog') return args.length===1
         ? {...ok,categories:['page'],exportIndexReady:true} : {...ok,items:records};
-      if (args[0]==='search') return {...ok,items:args[1]==='--keyword=PG-Service' ? [records[0]]
-        : fragments.map(({pointer,line})=>({...records[1],pointer,line,excerpt:'enabled'}))};
+      if (args[0]==='search') return {...ok,items:({
+        '--keyword=PG-Service':[records[0]],
+        '--keyword=local':[procedureHit,{...procedure,line:2}],
+        '--keyword=standalone':[projectionHit],
+        '--keyword=local-css':[cssHit],
+      })[args[1]] || fragments.map(({pointer,line})=>({...records[1],pointer,line,excerpt:'enabled'}))};
+      if (args[0]==='read') {
+        if (args.includes('--export-key')) {
+          assert.deepEqual(args,['read','--export-key','css','--workcopy-path='+cssHit.workcopyPath]);
+          return {...ok,content:'body {\n  color: red;\n}',language:'css'};
+        }
+        assert.deepEqual(args,['read','--record-id','2','--source-id=PG-Form','--pointer='+projectionHit.pointer,
+          '--workcopy-path='+projectionHit.workcopyPath]);
+        return {...ok,content:'#set($enabled = true)\n#return(standalone)',language:'guthon-gss'};
+      }
       requests.push({action:args[0],input});
+      if (input.sourceId===procedure.sourceId)
+        return {...ok,content:'#set($value = true)\n#return(local)',editable:true,language:'guthon-gss'};
       if (input.resolveDefaultFragment) return {...ok,defaultFragment:input.sourceId==='PG-Service'
         ? {pointer:'/compScript',language:'guthon-gss'} : null};
       if (input.pointer==='/compScript') return {...ok,content:'#return(true)',editable:true,language:'guthon-gss'};
@@ -192,6 +218,25 @@ test('DATABASE tree and search open pages and fragments in the corresponding Nex
   }
   assert.deepEqual(requests.slice(firstScriptRequest).map(({action,input})=>[action,input.pointer]),
     fragments.map(({pointer})=>['edit-read',pointer]));
+
+    await chooseSearchResult('local',0,'Workcopy · '+procedure.sourcePath);
+    const workcopyEditor=opened.at(-1);
+    assert.equal(workcopyEditor.uri.scheme,'guthon-database-edit');
+    assert.equal(workcopyEditor.uri.authority,workspace.workspaceKey);
+    assert.equal(workcopyEditor.text,'#set($value = true)\n#return(local)');
+    assert.equal(selections.at(-1),1);
+    await chooseSearchResult('local',1,procedure.sourcePath);
+    assert.equal(opened.at(-1).uri.toString(),workcopyEditor.uri.toString());
+    assert.equal(selections.at(-1),1);
+
+    await chooseSearchResult('standalone',0,'Workcopy · '+projectionHit.pointer);
+    assert.match(opened.at(-1).path,/^database\/workcopy\/.+\.gss$/);
+    assert.match(opened.at(-1).text,/#return\(standalone\)/);
+    assert.equal(opened.at(-1).line,2);
+    await chooseSearchResult('local-css',0,'Workcopy · '+cssHit.sourcePath);
+    assert.match(opened.at(-1).path,/^database\/workcopy\/.+\.css$/);
+    assert.match(opened.at(-1).text,/color: red/);
+    assert.equal(opened.at(-1).line,2);
 });
 
 test('project source refresh rereads DATABASE Workcopy changes without watcher events',async t=>{

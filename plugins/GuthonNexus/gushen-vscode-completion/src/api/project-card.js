@@ -12,6 +12,20 @@ function escapeHtml(value) {
 function needsSourceLogin(workspace) {
   return workspace.executionReady===true && workspace.sourceConnection?.ready===false;
 }
+function diagnosticModel(diagnostic) {
+  if (!diagnostic) return undefined;
+  const key = diagnostic.workspaceKey || '';
+  const model = {kind:'diagnostic',key,project:diagnostic.name || key || '配置异常',
+    message:diagnostic.message,directory:diagnostic.directory,code:diagnostic.code};
+  if (key && diagnostic.code === 'API_PRIVATE_HOME_REQUIRED') {
+    model.pathConflict = {};
+    for (const field of ['codeRoot','checkoutPath','apiContextPath']) {
+      const location = diagnostic.details?.[field];
+      if (typeof location === 'string' && path.isAbsolute(location)) model.pathConflict[field] = location;
+    }
+  }
+  return model;
+}
 function cardModel(workspace,status={},authentication={authenticated:true,session:status.lastLogin}) {
   const sourceMode=workspace.sourceMode || 'api';
   if(sourceMode!=='api') {
@@ -55,7 +69,16 @@ function projectCardHtml(model,{nonce=crypto.randomBytes(18).toString('base64'),
   if(model?.kind==='setup') {
     content=`<section class="project-card diagnostic-card" aria-label="设置谷神工作区"><h2>${e(model.title)}</h2><p>${e(model.message)}</p>${model.workspaceRoot ? `<p title="${e(model.workspaceRoot)}"><strong>开发目录</strong><br>${e(model.workspaceRoot)}</p>` : ''}${model.directory ? `<p title="${e(model.directory)}">${model.workspaceRoot ? '数据目录<br>' : ''}${e(model.directory)}</p>` : ''}</section><div class="primary-actions${model.action ? '' : ' single-action'}">${model.action ? `<button data-action="setupCurrent">${e(model.action)}</button>` : ''}<button ${model.action?'class="secondary" ':''}data-action="setupBrowse">${model.action?'连接已有数据目录':'选择数据目录'}</button></div>`;
   } else if(model?.kind==='diagnostic') {
-    content=`<section class="project-card diagnostic-card" aria-label="配置诊断"><h2>${e(model.project)}</h2><p>${e(model.message)}</p>${model.directory ? `<p title="${e(model.directory)}">${e(model.directory)}</p>` : ''}<p class="diagnostic-code">${e(model.code)}</p></section><div class="primary-actions"><button data-action="configuration">检查配置文件</button><button class="secondary" data-action="refresh">刷新项目</button></div>`;
+    const conflict = model.pathConflict;
+    const location = (label,value) => value ? `<p title="${e(value)}"><strong>${label}</strong><br>${e(value)}</p>` : '';
+    const paths = conflict ? location('工具代码根',conflict.codeRoot) + location('源码目录',conflict.checkoutPath)
+      + location('API 配置和基线目录',conflict.apiContextPath) : '';
+    const buttons = conflict
+      ? '<button data-action="reconnect">切换本地数据目录</button>' + (conflict.checkoutPath || conflict.apiContextPath
+        ? '<button class="secondary" data-action="openConflict">打开冲突目录</button>'
+        : '<button class="secondary" data-action="configuration">检查配置文件</button>')
+      : '<button data-action="configuration">检查配置文件</button><button class="secondary" data-action="refresh">刷新项目</button>';
+    content=`<section class="project-card diagnostic-card" aria-label="项目诊断"><h2>${e(model.project)}</h2><p>${e(model.message)}</p>${location('数据目录',model.directory)}${paths}${conflict ? '<p>请连接仓库外保存原项目的已有数据目录。文件仍在仓库内时，先复制原数据再连接。</p>' : ''}<p class="diagnostic-code">${e(model.code)}</p></section><div class="primary-actions">${buttons}</div>`;
   } else if(model && !model.needsLogin && (model.sourceMode!=='api' || model.authenticated || model.pending)) {
     const mode=model.sourceMode.toUpperCase(),legacy=mode!=='API';
     const ready=!legacy || model.executionReady;
@@ -118,9 +141,18 @@ class ProjectCardProvider {
         return;
       }
       if(this.diagnostic) {
-        if(message?.workspaceKey!==(this.diagnostic.workspaceKey || ''))return;
-        const command={configuration:'gushenCompletion.openProjectConfiguration',refresh:'gushenCompletion.refreshProjects'}[message.action];
-        if(command)await this.vscode.commands.executeCommand(command,this.diagnostic.workspaceKey || '');
+        const {key,pathConflict}=this.diagnostic;
+        if(message?.workspaceKey!==key)return;
+        if(pathConflict && message.action==='reconnect') {
+          return this.vscode.commands.executeCommand('gushenCompletion.setupTool','reconnect',key);
+        }
+        if(pathConflict && message.action==='openConflict') {
+          const directory=pathConflict.checkoutPath || pathConflict.apiContextPath;
+          if(directory)return this.vscode.commands.executeCommand('gushenCompletion.openWorkspace',directory);
+          return;
+        }
+        const commands={configuration:'gushenCompletion.openProjectConfiguration',refresh:'gushenCompletion.refreshProjects'};
+        if(Object.hasOwn(commands,message.action))await this.vscode.commands.executeCommand(commands[message.action],key);
         return;
       }
       if(!this.currentKey||message?.workspaceKey!==this.currentKey)return;
@@ -173,8 +205,9 @@ class ProjectCardProvider {
     try {
       this.setup=this.getSetup();
       if(this.setup) {this.currentKey=undefined;this.currentWorkspace=undefined;this.diagnostic=undefined;this.form={};this.render();return;}
-      this.diagnostic=await this.getDiagnostic();
+      const diagnostic=await this.getDiagnostic();
       if(generation!==this.generation || !this.view)return;
+      this.diagnostic=diagnosticModel(diagnostic);
       if(this.diagnostic) {this.currentKey=undefined;this.currentWorkspace=undefined;this.form={};this.render();return;}
       const workspaces=await this.getWorkspaces();
       if(generation!==this.generation)return;
@@ -201,6 +234,14 @@ class ProjectCardProvider {
       this.render(workspace,state,authentication);
     } catch(error) {
       if(generation!==this.generation||!this.view)return;
+      if(workspace && !state) {
+        this.diagnostic=diagnosticModel({workspaceKey:workspace.workspaceKey,name:workspace.name || workspace.displayName,
+          code:error.code || 'PROJECT_STATE_UNAVAILABLE',message:error.message,details:error.details});
+        this.form={};
+        this.onSummary?.(workspace.workspaceKey,{summaryComplete:false});
+        this.render();
+        return;
+      }
       this.form={...this.form,error:error.message};
       this.currentKey=state?workspace?.workspaceKey:undefined;
       const cached=workspace&&this.authentication.get(workspace.workspaceKey);
@@ -219,7 +260,7 @@ class ProjectCardProvider {
       const current=this.legacyStatus.get(workspace.workspaceKey);
       if(current && current.binding===(workspace.workspaceBinding?.digest || workspace.root)) state={changedCount:current.changedCount};
     }
-    const model=this.setup?{kind:'setup',...this.setup}:this.diagnostic?{kind:'diagnostic',key:this.diagnostic.workspaceKey || '',project:this.diagnostic.name || this.diagnostic.workspaceKey || '配置异常',message:this.diagnostic.message,directory:this.diagnostic.directory,code:this.diagnostic.code}:workspace?cardModel(workspace,state,authentication):undefined;
+    const model=this.setup?{kind:'setup',...this.setup}:this.diagnostic || (workspace?cardModel(workspace,state,authentication):undefined);
     const signature=JSON.stringify({model:model?.kind==='diagnostic'||model?.sourceMode!=='api'||model?.authenticated||model?.pending?model:model?{authenticated:false,key:model.key,project:model.project,address:model.address,loginId:model.loginId}:null,form:this.form});
     if(signature===this.lastSignature)return;
     this.lastSignature=signature;

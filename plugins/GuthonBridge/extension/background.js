@@ -14,7 +14,7 @@ chrome.runtime.onInstalled.addListener(() => {
       }).catch(() => {});
       chrome.scripting.executeScript({
         target: { tabId: tab.id },
-        files: ["host-settings.js", "host-config.js", "nexus-locator.js", "workspace-selection.js", "task-client.js", "refresh-target.js", "platform-layout.js", "tab-sorter.js", "content.js"]
+        files: ["host-settings.js", "host-config.js", "nexus-locator.js", "workspace-selection.js", "task-client.js", "refresh-target.js", "call-relation-core.js", "platform-call-relations.js", "call-relation-panel.js", "platform-layout.js", "tab-sorter.js", "content.js"]
       }).catch(() => {});
     });
   });
@@ -24,7 +24,8 @@ const BRIDGE_ROUTES = {
   "route-workspace": "/routeWorkspace",
   "save-pull-result": "/saveRemoteFile",
   "log-pull-failure": "/logPullFailure",
-  "query-procedure-callers": "/queryProcedureCallers"
+  "query-procedure-callers": "/queryProcedureCallers",
+  "query-source-relations": "/querySourceRelations"
 };
 
 async function bridgeRequest(path, payload) {

@@ -364,6 +364,52 @@ let input=''; process.stdin.on('data',chunk=>input+=chunk);process.stdin.on('end
   }
 });
 
+test("source relation index query routes an exact platform target to a paired read-only workspace", async t => {
+    const port = 17474;
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "guthon-relation-route-"));
+    const fixture = path.join(home, "host.js");
+    fs.writeFileSync(fixture, `
+const readline = require('node:readline');
+function emit(message) { process.stdout.write(JSON.stringify(message) + '\\n'); }
+emit({type:'ready',protocolVersion:1});
+readline.createInterface({input:process.stdin}).on('line', line => {
+    const request = JSON.parse(line);
+    const { input } = request;
+    let result;
+    if (request.command === 'route' && input.pageOrigin === 'https://fixture.test' && input.systemId === 'SYS-1') {
+        result = {ok:true,workspaceKey:'projects.fixture',workspace:{capabilities:{'source.read':true}}};
+    } else if (request.command === 'route') {
+        result = {ok:false,code:'WORKSPACE_NOT_FOUND'};
+    } else if (request.command === 'source-relations' && request.requestKind === 'read' &&
+        request.workspaceKey === 'projects.fixture' && input.direction === 'down' && input.target.pageId === 'PG-1') {
+        result = {ok:true,documents:[{node:input.target,fragments:[]}],truncated:false};
+    } else process.exit(2);
+    emit({type:'result',id:request.id,ok:true,result});
+});
+`);
+    const proc = spawn(process.execPath, ["bridge/server.js"], {
+        cwd: ROOT,
+        env: { ...process.env, GUTHON_TOOL_HOME: home, GUTHON_BRIDGE_PORT: String(port),
+            GUTHON_TOOL_PATH: process.execPath, GUTHON_TOOL_ENTRY: fixture },
+        stdio: "ignore",
+    });
+    t.after(async () => {
+        const exited = new Promise(resolve => proc.once("exit", resolve));
+        if (proc.kill()) await exited;
+        fs.rmSync(home, { recursive: true, force: true });
+    });
+    await waitForHealth(port);
+    const endpoint = `http://127.0.0.1:${port}/querySourceRelations`;
+    const payload = { pageOrigin: "https://fixture.test", direction: "down",
+        target: { kind: "page", systemId: "SYS-1", pageId: "PG-1" } };
+    const read = body => bridgeFetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const result = await (await read(payload)).json();
+    assert.equal(result.ok, true, result.message);
+    assert.deepEqual(result.documents[0].node, payload.target);
+    const rejected = await (await read({ ...payload, pageOrigin: "https://other.test" })).json();
+    assert.equal(rejected.code, "WORKSPACE_NOT_FOUND");
+});
+
 test("bridge defaults hub python to repo venv when present", () => {
   const serverScript = fs.readFileSync(path.join(ROOT, "bridge", "server.js"), "utf8");
 

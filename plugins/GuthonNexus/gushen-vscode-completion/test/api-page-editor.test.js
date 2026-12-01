@@ -103,6 +103,21 @@ test('editor-state rejects missing or replaced token and retry preserves the ori
   await assert.rejects(state.flush('projects.demo'),/不一致/);assert.equal(calls[2].editorToken,'owner');
   assert.equal(await state.flush('projects.demo'),'owner');await state.close();
 });
+test('editor-state permits reconnect after a failed registration once local edits are saved',async()=>{
+  const doc={uri:{scheme:'file',fsPath:'/checkout/p.gss'},isDirty:true,version:3};
+  let calls=0;
+  const state=new ApiEditorState({vscode:{workspace:{textDocuments:[doc]}},run:async()=>{
+    calls++;
+    throw Object.assign(new Error('API local path conflict'),{code:'API_PRIVATE_HOME_REQUIRED'});
+  }});
+  await assert.rejects(state.add('projects.demo','/checkout'),{code:'API_PRIVATE_HOME_REQUIRED'});
+  await assert.rejects(state.reset(),/未保存/);
+  doc.isDirty=false;
+  await state.reset();
+  assert.equal(state.workspaces.size,0);
+  assert.equal(calls,1);
+  await state.close();
+});
 test('inherited PAGE code is expanded and project edits retain the inheritance marker',async()=>{
   let physical='前\ninherit();\n后',version='h1';const calls=[];
   const projectPrefix='前\n',product='上游🧪',suffix='\n后';

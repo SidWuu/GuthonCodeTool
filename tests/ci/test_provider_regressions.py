@@ -217,13 +217,63 @@ class ApiWorkspaceTest(WorkspaceCase):
         workspace = self.register("api")
         key = workspace["workspaceKey"]
         archive = build_script_tool.build(self.home / "GuthonCodeTool-python.pyz")
+        bootstrap = (
+            "import runpy, sys\n"
+            "archive = sys.argv.pop(1)\n"
+            "sys.path.insert(0, archive)\n"
+            "from common import runtime_paths\n"
+            "runtime_paths.__loader__ = runtime_paths.__spec__.loader = object()\n"
+            "runpy.run_path(archive, run_name='__main__')\n"
+        )
+        for python_args in ([], ["-c", bootstrap]):
+            with self.subTest(wrapped_loader=bool(python_args)):
+                result = subprocess.run(
+                    [sys.executable, *python_args, str(archive), "api", "--home", str(self.home),
+                     "--workspace", key, "--", "status"],
+                    cwd=self.home / "var", capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(json.loads(result.stdout)["workspaceKey"], key)
+
+    def test_api_project_path_conflicts_keep_resolved_details_in_toolhost(self):
+        key = self.register("api")["workspaceKey"]
+        code_root = self.home / "tool-source"
+        checkout = code_root / "checkout"
+        context = code_root / "context"
+        config = config_store.read(self.home)
+        config["workspaces"][key]["paths"] = {
+            "checkoutPath": str(checkout),
+            "contextDir": str(context),
+        }
+        config_store.write(self.home, config)
+        bootstrap = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, sys.argv.pop(1))\n"
+            "from providers.api import workspace\n"
+            "code_root = Path(sys.argv.pop(1))\n"
+            "workspace.tool_source_root = lambda: code_root\n"
+            "from guthon_tool import main\n"
+            "raise SystemExit(main())\n"
+        )
+        request = {"id": "status", "command": "api", "args": ["status", "--stdin"],
+                   "workspaceKey": key, "requestKind": "read", "input": {"summaryOnly": True}}
         result = subprocess.run(
-            [sys.executable, str(archive), "api", "--home", str(self.home),
-             "--workspace", key, "--", "status"],
-            cwd=self.home / "var", capture_output=True, text=True, timeout=30,
+            [sys.executable, "-B", "-c", bootstrap, str(Path(guthon_tool.__file__).resolve().parent),
+             str(code_root), "serve", "--stdio", "--home", str(self.home)],
+            input=json.dumps(request) + "\n", cwd=self.home, capture_output=True, encoding="utf-8", timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(json.loads(result.stdout)["workspaceKey"], key)
+        ready, response = map(json.loads, result.stdout.splitlines())
+        self.assertEqual(ready["type"], "ready")
+        self.assertEqual(response["id"], "status")
+        self.assertFalse(response["ok"])
+        self.assertEqual(response["error"]["code"], "API_PRIVATE_HOME_REQUIRED", response["error"])
+        self.assertEqual(response["error"]["details"], {
+            "codeRoot": str(code_root),
+            "checkoutPath": str(checkout),
+            "apiContextPath": str(context / "api"),
+        })
 
     def test_three_modes_keep_distinct_roots_and_explicit_routing(self):
         workspaces = [self.register(mode) for mode in ("api", "svn", "database")]
@@ -712,6 +762,23 @@ class DatabaseWorkcopyBaselineTest(WorkspaceCase):
         self.assertEqual(mirror.read_text(), edit("edit-comparison")["baseContent"])
         item, = self.tool("legacy-source", key=key, args=["review-workcopies"])["items"]
         self.assertFalse(item["needsMerge"])
+
+        identity = sync("v5", "platform();\nb();\nnewer();\n")
+        comparison = edit("edit-comparison", compareMirror=True)
+        self.assertEqual(mirror.read_text(), comparison["baseContent"])
+        self.assertEqual(saved, copy.read_bytes())
+        identity = sync("v6", "latest();\nb();\nnewer();\n")
+        with self.assertRaisesRegex(ValueError, "重新比较"):
+            edit("merge-preview", resolution="manual", expectedMirrorHash=comparison["baseHash"])
+        self.assertEqual(saved, copy.read_bytes())
+
+        comparison = edit("edit-comparison", compareMirror=True)
+        preview = edit("merge-preview", resolution="mirror", expectedMirrorHash=comparison["baseHash"],
+                       expectedSourceHash=comparison["sourceHash"])
+        self.assertEqual(saved, copy.read_bytes())
+        self.assertEqual("MERGED", edit("merge-confirm", resolution="mirror", reviewId=preview["reviewId"])["state"])
+        self.assertEqual(mirror.read_bytes(), copy.read_bytes())
+        self.assertEqual([], self.tool("legacy-source", key=key, args=["review-workcopies"])["items"])
 
     def test_controlled_saves_keep_original_baseline_and_untracked_changes_do_not_gain_one(self):
         workspace = self.register("database")

@@ -41,3 +41,48 @@ test('API quick open keeps the keyword and restarts pagination for the selected 
   await pending;
   assert.deepEqual(calls.at(-1),{key:'projects.demo',path:'b/save.gss'});assert.ok(uriHandler);nav.dispose();
 });
+
+test('API PAGE search opens the page editor or exact parsed fragment',async t=>{
+    const commands=new Map(),opened=[],disposable={dispose(){}};
+    const key='projects.demo',path='systems/S/pages/PG-A/page.xml';
+    const node={pointer:'/compScript',label:'服务脚本'},collection={pointer:'/fields',label:'字段'};
+    let picker;
+    const vscode={
+        ThemeIcon:class {},
+        commands:{registerCommand:(id,fn)=>(commands.set(id,fn),disposable),
+            executeCommand:async(...args)=>opened.push(args)},
+        window:{createQuickPick:()=>picker.picker,showErrorMessage:assert.fail},
+        workspace:{textDocuments:[],onDidOpenTextDocument:()=>disposable,onDidChangeTextDocument:()=>disposable,
+            onDidCloseTextDocument:()=>disposable},
+        languages:{createDiagnosticCollection:()=>({set(){},delete(){},dispose(){}}),registerCompletionItemProvider:()=>disposable},
+    };
+    const api={editorState:{workspaces:new Map()},sourceTree:{open:()=>assert.fail('PAGE search opened raw XML')},
+        openFragment:async identity=>opened.push(identity),run:async(workspace,action,input)=>{
+            assert.equal(workspace,key);
+            if (action==='search') {
+                return {hits:[{path,sourceType:'page',sourceId:'PG-A',name:'样例页面',
+                    jsonPointer:{script:node.pointer,fields:collection.pointer}[input.query] || ''}]};
+            }
+            assert.equal(action,'page');
+            assert.deepEqual(input,{action:'open',path});
+            return {sourceId:'PG-A',model:{nodes:[node],collections:[collection]}};
+        }};
+    const nav=createApiNavigation({vscode,context:{subscriptions:[]},api,
+        selectWorkspace:async()=>({workspaceKey:key,displayName:'Demo'}),getTool:()=>({toolHome:'/tmp'}),bridge:{}});
+    t.after(()=>nav.dispose());
+    for (const query of ['page','script','fields']) {
+        picker=quickPickFixture();
+        const pending=commands.get('gushenCompletion.searchWorkspace')(key);
+        await waitFor(()=>picker.picker.shown);
+        picker.input(query);
+        await waitFor(()=>!picker.picker.busy && picker.picker.items.length===1);
+        picker.accept();
+        await pending;
+    }
+    const identity={workspaceKey:key,sourceType:'page',sourcePath:path,sourceId:'PG-A'};
+    assert.deepEqual(opened,[
+        ['gushenCompletion.openApiPageEditor',{workspaceKey:key,path,sourceName:'样例页面'}],
+        {...identity,jsonPointer:node.pointer,fragmentType:'vm',documentName:node.label},
+        {...identity,jsonPointer:collection.pointer,fragmentType:'fields',documentName:collection.label},
+    ]);
+});

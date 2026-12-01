@@ -29,9 +29,15 @@ def tool_source_root() -> Path:
     bundle = getattr(sys, "_MEIPASS", None)
     if bundle:
         return Path(bundle).resolve()
-    if isinstance(__loader__, zipimporter):
-        return Path(__loader__.archive).resolve()
-    return Path(__file__).resolve().parents[2]
+    loader = __spec__.loader if __spec__ is not None else None
+    if isinstance(loader, zipimporter):
+        return Path(loader.archive).resolve()
+    module_path = Path(__file__)
+    # A loader may delegate the import while retaining the zipapp module origin.
+    archive = module_path.parents[1]
+    if archive.is_file():
+        return archive.resolve()
+    return module_path.resolve().parents[2]
 
 
 def tool_home() -> Path:

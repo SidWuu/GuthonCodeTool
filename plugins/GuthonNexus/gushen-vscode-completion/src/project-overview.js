@@ -17,7 +17,7 @@ class ProjectOverview {
   setError(error,directory) {this.setup=undefined;this.loading=false;this.errorDirectory=directory;this.error=error.message || String(error);this.snapshot={workspaces:[],configErrors:[]};this.selectedKey='';this.summaries.clear();this.emitter.fire();}
   setProjectError(key,error) {
     const workspace=this.snapshot.workspaces.find(item=>item.workspaceKey===key);
-    const diagnostic={workspaceKey:key,name:workspace?.name,code:error.code || 'PROJECT_STATE_UNAVAILABLE',message:error.message || String(error)};
+    const diagnostic={workspaceKey:key,name:workspace?.name,code:error.code || 'PROJECT_STATE_UNAVAILABLE',message:error.message || String(error),details:error.details};
     this.snapshot={workspaces:this.snapshot.workspaces.filter(item=>item.workspaceKey!==key),
       configErrors:[...this.snapshot.configErrors.filter(item=>item.workspaceKey!==key),diagnostic]};
     this.diagnosticKey=key;this.selectedKey='';this.emitter.fire();

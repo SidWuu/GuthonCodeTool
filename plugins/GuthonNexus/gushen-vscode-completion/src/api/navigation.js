@@ -10,7 +10,7 @@ const {createDocumentSelector}=require('../selector');
 const {navigateInBrowser}=require('../source/browser-navigation');
 const {isWorkspaceKey}=require('../workspace-identity');
 const {workspaceKeyFrom}=require('./project-actions');
-const {filePath,identity:fromElement,sourceLabel,READONLY_SCHEME}=require('./source-ui');
+const {filePath,identity:fromElement,isStructuredPage,sourceLabel,READONLY_SCHEME}=require('./source-ui');
 const {readInheritance}=require('../source/inheritance');
 
 async function allPages(run,key,action,payload,listName) {
@@ -86,10 +86,16 @@ function createApiNavigation({vscode,context,api,selectWorkspace,getWorkspaces,g
       return vscode.commands.executeCommand('gushenCompletion.editModuleParameter',{workspaceKey:key,path:sourcePath,moduleParameter:item.referenceFields});
     if(item.jsonPointer && !item.sourceType) {const source=await run(key,'read',{path:sourcePath});item={...item,sourceType:source.metadata?.sourceType};}
     if(item.sourceType==='page' && item.jsonPointer) {
-      const snapshot=await run(key,'page',{action:'open',path:sourcePath});
-      const node=snapshot.model.nodes.find(n=>n.pointer===item.jsonPointer);
-      if(node) return api.openFragment({workspaceKey:key,sourceType:'page',sourcePath,sourceId:snapshot.sourceId,jsonPointer:node.pointer,
-        fragmentType:scriptType(node),documentName:node.label});
+        const snapshot=await run(key,'page',{action:'open',path:sourcePath});
+        const node=snapshot.model?.nodes.find(n=>n.pointer===item.jsonPointer);
+        const collection=snapshot.model?.collections?.find(value=>value.pointer===item.jsonPointer);
+        const fragment=node || collection;
+        if (fragment) return api.openFragment({workspaceKey:key,sourceType:'page',sourcePath,sourceId:snapshot.sourceId,
+            jsonPointer:fragment.pointer,fragmentType:node?scriptType(node):'fields',documentName:fragment.label});
+    }
+    if (isStructuredPage(item)) {
+        return vscode.commands.executeCommand('gushenCompletion.openApiPageEditor',
+            {workspaceKey:key,path:sourcePath,sourceName:item.name});
     }
     const editor=await ui.open(key,sourcePath,false,{lineNumber:item.lineNumber});
     if(item.line>0 && editor?.document) {

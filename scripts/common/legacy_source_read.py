@@ -1,5 +1,6 @@
 """Bounded local catalog and caller queries for the legacy index."""
 import json
+from pathlib import Path
 
 from common import legacy_source as hub
 from common import database_source_exports as exports
@@ -10,6 +11,7 @@ from common.source_format import decode_source
 SOURCE_TYPES = ("page", "procedure", "system-script", "table", "view", "skill", "public")
 DATABASE_TYPES = ("page", "procedure", *exports.TYPES)
 RECORD_COLUMNS = "record_id, source_table, source_id, source_alias_id, fun_id, source_name, source_path, local_path, working_copy_id"
+SOURCE_LANGUAGES = {"json": "json", "sql": "sql", "vm": "guthon-gss", "gss": "guthon-gss", "js": "javascript", "css": "css"}
 
 
 def _source_metadata(target):
@@ -243,8 +245,35 @@ def source_file(workspace, record_id, *, source_id, source_path, export_key):
         return {"absolutePath": str(target), "sourcePath": relative}
 
 
-def read(workspace, record_id, *, limit=24000, pointer="", fragments=False, export_key="", source_id=""):
+def _read_workcopy_projection(conn, workspace, record_id, source_id, pointer, export_key, workcopy_path, limit):
+    from providers.database.direct_edit import inspect_file
+
+    if workspace["sourceMode"] != "database":
+        raise ValueError("工作副本预览需要 DATABASE 工作区")
+    if export_key:
+        hit = conn.execute("""SELECT w.content, w.source_hash, e.source_type
+            FROM database_direct_edit_export_body w JOIN database_source_export e ON e.export_key=w.export_key
+            WHERE e.source_type='system-script' AND e.local_path=w.relative_path
+              AND w.export_key=? AND w.relative_path=?""", (export_key, workcopy_path)).fetchone()
+    else:
+        hit = conn.execute("""SELECT w.content, w.source_hash, s.source_table AS source_type
+            FROM database_direct_edit_body w JOIN gusen_source_record s
+              ON s.local_path=w.local_path AND s.source_id=w.source_id AND s.fun_id=w.fun_id
+            WHERE s.scope_id=? AND s.project_id=? AND s.provider='database' AND s.source_table='page' AND s.status='OK'
+              AND s.record_id=? AND s.source_id=? AND w.json_pointer=? AND w.relative_path=?""",
+            (workspace["scopeId"], workspace["projectId"], record_id, source_id, pointer, workcopy_path)).fetchone()
+    target = workspace["workcopyDir"].resolve() / workcopy_path
+    if hit is None or inspect_file(workspace, target, refresh=False)["sourceHash"] != hit["source_hash"]:
+        raise ValueError("工作副本投影已变化，请重新搜索")
+    content = hit["content"]
+    return {"content": content[:limit], "truncated": len(content) > limit, "sourceType": hit["source_type"],
+            "language": SOURCE_LANGUAGES.get(Path(workcopy_path).suffix[1:], "plaintext")}
+
+
+def read(workspace, record_id, *, limit=24000, pointer="", fragments=False, export_key="", source_id="", workcopy_path=""):
     with hub.index_connection(workspace, action="read-indexed-source") as conn:
+        if workcopy_path:
+            return _read_workcopy_projection(conn, workspace, record_id, source_id, pointer, export_key, workcopy_path, limit)
         if export_key and workspace["sourceMode"] == "database":
             result = exports.read(conn, workspace, export_key)
             return {**result, "truncated": len(result["content"]) > limit, "content": result["content"][:limit]}
@@ -269,7 +298,7 @@ def read(workspace, record_id, *, limit=24000, pointer="", fragments=False, expo
             raise SystemExit("Source exceeds the local read limit")
         content = decode_source(raw)[0]
     source_type = row["source_table"]
-    language = {"json": "json", "sql": "sql", "vm": "guthon-gss", "gss": "guthon-gss", "js": "javascript"}.get(target.suffix[1:], "plaintext")
+    language = SOURCE_LANGUAGES.get(target.suffix[1:], "plaintext")
     if (pointer or fragments) and source_type == "page" and workspace["sourceMode"] == "database":
         try:
             data = _page_data(content)
