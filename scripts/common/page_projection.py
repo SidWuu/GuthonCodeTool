@@ -26,6 +26,7 @@ SCRIPT_KEYS = {
     "sql",
 }
 EVENT_SUPERS = {"serviceEvents": "superServiceEvents", "pageEvents": "superPageEvents"}
+PAGE_EVENT_TYPES = {**{key: key for key in EVENT_SUPERS}, **{value: key for key, value in EVENT_SUPERS.items()}}
 PAGE_NODE_PARSER_VERSION = "page-nodes-v3"
 PAGE_FIELD_PARSER_VERSION = "page-fields-v1"
 PAGE_FIELD_RELATION_PARSER_VERSION = "page-field-relations-v2"
@@ -145,6 +146,22 @@ def is_script_key(key, event_type: str | None = None) -> bool:
     )
 
 
+def normalize_page_script_format(value, parent=None):
+    """Normalize line terminators in known PAGE source strings for comparison."""
+    if isinstance(value, dict):
+        event_type = PAGE_EVENT_TYPES.get(parent)
+        normalized = {}
+        for key, child in value.items():
+            if isinstance(child, str) and (is_script_key(key, event_type) or key in {"superScript", "superSql"}):
+                normalized[key] = comparable_script(child)
+            else:
+                normalized[key] = normalize_page_script_format(child, key)
+        return normalized
+    if isinstance(value, list):
+        return [normalize_page_script_format(child, parent) for child in value]
+    return value
+
+
 def resolve_inherited_script(script: str, inherited: str | None) -> str:
     projection = project_inheritance(script, inherited)
     return projection["effective"] if projection["status"] == "ACTIVE" else script
@@ -229,7 +246,8 @@ def _node_display_label(value: dict, node_kind: str | None = None) -> str:
     return str(fallback).strip() if isinstance(fallback, (str, int, float)) else ""
 
 
-def extract_page_scripts(value, *, missing_product_as_empty=False, include_empty_inherited=False) -> list[ScriptField]:
+def extract_page_scripts(value, *, missing_product_as_empty=False, include_empty_inherited=False,
+                         include_product=False) -> list[ScriptField]:
     """Project explicit scripts, omitting inheritance that resolves to no content.
 
     Exact source inspection can include empty inherited strings; missing product
@@ -249,7 +267,7 @@ def extract_page_scripts(value, *, missing_product_as_empty=False, include_empty
             next_source_display = source_display + ([source_label] if source_label else [])
             for key, child in current.items():
                 child_parts = parts + [key]
-                if is_script_key(key, event_type) and isinstance(child, str):
+                if (is_script_key(key, event_type) or include_product and key in {"superScript", "superSql"}) and isinstance(child, str):
                     pointer = json_pointer(child_parts)
                     super_pointer, inherited = inherited_page_script(value, pointer)
                     if inherited is None and missing_product_as_empty:
@@ -266,7 +284,7 @@ def extract_page_scripts(value, *, missing_product_as_empty=False, include_empty
                         ScriptField(
                             json_pointer=pointer,
                             key=key,
-                            script_type=script_extension(key, event_type),
+                            script_type=script_extension({"superScript": "script", "superSql": "sql"}.get(key, key), event_type),
                             display_name=_display_name(next_display, key),
                             projection_name=_projection_name(next_display, key, event_type, pointer),
                             original_value=child,
@@ -276,12 +294,12 @@ def extract_page_scripts(value, *, missing_product_as_empty=False, include_empty
                             event_type=event_type,
                         )
                     )
-                elif key not in EVENT_SUPERS.values():
+                elif include_product or key not in EVENT_SUPERS.values():
                     walk(
                         child,
                         child_parts,
                         next_display,
-                        key if key in EVENT_SUPERS else event_type,
+                        PAGE_EVENT_TYPES.get(key, event_type),
                         "button" if key in {"button", "buttons"} else None,
                         next_source_display,
                     )

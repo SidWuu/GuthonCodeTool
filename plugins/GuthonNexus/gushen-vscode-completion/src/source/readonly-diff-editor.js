@@ -12,18 +12,22 @@ class ReadonlyDiffEditor {
   }
 
   provideTextDocumentContent(uri) {
-    const content = this.documents.get(uri.path);
-    if (content === undefined) throw new Error('差异快照已关闭，请重新比较');
-    return content;
+    const snapshot = this.documents.get(uri.path);
+    if (!snapshot) throw new Error('差异快照已关闭，请重新比较');
+    return snapshot.content;
   }
 
-  async show(before, after, { beforeName, afterName, title, editorOptions, rightUri }) {
+  contextFor(uri) {
+    return uri?.scheme === this.scheme ? this.documents.get(uri.path)?.context : undefined;
+  }
+
+  async show(before, after, { beforeName, afterName, title, editorOptions, rightUri, context }) {
     if (!this.registration) throw new Error('只读差异文档不可用');
     const id = randomUUID();
     const left = this.vscode.Uri.from({ scheme: this.scheme, path: `/${id}/${beforeName}` });
     const right = rightUri || this.vscode.Uri.from({ scheme: this.scheme, path: `/${id}/${afterName}` });
-    this.documents.set(left.path, before);
-    if (!rightUri) this.documents.set(right.path, after);
+    this.documents.set(left.path, {content:before, context});
+    if (!rightUri) this.documents.set(right.path, {content:after, context});
     try {
       await this.vscode.commands.executeCommand('vscode.diff', left, right, title, editorOptions);
     } catch (error) {

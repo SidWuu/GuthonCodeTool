@@ -518,10 +518,72 @@ test('project upload menu requires the confirmed DATABASE address and writes onl
 });
 
 function databaseScmFixture() {
-    const group = {};
-    const control = { inputBox: {}, createResourceGroup: () => group, dispose() { this.disposed = true; } };
-    return { control, group, scm: { createSourceControl: () => control } };
+    const group = {}, stagedGroup = {};
+    const control = { inputBox: {}, createResourceGroup: id => id === 'database-staged' ? stagedGroup : group,
+        dispose() { this.disposed = true; } };
+    return { control, group, stagedGroup, scm: { createSourceControl: () => control } };
 }
+
+test('DATABASE SCM releases completed uploads and reverts while their notifications remain open', {timeout:3000}, async t => {
+    const { registerLegacyProjects } = require('../src/legacy-project');
+    const { group, scm } = databaseScmFixture();
+    const workspace = { workspaceKey:'projects.db', sourceMode:'database', displayName:'Fixture',
+        root:'/fixture/project', capabilities:{'workcopy.open':true} };
+    const records = new Map(['upload', 'revert-one', 'revert-two'].map((name, index) => {
+        const sourcePath = `${name}/source.vm`;
+        return [sourcePath, { recordId:index + 1, sourceId:name, sourceType:'procedure', sourcePath, name }];
+    }));
+    const subscriptions = [], notices = [], saves = [], reverts = [];
+    const origin = 'https://platform.test';
+    const target = { origin, dataSourceId:'DS-1', procedureAlias:'pkg.fixture', funId:'sample', version:'v1' };
+    const legacy = registerLegacyProjects({
+        context:{subscriptions}, getTool:() => ({toolHome:'/fixture'}),
+        getWorkspaces:async () => [workspace], getSelected:async () => workspace, sourceTree:{refresh() {}},
+        databasePublicationMode:async () => 'manual',
+        reviewDatabaseUpload:async (_vscode, entries) => entries.map(entry => entry.path),
+        databaseBridgeRequest:async (_home, route) => route.startsWith('/pageContext?')
+            ? {contexts:[{contextId:'paired', pageOrigin:origin}]} : {native:target},
+        async databasePublicationRequest(_home, _route, input) {
+            records.delete(input.sourcePath);
+            saves.push(input.sourceId);
+            return {target, state:'VERIFIED'};
+        },
+        vscode:{scm, Uri:{from:value => value},
+            EventEmitter:class {event = () => ({dispose() {}}); fire() {} dispose() {}},
+            commands:{async executeCommand() {}}, workspace:{textDocuments:[],
+                registerTextDocumentContentProvider() {return {dispose() {}};}},
+            window:{
+                async showWarningMessage(_message, _options, button) {return button;},
+                showInformationMessage(message) {
+                    notices.push(message);
+                    return new Promise(() => {});
+                },
+            },
+        },
+        processClient:{async request(_tool, command, [action], _key, input) {
+            assert.equal(command, 'legacy-source');
+            if (action === 'review-workcopies') return {ok:true, items:[...records.values()]};
+            if (action === 'revert-preview') return {ok:true, reviewId:input.sourceId};
+            if (action === 'revert-confirm') {
+                records.delete(input.sourcePath);
+                reverts.push(input.sourceId);
+                return {ok:true, restored:true};
+            }
+            assert.ok(['publish-preview','publish-confirm'].includes(action));
+            return {ok:true, reviewId:'review', sourceHash:'hash', baseContent:'old', content:'new',
+                pageOrigins:[origin], databaseIdentity:{data_source_id:'DS-1'}};
+        }},
+    });
+    t.after(() => subscriptions.forEach(subscription => subscription.dispose()));
+    await legacy.sync(workspace, [workspace]);
+    await legacy.databaseScmAction('upload', [group.resourceStates[0]]);
+    await legacy.databaseScmAction('revert', [group.resourceStates[0]]);
+    await legacy.databaseScmAction('revert', [group.resourceStates[0]]);
+    assert.deepEqual(saves, ['upload']);
+    assert.deepEqual(reverts, ['revert-one', 'revert-two']);
+    assert.equal(notices.length, 3);
+    assert.deepEqual(group.resourceStates, []);
+});
 
 test('DATABASE SCM opens readonly diffs and restores only confirmed, current selected changes', async t => {
     const { registerLegacyProjects } = require('../src/legacy-project');
@@ -582,9 +644,19 @@ test('DATABASE SCM opens readonly diffs and restores only confirmed, current sel
     await legacy.sync(workspace, [workspace]);
     assert.equal(control.count, 4);
     const rows = group.resourceStates.slice(0, 3);
-    await legacy.databaseScmAction('diff', rows[1].command.arguments);
-    assert.deepEqual(diffs[0].slice(0, 3).map(arg => arg.scheme || arg),
-        ['vscode.diff', 'guthon-database-review-diff', 'guthon-database-review-diff']);
+    for (const preserveFocus of [true, false]) {
+        await legacy.databaseScmAction('diff', [...rows[1].command.arguments, preserveFocus]);
+        assert.deepEqual(diffs.at(-1).slice(0, 3).map(arg => arg.scheme || arg),
+            ['vscode.diff', 'guthon-database-review-diff', 'guthon-database-review-diff']);
+        assert.deepEqual(diffs.at(-1)[4], {preserveFocus});
+    }
+    await legacy.databaseScmAction('diff', [rows[1]]);
+    assert.equal(diffs.at(-1)[4], undefined);
+    const staleUri = {...rows[1].resourceUri, query: new URLSearchParams({
+        path: procedure.sourcePath, scope: 'stale-scope',
+    }).toString()};
+    await assert.rejects(legacy.databaseScmAction('diff', [staleUri, false]), /请选择当前 DATABASE 项目/);
+    assert.equal(diffs.length, 3);
     await legacy.databaseScmAction('revert', rows);
     assert.deepEqual(sent, []);
     approve = true;
@@ -597,6 +669,157 @@ test('DATABASE SCM opens readonly diffs and restores only confirmed, current sel
     await legacy.sync(undefined, [workspace]);
     assert.equal(control.disposed, true);
     await assert.rejects(legacy.databaseScmAction('revert', [rows[1]]), /请先选择/);
+});
+
+test('DATABASE SCM shows decoded PAGE scripts and reopens the exact raw snapshots', async t => {
+    const {registerLegacyProjects} = require('../src/legacy-project');
+    const {group, scm} = databaseScmFixture();
+    const workspace = {workspaceKey:'projects.db', sourceMode:'database', root:'/fixture/db', displayName:'Fixture',
+        capabilities:{'workcopy.open':true}};
+    const record = {recordId:1, sourceType:'page', sourceId:'PG-1', sourcePath:'form/raw.json', name:'Form'};
+    const before = '{"pageId":"PG-1","pageType":1,"afterSaveScript":"a();\\nold();","id":9007199254740993}';
+    const after = '{"pageId":"PG-1","pageType":1,"afterSaveScript":"a();\\nnew();","id":9007199254740993}';
+    const subscriptions = [], diffs = [], providers = new Map();
+    const groupState = {};
+    let selected = workspace;
+    const legacy = registerLegacyProjects({
+        context:{subscriptions}, sourceTree:{refresh() {}}, getTool:() => ({toolHome:'/fixture'}),
+        getWorkspaces:async () => [workspace], getSelected:async () => selected,
+        vscode:{scm, Uri:{from:value => value}, EventEmitter:class {event = () => ({dispose() {}}); fire() {} dispose() {}},
+            workspace:{textDocuments:[], registerTextDocumentContentProvider(scheme, provider) {
+                providers.set(scheme, provider);
+                return {dispose() {}};
+            }}, window:{tabGroups:{activeTabGroup:groupState}},
+            commands:{async executeCommand(command, left, right, title, options) {
+                assert.equal(command, 'vscode.diff');
+                groupState.activeTab = {input:{original:left, modified:right}};
+                diffs.push({scheme:left.scheme, title, options,
+                    texts:[left,right].map(uri => providers.get(uri.scheme).provideTextDocumentContent(uri))});
+            }}},
+        processClient:{async request(_tool, _command, [action], _key, input) {
+            if (action === 'review-workcopies') return {ok:true, items:[record]};
+            if (action === 'edit-comparison') {
+                assert.equal(input.pageSnapshots, true);
+                return {ok:true, available:true, changed:true, baseContent:before, content:after};
+            }
+            assert.equal(action, 'page-diff');
+            assert.deepEqual(input, {recordId:1, sourceId:record.sourceId, sourcePath:record.sourcePath, before, after});
+            return {ok:true, view:'readable', before:'a();\nold();', after:'a();\nnew();'};
+        }},
+    });
+    t.after(() => subscriptions.forEach(subscription => subscription.dispose()));
+    await legacy.sync(workspace, [workspace]);
+    await legacy.databaseScmAction('diff', [...group.resourceStates[0].command.arguments, true]);
+    assert.equal(diffs[0].scheme, 'guthon-database-page-diff');
+    assert.deepEqual(diffs[0].texts, ['a();\nold();', 'a();\nnew();']);
+    assert.deepEqual(diffs[0].options, {preserveFocus:true});
+    selected = {...workspace, workspaceKey:'projects.other'};
+    await assert.rejects(legacy.showDatabaseRawPageDiff(), /项目已切换/);
+    selected = workspace;
+    await legacy.showDatabaseRawPageDiff();
+    assert.equal(diffs[1].scheme, 'guthon-database-review-diff');
+    assert.match(diffs[1].title, /原始源码对比/);
+    assert.deepEqual(diffs[1].texts, [before, after]);
+});
+
+test('DATABASE SCM uploads the intended group without a picker and binds staged Workcopy hashes', async t => {
+    const {registerLegacyProjects} = require('../src/legacy-project');
+    const {control, group, stagedGroup, scm} = databaseScmFixture();
+    const workspace = {workspaceKey:'projects.db', sourceMode:'database', displayName:'Fixture',
+        root:'/fixture/db', workcopyDir:'/fixture/db/workcopy', capabilities:{'workcopy.open':true}};
+    const records = new Map(['first','second','third'].map((name, index) => [name, {
+        recordId:index + 1, sourceId:name, sourceType:'procedure', sourcePath:`${name}/source.vm`,
+        funId:name, sourceHash:`hash-${name}`,
+    }]));
+    const origin = 'https://platform.test';
+    const snapshots = [], confirmed = [], saved = [], documents = [], subscriptions = [];
+    let approve = false;
+    const legacy = registerLegacyProjects({
+        context:{subscriptions}, getTool:() => ({toolHome:'/fixture'}), getWorkspaces:async () => [workspace],
+        getSelected:async () => workspace, sourceTree:{refresh() {}}, databasePublicationMode:async () => 'manual',
+        async reviewDatabaseUpload() { assert.fail('SCM already supplied the upload scope'); },
+        async databaseBridgeRequest(_home, route, input) {
+            if (route.startsWith('/pageContext?')) return {contexts:[{contextId:'paired', pageOrigin:origin}]};
+            return {native:{origin, dataSourceId:'DS-1', procedureAlias:'pkg.fixture',
+                funId:input.sourceId, version:'v1'}};
+        },
+        async databasePublicationRequest(_home, route, input) {
+            assert.equal(route, '/databaseProcedurePublish');
+            if (input.sourceId === 'second') {
+                return {state:'NOT_WRITTEN', reason:'CHECKED_OUT_BY_OTHER', target:{procedureAlias:'pkg.fixture',funId:'second'}};
+            }
+            saved.push(input.sourceId);
+            if (input.sourceId === 'first') records.get('first').sourceHash = 'new-edit-after-save';
+            else records.delete(input.sourceId);
+            return {state:'VERIFIED',target:{procedureAlias:'pkg.fixture',funId:input.sourceId}};
+        },
+        vscode:{scm, Uri:{from:value => value}, EventEmitter:class {event = () => ({dispose() {}}); fire() {} dispose() {}},
+            commands:{async executeCommand(command) {assert.equal(command, 'vscode.diff');}},
+            workspace:{textDocuments:documents, async openTextDocument(doc) {return doc;},
+                registerTextDocumentContentProvider() {return {dispose() {}};}},
+            window:{async showWarningMessage(_message, options, confirm) {
+                confirmed.push(options.detail);
+                return approve ? confirm : undefined;
+            }, showInformationMessage() {}, async showTextDocument() {}}},
+        processClient:{async request(_tool, _command, [action], _key, input) {
+            if (action === 'review-workcopies') return {ok:true, items:[...records.values()].map(record => ({...record}))};
+            const record = records.get(input.sourceId);
+            if (action === 'publish-confirm') {
+                assert.equal(input.sourceHash, record.sourceHash);
+                return {ok:true};
+            }
+            assert.equal(action, 'publish-preview');
+            snapshots.push(input.sourceId);
+            return {ok:true, reviewId:'review', sourceHash:record.sourceHash, baseContent:'old', content:'new',
+                pageOrigins:[origin], databaseIdentity:{data_source_id:'DS-1'}};
+        }},
+    });
+    t.after(() => subscriptions.forEach(subscription => subscription.dispose()));
+    await legacy.sync(workspace, [workspace]);
+    const names = resourceGroup => resourceGroup.resourceStates.map(row => row.resourceUri.path.split('/').at(-1));
+    assert.equal(stagedGroup.hideWhenEmpty, true);
+    await legacy.databaseScmAction('upload', [control]);
+    assert.deepEqual(snapshots.splice(0), ['first','second','third']);
+    assert.equal(confirmed.length, 1);
+    assert.deepEqual(saved, []);
+
+    documents.push({isDirty:true, uri:{scheme:'file', fsPath:`${workspace.workcopyDir}/first/source.vm`}});
+    await assert.rejects(legacy.databaseScmAction('stage', [group.resourceStates[0]]), /未保存的修改/);
+    documents.length = 0;
+    await legacy.databaseScmAction('stage', [group.resourceStates[0]]);
+    assert.deepEqual(names(stagedGroup), ['first.gss']);
+    assert.deepEqual(names(group), ['second.gss','third.gss']);
+    await legacy.sync(undefined, [workspace]);
+    await legacy.sync(workspace, [workspace]);
+    assert.deepEqual(names(stagedGroup), ['first.gss']);
+    assert.equal(control.count, 3);
+    await legacy.databaseScmAction('upload', [group]);
+    assert.deepEqual(snapshots.splice(0), ['second','third']);
+    approve = true;
+    await legacy.databaseScmAction('upload', [control]);
+    assert.deepEqual(snapshots.splice(0), ['first']);
+    assert.deepEqual(saved, ['first']);
+    assert.deepEqual(names(stagedGroup), []);
+    assert.ok(names(group).includes('first.gss'));
+
+    await legacy.databaseScmAction('stage', [group]);
+    assert.equal(names(stagedGroup).length, 3);
+    await legacy.databaseScmAction('unstage', [stagedGroup]);
+    assert.deepEqual(names(stagedGroup), []);
+    await legacy.databaseScmAction('stage', [group.resourceStates[1]]);
+    records.get('second').sourceHash = 'changed-after-stage';
+    await legacy.databaseScmAction('refresh', [control]);
+    assert.match(stagedGroup.resourceStates[0].decorations.tooltip, /请重新暂存/);
+    await assert.rejects(legacy.databaseScmAction('upload', [stagedGroup]), /暂存源码已变化.*second/);
+    assert.deepEqual(snapshots, []);
+    await legacy.databaseScmAction('stage', [stagedGroup.resourceStates[0]]);
+    await legacy.databaseScmAction('upload', [stagedGroup]);
+    assert.deepEqual(snapshots.splice(0), ['second']);
+    assert.deepEqual(names(stagedGroup), ['second.gss']);
+    approve = false;
+    await legacy.databaseScmAction('upload-all', [control]);
+    assert.deepEqual(snapshots, ['first','second','third']);
+    assert.deepEqual(saved, ['first']);
 });
 
 test('DATABASE SCM batches selected PAGE and procedure uploads with one confirmation and no object open in Chrome', async t => {
@@ -618,11 +841,7 @@ test('DATABASE SCM batches selected PAGE and procedure uploads with one confirma
     const legacy = registerLegacyProjects({
         context:{subscriptions}, getTool:() => ({toolHome:'/fixture'}), getWorkspaces:async () => [workspace],
         sourceTree:{refresh() {}}, getSelected:async () => workspace, databasePublicationMode:async () => 'manual',
-        async reviewDatabaseUpload(_vscode, entries, _openDiff, options) {
-            assert.equal(options.selectAll, true);
-            assert.deepEqual(entries.map(item => item.path), [page, procedure, blocked, conflicted].map(item => item.sourcePath));
-            return entries.map(item => item.path);
-        },
+        async reviewDatabaseUpload() { assert.fail('SCM already supplied the selected files'); },
         async databaseBridgeRequest(_home, route, input) {
             if (route.startsWith('/pageContext?')) return {contexts:[
                 {contextId:'platform', mode:'platform', pageOrigin:origin, systemId:'', dataSourceId:''},
@@ -649,7 +868,7 @@ test('DATABASE SCM batches selected PAGE and procedure uploads with one confirma
             Uri:{from:value => value},
             commands:{async executeCommand(command, _left, right) {
                 assert.equal(command,'vscode.diff');
-                assert.equal(right.scheme,'guthon-database-edit');
+                assert.equal(right.scheme,'guthon-database-page-diff');
             }},
             workspace:{textDocuments:[], async openTextDocument(doc) {return doc;},
                 registerTextDocumentContentProvider() {return {dispose() {}};},
@@ -668,7 +887,7 @@ test('DATABASE SCM batches selected PAGE and procedure uploads with one confirma
             assert.equal(key, workspace.workspaceKey);
             if (action === 'review-workcopies') return {ok:true, items:[page, procedure, blocked, conflicted, unselected]};
             if (action === 'catalog') return {ok:true, navigationGroups:{systemIdsByName:{'Other':'SYS-3'}}};
-            if (action === 'edit-read') return {ok:true, language:'json', content:'{"pageType":1}'};
+            if (action === 'page-diff') return {ok:true, view:'readable', before:'before', after:'after'};
             assert.ok(['publish-preview', 'publish-confirm'].includes(action));
             const isPage = input.sourceId !== procedure.sourceId;
             return {ok:true, sourceHash:'source', reviewId:'review', pageOrigins:[origin],
@@ -780,6 +999,60 @@ test('DATABASE verifies selected upload records and confirms closure only for un
     assert.match(reports[0], /PG-MIRROR · 谷神与本地只读源码均已更新/);
     assert.match(reports[0], /PG-ERROR · 未能检查 · 谷神页签已关闭/);
     assert.doesNotMatch(reports[0], /PG-UNSELECTED/);
+});
+
+test('DATABASE conflict action previews a local merge and confirms only while the Workcopy is saved', async t => {
+    const {registerLegacyProjects} = require('../src/legacy-project');
+    const { group, scm } = databaseScmFixture();
+    const workspace = {workspaceKey:'projects.db', sourceMode:'database', root:'/fixture/project',
+        workcopyDir:'/fixture/project/source/workcopy', displayName:'Fixture', capabilities:{'workcopy.open':true}};
+    const record = {recordId:4, sourceId:'FN-1', sourceType:'procedure', sourcePath:'proc/source.vm',
+        name:'Example', trustedBaseline:true, needsMerge:true};
+    const subscriptions = [], calls = [], documents = [];
+    let provider, approve = false, dirty = false, resolution = 'auto';
+    const legacy = registerLegacyProjects({
+        context:{subscriptions}, getTool:() => ({toolHome:'/fixture'}), getWorkspaces:async () => [workspace],
+        getSelected:async () => workspace, sourceTree:{refresh() {}},
+        vscode:{scm, EventEmitter:class {event = () => ({dispose() {}}); fire() {} dispose() {}},
+            Uri:{from:value => value}, workspace:{textDocuments:documents, registerTextDocumentContentProvider(scheme, value) {
+                if (scheme === 'guthon-database-review-diff') provider = value;
+                return {dispose() {}};
+            }}, commands:{async executeCommand(command, left, right, title) {
+                assert.equal(command, 'vscode.diff');
+                assert.equal(provider.provideTextDocumentContent(left), resolution === 'auto' ? 'local' : 'mirror');
+                assert.equal(provider.provideTextDocumentContent(right), resolution === 'auto' ? 'merged' : 'local');
+                assert.match(title, resolution === 'auto' ? /自动合并候选/ : /当前同步镜像/);
+            }}, window:{showQuickPick:async items => items.find(item => item.action === resolution),
+                async showInformationMessage(_message, confirm) {
+                    if (dirty && confirm) documents.push({isDirty:true, uri:{scheme:'file', fsPath:`${workspace.workcopyDir}/${record.sourcePath}`}});
+                    return approve ? confirm : undefined;
+                }}},
+        processClient:{async request(_tool, command, [action], _key, input) {
+            assert.equal(command, 'legacy-source');
+            if (action === 'review-workcopies') return {ok:true, items:[record]};
+            if (action === 'edit-comparison') return {ok:true, available:true, changed:true, baseContent:'mirror', content:'local'};
+            calls.push(action);
+            assert.equal(input.resolution, resolution);
+            if (action === 'merge-preview') return {ok:true,state:'READY',reviewId:resolution, baseContent:'local', content:'merged'};
+            assert.equal(action, 'merge-confirm');
+            assert.equal(input.reviewId, resolution);
+            return {ok:true,state:'MERGED'};
+        }},
+    });
+    t.after(() => subscriptions.forEach(subscription => subscription.dispose()));
+    await legacy.sync(workspace, [workspace]);
+    const invoke = () => legacy.databaseScmAction('merge', group.resourceStates[0].command.arguments);
+    await invoke();
+    assert.deepEqual(calls, ['merge-preview']);
+    approve = dirty = true;
+    await assert.rejects(invoke(), /未保存的修改/);
+    assert.deepEqual(calls, ['merge-preview','merge-preview']);
+    documents.length = 0;
+    dirty = false;
+    await invoke();
+    resolution = 'manual';
+    await legacy.resolveDatabaseMerge(workspace, record);
+    assert.deepEqual(calls.slice(2), ['merge-preview','merge-confirm','merge-preview','merge-confirm']);
 });
 
 test('successful DATABASE sync opens comparison against the new mirror and keeps Workcopy editable', async t => {

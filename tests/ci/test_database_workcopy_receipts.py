@@ -216,6 +216,8 @@ class DatabaseWorkcopyReceiptTest(WorkspaceCase):
         current["buttons"].reverse()
         current["buttons"][1]["pageEvents"]["onClickScript"] = "first();\nchanged();\nlast();"
         saved = self.tool("legacy-source", key=self.key, args=["edit-save"], payload={**draft, "content": json.dumps(current)})
+        reviewed, = self.tool("legacy-source", key=self.key, args=["review-workcopies"])["items"]
+        self.assertEqual(saved["sourceHash"], reviewed["sourceHash"])
         self.assertEqual([{"sourceType": "page", "sourcePath": identity["sourcePath"]}],
                          [{key: item[key] for key in ("sourceType", "sourcePath")}
                           for item in self.tool("legacy-source", key=self.key, args=["local-changes"])["items"]])
@@ -373,14 +375,83 @@ class DatabaseWorkcopyReceiptTest(WorkspaceCase):
             **identity, "sourceHash": formatted["sourceHash"], "design": True})
         self.assertTrue(comparison["formatOnly"])
 
-        model["views"]["rows"][0]["cols"][0]["component"]["fields"][0]["width"] = 100.0
-        self.tool("legacy-source", key=self.key, args=["edit-save"], payload={
+        fields_pointer = "/views/rows/0/cols/0/component/fields"
+        field = model["views"]["rows"][0]["cols"][0]["component"]["fields"][0]
+        field["width"] = 100.0
+        field["pageEvents"]["onChangeScript"] += "\r\n"
+        numeric = self.tool("legacy-source", key=self.key, args=["edit-save"], payload={
             **identity, "sourceHash": formatted["sourceHash"], "content": json.dumps(model, sort_keys=True)})
+        self.assertEqual([], self.tool("legacy-source", key=self.key, args=["local-changes"])["items"])
+        self.assertEqual([], self.tool("legacy-source", key=self.key, args=["review-workcopies"])["items"])
+        self.assertEqual([], self.tool("legacy-source", key=self.key, args=args)["modifiedPointers"])
+        comparison = self.tool("legacy-source", key=self.key, args=["edit-comparison"], payload={
+            **identity, "sourceHash": numeric["sourceHash"], "design": True})
+        self.assertEqual(0, comparison["changes"]["total"])
+        self.assertEqual([], comparison["fieldBatches"])
+        self.assertTrue(comparison["formatOnly"])
+        raw = self.tool("legacy-source", key=self.key, args=["edit-comparison"], payload={
+            **identity, "publicationDiff": True, "compareMirror": True})
+        self.assertFalse(raw["changed"])
+        fragment = self.tool("legacy-source", key=self.key, args=["edit-read"], payload={
+            **identity, "pointer": fields_pointer, "includeLineChanges": True})
+        self.assertEqual([], fragment["lineChanges"])
+
+        field["pageEvents"]["onChangeScript"] = "changed();"
+        saved = self.tool("legacy-source", key=self.key, args=["edit-save"], payload={
+            **identity, "sourceHash": numeric["sourceHash"], "content": json.dumps(model)})
         self.assertEqual([{"sourceType": "page", "sourcePath": identity["sourcePath"]}],
                          [{key: item[key] for key in ("sourceType", "sourcePath")}
                           for item in self.tool("legacy-source", key=self.key, args=["local-changes"])["items"]])
-        self.assertEqual(["/views/rows/0/cols/0/component/fields"],
-                         self.tool("legacy-source", key=self.key, args=args)["modifiedPointers"])
+        comparison = self.tool("legacy-source", key=self.key, args=["edit-comparison"], payload={
+            **identity, "sourceHash": saved["sourceHash"], "design": True})
+        self.assertEqual([fields_pointer + "/0/pageEvents/onChangeScript"], comparison["changes"]["paths"])
+        batch, = comparison["fieldBatches"]
+        copied = self.tool("legacy-source", key=self.key, args=["edit-comparison"], payload={
+            **identity, "sourceHash": saved["sourceHash"], "design": True,
+            "fieldBatchPointer": batch["pointer"], "baseRevision": comparison["fieldBaseHash"]})
+        update, = json.loads(copied["clipboard"])["updates"]
+        change, = update["changes"]
+        self.assertEqual(["pageEvents", "onChangeScript"], change["path"])
+
+    def test_page_diff_expands_saved_events_and_sql_and_keeps_the_raw_snapshots(self):
+        identity = self.pages["PG-TWO"]
+        source = self.workspace["readonlyDir"] / identity["sourcePath"]
+        original = json.loads(source.read_bytes())
+        original["buttons"][0]["serviceEvents"] = {"afterSaveScript": "first();\r\nold();\r\nlast();"}
+        original["buttons"][0]["superServiceEvents"] = {"afterSaveScript": "before();\nparentOld();"}
+        original["datasource"] = {"sql": "SELECT 1\nFROM before_table", "fieldId": 9007199254740993}
+        source.write_text(json.dumps(original), encoding="utf-8")
+        model = json.loads(source.read_bytes())
+        model["buttons"].reverse()
+        model["buttons"][1]["serviceEvents"]["afterSaveScript"] = "first();\nnew();\nlast();"
+        model["buttons"][1]["superServiceEvents"]["afterSaveScript"] = "before();\nparentNew();"
+        model["datasource"].update(sql="SELECT 1\nFROM after_table", fieldId=9007199254740995)
+        model["views"]["rows"][0]["cols"][0]["component"]["fields"][0]["width"] = 100.0
+        opened = self.tool("legacy-source", key=self.key, args=["edit-read"], payload=identity)
+        self.tool("legacy-source", key=self.key, args=["edit-save"], payload={
+            **identity, "sourceHash": opened["sourceHash"], "content": json.dumps(model),
+        })
+        snapshots = self.tool("legacy-source", key=self.key, args=["edit-comparison"], payload={
+            **identity, "publicationDiff": True, "compareMirror": True, "pageSnapshots": True,
+        })
+        self.assertEqual(source.read_text(), snapshots["baseContent"])
+        self.assertEqual(json.dumps(model), snapshots["content"])
+        versions = {"sourceId": identity["sourceId"], "before": snapshots["baseContent"], "after": snapshots["content"]}
+        diff = self.tool("legacy-source", key=self.key, args=["page-diff"], payload=versions)
+        self.assertEqual("readable", diff["view"])
+        self.assertIn("@json-pointer /buttons/1/serviceEvents/afterSaveScript", diff["after"])
+        self.assertIn("```guthon-gss\nfirst();\nold();\nlast();", diff["before"])
+        self.assertIn("```guthon-gss\nfirst();\nnew();\nlast();", diff["after"])
+        self.assertIn("```guthon-gss\nbefore();\nparentNew();", diff["after"])
+        self.assertIn("```sql\nSELECT 1\nFROM after_table", diff["after"])
+        self.assertIn("9007199254740993", diff["before"])
+        self.assertIn("9007199254740995", diff["after"])
+        self.assertNotIn("/width", diff["after"])
+        invalid = self.tool("legacy-source", key=self.key, args=["page-diff"], payload={
+            **versions, "after": '{"pageId":"PG-TWO","pageId":"PG-TWO"}',
+        })
+        self.assertEqual("raw", invalid["view"])
+        self.assertIn("重复属性", invalid["message"])
 
     def test_copy_field_batch_from_saved_comparison_requires_both_current_revisions(self):
         identity = self.pages["PG-TWO"]

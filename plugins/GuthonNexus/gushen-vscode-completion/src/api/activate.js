@@ -85,7 +85,7 @@ function scopeReportLines(key,result) {
   lines.push('','本次未执行上传。');return lines;
 }
 
-function activateApi({vscode, context, getTool, processClient, onUpdated, onStatus, getOutput, loginStore}) {
+function activateApi({vscode, context, getTool, processClient, onUpdated, onStatus, getOutput, loginStore, openLegacyOriginalSource}) {
   // Editor coordination must remain responsive while the primary write lane is pulling or indexing.
   const stateProcessClient = new ToolProcessClient();
   const stateClient = new ToolJsonClient({getTool,processClient:stateProcessClient,outputLabel:'谷神 API 编辑状态'});
@@ -485,6 +485,7 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
   const batchCommands=new Set(['openApiOriginalSource','stageApiScmChanges','unstageApiSource','revertApiSource','uploadApiSource','uploadModuleParameters']);
   const execute = name => async (value,sourcePath,...remaining)=>{
     try {
+      if(name==='openApiOriginalSource' && value?.kind?.startsWith('legacy-'))return await openLegacyOriginalSource(value);
       if (!value && selectWorkspace) value=(await selectWorkspace(''))?.workspaceKey;
       if (!value) throw new Error('请从具体 API 项目执行操作');
       const {key,path:objectPath}=identity(value,sourcePath);
@@ -503,7 +504,7 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
         }
       }
       ui.track(key);return await handlers[name](key,selected,value);
-    } catch(error) {return vscode.window.showErrorMessage(`谷神 API：${error.message}`);}
+    } catch(error) {return vscode.window.showErrorMessage(`${value?.kind?.startsWith('legacy-')?'谷神源码':'谷神 API'}：${error.message}`);}
   };
   const official = action => async()=>{try {return await action({vscode,context});} catch(error) {return vscode.window.showErrorMessage(`官方能力更新：${error.message}`);}};
   const registrations = [

@@ -187,11 +187,16 @@ def payload(row):
             "exportKey": row["export_key"], "sourcePath": row["local_path"], "groups": [row["folder"]]}
 
 
-def read(conn, workspace, key):
+def indexed_file(conn, workspace, key):
     row = conn.execute(f"SELECT {OBJECT_COLUMNS} FROM database_source_export WHERE export_key=?", (key,)).fetchone() if available(conn) else None
     target = _file(workspace, row["source_type"], Path(row["local_path"])) if row else None
     if not target:
         raise SystemExit("本地导出对象已移除或尚未建立索引")
+    return row, target
+
+
+def read(conn, workspace, key):
+    row, target = indexed_file(conn, workspace, key)
     relative = Path(row["local_path"])
     for source_id, _name, _folder, pointer, content in _objects(workspace, row["source_type"], target, relative):
         if str(source_id) == row["source_id"] and row["json_pointer"] == pointer:

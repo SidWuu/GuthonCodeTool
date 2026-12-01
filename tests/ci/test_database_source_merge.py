@@ -61,6 +61,16 @@ class DatabaseSourceMergeTest(unittest.TestCase):
         self.assertIsNone(merged)
         self.assertEqual("collection", conflicts[0]["kind"])
 
+    def test_local_page_merge_retains_authored_defaults_and_ignores_equal_number_representations(self):
+        base = self.page([{"fieldId": "CODE", "width": 80.0}, {"fieldId": "NAME", "width": 20}])
+        local, mirror = copy.deepcopy(base), copy.deepcopy(base)
+        self.fields(local)[0].update(width=80, isTrimValue=0)
+        self.fields(mirror)[0]["width"] = 100
+        result, conflicts = merge_database_source(*(json.dumps(value) for value in (base, local, mirror)),
+                                                   page_type="1", page_alias=None)
+        self.assertEqual([], conflicts)
+        self.assertEqual({"fieldId": "CODE", "width": 100, "isTrimValue": 0}, self.fields(json.loads(result))[0])
+
     def test_procedures_and_service_scripts_merge_disjoint_lines(self):
         base, local, remote = "a();\nb();\nc();\n", "local();\nb();\nc();\n", "a();\nb();\nremote();\n"
         merged, conflicts = merge_database_source(base, local, remote)

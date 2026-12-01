@@ -12,11 +12,14 @@ from tempfile import TemporaryDirectory
 
 from common import legacy_source as hub
 from common import page_editor
-from common.database_source_publish import page_publication_model, same_page_workcopy, same_workcopy_source, source_identity, workcopy_baseline
+from common.database_source_publish import (
+    page_publication_model, same_page_workcopy, same_workcopy_source, source_identity, without_verified_page_alias,
+    workcopy_baseline,
+)
 from common.inheritance import project as project_inheritance
-from common.page_comparison import baseline_pointer, compare_pages, same_json_value
+from common.page_comparison import baseline_pointer, compare_pages, same_database_page_value, same_json_value
 from common.page_projection import (
-    comparable_script, extract_page_fields, extract_page_scripts, inherited_page_script, pointer_value,
+    comparable_script, extract_page_fields, extract_page_scripts, inherited_page_script, normalize_page_script_format, pointer_value,
     replace_json_value, resolve_inherited_script,
 )
 from common.persistence import atomic_bytes, atomic_text
@@ -35,14 +38,50 @@ def _digest(content):
     return hashlib.sha256(content).hexdigest()
 
 
-def _page(text, source_id):
-    value = json.loads(text)
+def _page(text, source_id, **parse_options):
+    value = json.loads(text, **parse_options)
     double_encoded = isinstance(value, str)
     projected = value if double_encoded else text
-    data = json.loads(projected) if double_encoded else value
+    data = json.loads(projected, **parse_options) if double_encoded else value
     if not isinstance(data, dict) or data.get("pageId") != source_id:
         raise ValueError("PAGE 内容与索引中的页面身份不一致")
     return projected, data, double_encoded
+
+
+def readable_page_diff(payload):
+    """Project two supplied review snapshots without reading or saving a Workcopy."""
+    from common.page_comparison import render_page_diff
+
+    if not isinstance(payload, dict):
+        raise ValueError("需要明确的 PAGE 比较版本")
+    source_id, before, after = (payload.get(key) for key in ("sourceId", "before", "after"))
+    if not isinstance(source_id, str) or not source_id or not all(isinstance(text, str) for text in (before, after)):
+        raise ValueError("需要明确的 PAGE 比较版本")
+
+    def unique_properties(pairs):
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError("PAGE JSON 存在重复属性")
+        return data
+
+    def reject_constant(value):
+        raise ValueError(f"PAGE JSON 数值无效：{value}")
+
+    try:
+        if sum(len(text.encode("utf-8")) for text in (before, after)) > page_editor.MAX_PAGE_BYTES:
+            raise ValueError("PAGE 比较内容过大")
+        alias = payload.get("pageAlias")
+        options = {"object_pairs_hook": unique_properties, "parse_constant": reject_constant}
+        models = (_page(text, source_id, **options)[1] for text in (before, after))
+        original, current = (normalize_page_script_format(without_verified_page_alias(model, alias)) for model in models)
+        left, right, _ = render_page_diff(original, current, equal=same_database_page_value, include_product=True,
+                                         note="页面可读内容一致，可选择查看原始源码对比。")
+        result = {"view": "readable", "before": left, "after": right}
+        if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > page_editor.MAX_PAGE_BYTES:
+            raise ValueError("PAGE 可读差异内容过大")
+    except (ValueError, RecursionError) as error:
+        return {"view": "raw", "message": f"PAGE 可读差异不可用，显示原始源码：{error}"}
+    return result
 
 
 def _changed_lines(before, after):
@@ -175,6 +214,87 @@ def _revert_workcopy(workspace, row, source_path, source, target, action, review
     return {**result, "restored": True, "sourceHash": mirror_hash}
 
 
+def _merge_workcopy(workspace, row, source_path, source, target, action, payload):
+    from common.database_source_merge import PAGE_IDENTITY_FIELDS, merge_database_source
+
+    with hub.index_connection(workspace, action="workcopy-merge-target") as conn:
+        indexed = conn.execute("SELECT * FROM gusen_source_record WHERE record_id=?", (row["record_id"],)).fetchone()
+    if indexed != row or not row["version_mac"] or not source.is_file() or not target.is_file():
+        raise ValueError("同步镜像或工作副本已变化，请重新打开比较")
+    mirror, current = _bytes(source), _bytes(target)
+    mirror_hash, current_hash = _digest(mirror), _digest(current)
+    resolution = payload.get("resolution")
+    if resolution not in ("auto", "manual"):
+        raise ValueError("请选择自动合并或确认人工合并")
+    ancestor, base = workcopy_baseline(workspace, row, source_path, current_hash, match_candidate=False)
+    is_page = row["source_table"] == "page"
+    source_id = row["source_id"]
+    local, file_format = decode_source(current)
+    remote = decode_source(mirror)[0]
+    page_type = None
+    if is_page:
+        local, draft, wrapped = _page(local, source_id)
+        remote, live, _ = _page(remote, source_id)
+        page_type = str(live.get("pageType", ""))
+        before, after = (page_publication_model(without_verified_page_alias(model, row["source_alias_id"]))
+                         for model in (live, draft))
+        if not page_type or any(not same_database_page_value(before.get(key), after.get(key))
+                                for key in PAGE_IDENTITY_FIELDS):
+            raise ValueError("PAGE 工作副本与同步镜像的平台身份不一致")
+    if same_workcopy_source(row, mirror, current):
+        return {"state": "CLEAN"}
+    if ancestor and same_workcopy_source(row, mirror, base):
+        return {"state": "LOCAL_ONLY"}
+
+    candidate = current
+    if resolution == "auto":
+        if ancestor is None or ancestor["candidateHash"] != current_hash:
+            return {"state": "NO_BASELINE"}
+        original = decode_source(base)[0]
+        if is_page:
+            original = _page(original, source_id)[0]
+        merged, conflicts = merge_database_source(original, local, remote, page_type=page_type, page_alias=None,
+                                                   workcopy_alias=row["source_alias_id"] if is_page else "")
+        if conflicts:
+            return {"state": "CONFLICT", "conflicts": conflicts[:100], "conflictCount": len(conflicts)}
+        if is_page:
+            candidate = encode_source_exact(json.dumps(merged, ensure_ascii=False) if wrapped else merged, file_format)
+        else:
+            newline = file_format["newline"]
+            candidate = encode_source_exact(merged.replace("\n", newline) + (
+                newline if file_format["trailingNewline"] else ""), file_format)
+        if len(candidate) > page_editor.MAX_PAGE_BYTES:
+            raise ValueError("合并结果超过源码编辑器的 4 MB 上限")
+
+    candidate_hash = _digest(candidate)
+    review_id = _digest(json.dumps([str(workspace["root"]), source_identity(workspace, row), source_path,
+                                   row["version_mac"], row["change_key"], mirror_hash, current_hash,
+                                   ancestor and ancestor["sourceHash"], workspace["workspaceBinding"],
+                                   resolution, candidate_hash], sort_keys=True).encode())
+    if action == "merge-preview":
+        result = {"state": "READY", "reviewId": review_id}
+        if resolution == "auto":
+            result.update(baseContent=local, content=merged)
+        return result
+    if payload.get("reviewId") != review_id or _bytes(source) != mirror or _bytes(target) != current:
+        raise ValueError("同步镜像或工作副本已变化，请重新审阅后合并")
+    result = {"state": "MERGED"}
+    if candidate != current:
+        atomic_bytes(target, candidate)
+        if _bytes(target) != candidate:
+            raise ValueError("合并后的工作副本回读不一致，请核对磁盘与当前差异")
+    try:
+        workcopy_baseline(workspace, row, source_path, candidate_hash, capture=mirror, candidate_hash=candidate_hash)
+    except (OSError, ValueError) as error:
+        result["receiptWarning"] = f"Workcopy 合并后未能更新编辑基线：{error}"
+        result["state"] = "BASELINE_PENDING"
+    if candidate != current:
+        warning = record_cli_file_versions(workspace, source_id, target, {target: candidate_hash})
+        if warning:
+            result["receiptWarning"] = "\n".join(filter(None, (result.get("receiptWarning"), warning)))
+    return result
+
+
 def run(workspace, config, action, payload, *, include_write_artifacts=False, rebind_index_record=False,
         record_cli_save=False):
     if not isinstance(payload, dict):
@@ -231,7 +351,8 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
         raise ValueError("请选择一个 DATABASE PAGE 项目层继承事件")
     reviewing_publish = action in {"publish-preview", "publish-confirm"}
     reverting = action in {"revert-preview", "revert-confirm"}
-    lock_version = saving or reviewing_publish or reverting
+    merging = action in {"merge-preview", "merge-confirm"}
+    lock_version = saving or reviewing_publish or reverting or action == "merge-confirm"
     source_lock = hub.file_lock(workspace["contextDir"] / ".source-write.lock") if lock_version else nullcontext()
     copy_lock = hub.file_lock(workspace["contextDir"] / ".workcopy.lock") if lock_version else nullcontext()
     with source_lock, copy_lock:
@@ -241,6 +362,10 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
             if indexed != source:
                 raise ValueError("同步镜像路径包含符号链接")
             return _revert_workcopy(workspace, row, source_path, source, target, action, payload.get("reviewId"))
+        if merging:
+            if indexed != source:
+                raise ValueError("同步镜像路径包含符号链接")
+            return _merge_workcopy(workspace, row, source_path, source, target, action, payload)
         existing = target.is_file()
         if target.exists() and not existing:
             raise ValueError("工作副本目标不是文件")
@@ -249,7 +374,10 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
         if existing and source.is_file():
             _revision, original = workcopy_baseline(workspace, row, source_path, _digest(current), match_candidate=False)
             if original is not None and same_workcopy_source(row, current, original):
-                current = _bytes(source)
+                mirror = _bytes(source)
+                # Keep the saved PAGE hash when the underlying mirror has not changed.
+                if not is_page or mirror != original:
+                    current = mirror
         source_hash = _digest(current)
         text, file_format = decode_source(current)
         result = {"workspaceKey": workspace["workspaceKey"], "sourcePath": source_path,
@@ -284,7 +412,8 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
             page_type = None
             if is_page:
                 models = [_page(value, source_id)[1] for value in (baseline_text, text)]
-                before, after = (page_publication_model(model) for model in models)
+                before, after = (page_publication_model(without_verified_page_alias(model, identity["source_alias_id"]))
+                                 for model in models)
                 identity_fields = ("pageId", "pageType", "pageAliasId", "systemId", "mkId", "superPageId", "isProduct")
                 if any(before.get(key) != after.get(key) for key in identity_fields):
                     raise ValueError("PAGE 工作副本修改了平台身份")
@@ -297,7 +426,7 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                             for script in scripts)
                             or not same_json_value({**before, "compScript": scripts[1]}, after)):
                         raise ValueError("服务组件上传只支持非继承 compScript 正文")
-                if same_json_value(before, after):
+                if same_page_workcopy(*models, identity["source_alias_id"]):
                     raise ValueError("没有 PAGE 内容变更可供上传审阅")
                 baseline_text, text = (json.dumps(page_publication_model(model, comparable=False), ensure_ascii=False,
                                                   allow_nan=False, separators=(",", ":")) for model in models)
@@ -311,12 +440,6 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                     raise ValueError("继承过程不在本期发布范围")
                 if max(len(baseline_text.encode("utf-8")), len(text.encode("utf-8"))) > 196608:
                     raise ValueError("过程函数正文超过平台发布上限")
-                systems = {mapping["system_id"] for mapping in workspace["systemMappings"].values()
-                           if mapping.get("data_source_id") == row["data_source_id"] and mapping.get("system_id")}
-                if systems:
-                    indexed_system = identity["system_id"]
-                    identity["system_id"] = (indexed_system if indexed_system in systems
-                                             else next(iter(systems)) if len(systems) == 1 and not indexed_system else "")
             binding = workspace["workspaceBinding"]
             origins = workspace["pageOrigins"]
             review_id = _digest(json.dumps([identity, source_path, baseline["sourceVersion"],
@@ -370,15 +493,17 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                 before = original if baseline else (_bytes(source) if source.is_file() else None)
                 original = decode_source(before)[0] if before is not None else None
                 changed = before is not None and before != current
+                format_page = is_page and payload.get("pageSnapshots") is not True
                 if is_page:
-                    previous = _page(original, source_id)[1] if original is not None else None
-                    if previous is not None:
-                        changed = not same_page_workcopy(previous, data)
-                        original = json.dumps(previous, ensure_ascii=False, sort_keys=True, indent=4) + "\n"
-                    text = json.dumps(data, ensure_ascii=False, sort_keys=True, indent=4) + "\n"
+                    if original is not None:
+                        original, previous, _ = _page(original, source_id)
+                        changed = not same_page_workcopy(previous, data, row["source_alias_id"])
+                        if format_page:
+                            original = json.dumps(previous, ensure_ascii=False, sort_keys=True, indent=4) + "\n"
+                    text = json.dumps(data, ensure_ascii=False, sort_keys=True, indent=4) + "\n" if format_page else projected
                 return {**result, "available": before is not None, "trustedBaseline": baseline is not None,
                         "changed": changed,
-                        "baseContent": original, "content": text, "formattedPage": is_page}
+                        "baseContent": original, "content": text, "formattedPage": format_page}
             if not design or payload.get("sourceHash") != source_hash:
                 raise ValueError("PAGE 已变化，请重新打开后比较")
             from common.database_page_fields import field_batches
@@ -396,7 +521,9 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                             raise ValueError("字段改动超过剪贴板导入上限")
                         return {**result, "clipboard": clipboard}
                 raise ValueError("没有可复制的字段改动，请重新比较")
-            changes = compare_pages(base_data, data)
+            before, after = (normalize_page_script_format(without_verified_page_alias(model, row["source_alias_id"]))
+                             for model in (base_data, data))
+            changes = compare_pages(before, after, equal=same_database_page_value)
             return {**result, "available": True, "baseRevision": base_hash[:12], "fieldBaseHash": base_hash,
                     "fieldBatches": [item for item, _batch in field_batches(base_data, data)],
                     "changes": changes, "formatOnly": base != current and not changes["total"]}
@@ -462,6 +589,9 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                                     if isinstance(fragment, str):
                                         baseline = (resolve_inherited_script(value, inherited_page_script(base_data, old_pointer)[1])
                                                     if isinstance(value, str) else "")
+                                    elif same_database_page_value(normalize_page_script_format(value),
+                                                                  normalize_page_script_format(fragment)):
+                                        baseline = content
                                     else:
                                         baseline = json.dumps(value, ensure_ascii=False, indent=2) if value is not None else ""
                             result["lineChanges"] = _changed_lines(baseline, content)

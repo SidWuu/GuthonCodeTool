@@ -740,6 +740,9 @@ server.on("error", (error) => {
 
 async function assertDatabaseWorkspace(workspaceKey, context, expectedBinding) {
     const route = await resolveRequestWorkspace(context || {workspaceKey});
+    if (!route.ok && context?.dataSourceId) {
+      throw new Error(`无法在当前项目的同步范围内核对数据源 ${context.dataSourceId}。请核对谷神地址和同步范围。`);
+    }
     if (!route.ok && context?.pageOrigin) throw new Error('谷神地址或源码范围与项目登记不一致，请核对项目设置');
     if (!route.ok || route.workspace?.sourceMode !== 'database'
         || route.workspace.capabilities?.['database.sourceSync'] !== true) {
@@ -774,6 +777,7 @@ function startBridge({refreshDatabaseMirror} = {}) {
     },
     confirmCandidate: (key, candidate) => runToolCommand('legacy-source', ['publish-confirm'], '确认 DATABASE 候选', candidate, key),
     browserRequest: pageContexts.databaseSource,
+    onProgress: entry => console.log(`[谷神 DATABASE] ${JSON.stringify(entry)}`),
     refreshMirror: refreshDatabaseMirror || ((target, evidence) => runToolCommand('legacy-source', ['publish-refresh'],
       '核验并精确回拉 DATABASE 源码', evidence, evidence.workspaceKey)),
   });

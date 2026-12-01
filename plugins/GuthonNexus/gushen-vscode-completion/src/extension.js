@@ -562,7 +562,7 @@ function activate(context) {
     selector,
     createHoverProvider(context)
   );
-  const bridgeOutput = vscode.window.createOutputChannel('Guthon Bridge');
+  const bridgeOutput = timedOutput(vscode.window.createOutputChannel('Guthon Bridge'));
   toolOutput().appendLine(`已加载 Nexus ${nexusBuild.version} · ${nexusBuild.buildId}`);
   const workspaceRegistry = new WorkspaceRegistry(async (tool) => {
     const result = await processClient.request(tool, 'workspaces');
@@ -583,6 +583,7 @@ function activate(context) {
   void vscode.commands.executeCommand('setContext','gushenCompletion.bridgeRunning',bridge.isRunning());
   const refreshToolData = () => {workspaceRegistry.invalidate();projectCard?.refresh();};
   const apiServices = activeApiServices = require('./api/activate').activateApi({vscode,context,getTool:async()=>configuredToolFromSettings(),processClient,
+    openLegacyOriginalSource:item=>loadLegacyProjects().sourceMenuAction('open',item),
     getOutput:toolOutput,onUpdated:()=>projectCard?.refresh(),onStatus:(key,status)=>projectOverview.provider.updateSummary(key,status)});
   const allWorkspaces = async () => {
     const tool=configuredToolFromSettings();if(!tool)return [];
@@ -749,7 +750,8 @@ function activate(context) {
   require('./api/navigation').createApiNavigation({vscode,context,api:apiServices,selectWorkspace,getWorkspaces:allWorkspaces,getTool:configuredToolFromSettings,bridge,
     locateLegacy:(workspace,identity)=>loadLegacyProjects().locate(workspace,identity),
     legacyDefinitions:(workspace,target,document)=>loadLegacyProjects().procedureDefinitionUris(workspace,target,document),
-    legacyAction:(workspace,action)=>loadLegacyProjects().action(workspace,action)});
+    legacyAction:(workspace,action)=>loadLegacyProjects().action(workspace,action),
+    legacySourceAction:(action,item)=>loadLegacyProjects().sourceMenuAction(action,item)});
   void refreshApiWorkspaces().catch(error=>vscode.window.showErrorMessage(`API 工作区初始化失败：${error.message}`));
   function svnAction(action) {
     return async (value, explicitPath, remote) => {
@@ -798,8 +800,12 @@ function activate(context) {
         return await loadLegacyProjects().updateNode(workspace,item);
       } catch(error){return vscode.window.showErrorMessage(error.message);}
     }),
+    vscode.commands.registerCommand('gushenCompletion.resolveSvnSourceConflict',async item=>{
+      try {return await loadLegacyProjects().resolveSvnSourceConflict(item);}
+      catch(error){return vscode.window.showErrorMessage(error.message);}
+    }),
     vscode.commands.registerCommand('gushenCompletion.showSvnSourceInheritance',async item=>{
-      try {return await loadLegacyProjects().showInheritance(item);}
+      try {return await loadLegacyProjects().sourceMenuAction('inheritance',item);}
       catch(error){return vscode.window.showErrorMessage(error.message);}
     }),
     vscode.commands.registerCommand('gushenCompletion.openDatabaseWorkcopy', async item => {
@@ -810,12 +816,30 @@ function activate(context) {
       try { return await loadLegacyProjects().openWorkcopy(item,true); }
       catch (error) { return vscode.window.showErrorMessage(error.message); }
     }),
+    vscode.commands.registerCommand('gushenCompletion.resolveDatabaseSourceConflict', async (...args) => {
+      const [item] = args;
+      if (item?.kind !== 'legacy-database-object') return databaseScmAction('merge')(...args);
+      try {
+        const workspace = await selection.current();
+        if (workspace?.sourceMode !== 'database' || workspace.workspaceKey !== item.workspace?.workspaceKey
+            || workspace.root !== item.workspace?.root) throw new Error('当前项目已切换，请重新选择源码');
+        return await loadLegacyProjects().resolveDatabaseMerge(workspace, item.record);
+      } catch (error) { return vscode.window.showErrorMessage(error.message); }
+    }),
     vscode.commands.registerCommand('gushenCompletion.refreshDatabaseScm', databaseScmAction('refresh')),
     vscode.commands.registerCommand('gushenCompletion.showDatabaseScmDiff', databaseScmAction('diff')),
+    vscode.commands.registerCommand('gushenCompletion.showDatabaseRawPageDiff', async () => {
+      try { return await loadLegacyProjects().showDatabaseRawPageDiff(); }
+      catch (error) { return vscode.window.showErrorMessage(error.message); }
+    }),
     vscode.commands.registerCommand('gushenCompletion.uploadDatabaseScm', databaseScmAction('upload')),
+    vscode.commands.registerCommand('gushenCompletion.uploadAllDatabaseScm', databaseScmAction('upload-all')),
+    vscode.commands.registerCommand('gushenCompletion.stageDatabaseScm', databaseScmAction('stage')),
+    vscode.commands.registerCommand('gushenCompletion.unstageDatabaseScm', databaseScmAction('unstage')),
+    vscode.commands.registerCommand('gushenCompletion.restageDatabaseScm', databaseScmAction('stage')),
     vscode.commands.registerCommand('gushenCompletion.revertDatabaseScm', databaseScmAction('revert')),
     vscode.commands.registerCommand('gushenCompletion.showDatabaseProcedureCallers', async item => {
-      try { return await loadLegacyProjects().databaseCallers(item); }
+      try { return await loadLegacyProjects().sourceMenuAction('references',item); }
       catch (error) { return vscode.window.showErrorMessage(error.message); }
     }),
     vscode.commands.registerCommand('gushenCompletion.openLegacyDocument', async item => {

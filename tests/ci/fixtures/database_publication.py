@@ -13,7 +13,7 @@ from common.database_node_sync import sync_verified_source
 from common.runtime_paths import runtime_home_context
 
 
-def setup(home):
+def setup(home, ordinary_page_alias=None):
     for args in (["setup", "--no-team-sync"], ["workspace-create"]):
         with patch("sys.stdin") as stdin:
             stdin.read.return_value = json.dumps({"id": "database-fixture", "name": "Fixture", "sourceMode": "database"})
@@ -22,20 +22,25 @@ def setup(home):
     key, = document["workspaces"]
     document["workspaces"][key].update(
         page_origins=["https://platform.test"], systems={"include": {
-            "mappings": {"fixture": {"system_id": "SYS-1", "data_source_id": "DS-1"}},
+            "mappings": {
+                "fixture": {"system_id": "SYS-1", "data_source_id": "0001"},
+                "shared": {"system_id": "SYS-2", "data_source_id": "0001"},
+            },
         }},
     )
     config_store.write(home, document)
     cache = {"datasources": {"": {"systems": [{
-        "SYSTEM_ID": "SYS-1", "SYSTEM_NAME": "Fixture", "SYSTEM_ALIAS_ID": "fixture", "DATA_SOURCE_ID": "DS-1",
+        "SYSTEM_ID": "SYS-1", "SYSTEM_NAME": "Fixture", "SYSTEM_ALIAS_ID": "fixture", "DATA_SOURCE_ID": "0001",
+    }, {
+        "SYSTEM_ID": "SYS-2", "SYSTEM_NAME": "Other", "SYSTEM_ALIAS_ID": "shared", "DATA_SOURCE_ID": "0001",
     }]}}}
     (home / "config" / "system-data.json").write_text(json.dumps(cache), encoding="utf-8")
     config = gusen_hub.load_config()
     workspace = gusen_hub.resolve_workspace(config, key)
     scope = legacy_source.resolve_system_scope(None, config, "", workspace, allow_remote=False)
     row = {"source_table": "procedure", "source_id": "FN-ROW", "fun_id": "sample",
-           "source_alias_id": "pkg.fixture", "source_name": "Sample", "system_id": "SYS-1",
-           "data_source_id": "DS-1", "source_content": "#return('old')", "version_mac": "db-v1"}
+           "source_alias_id": "pkg.fixture", "source_name": "Sample", "data_source_id": "0001",
+           "source_content": "#return('old')", "version_mac": "db-v1"}
     with closing(legacy_source.connect_index_for_workspace(workspace)) as conn, conn:
         legacy_source.upsert_source(conn, row, workspace["layer"], workspace["scopeId"],
                                     workspace["projectId"], workspace["config"], scope, workspace=workspace)
@@ -52,7 +57,8 @@ def setup(home):
             else:
                 model["pageAliasId"] = page_id
             page = {"source_table": "page", "source_id": page_id, "fun_id": "",
-                    "source_alias_id": model.get("pageAliasId"), "source_name": page_id, "system_id": "SYS-1",
+                    "source_alias_id": ordinary_page_alias if page_type else model.get("pageAliasId"),
+                    "source_name": page_id, "system_id": "SYS-1",
                     "source_content": json.dumps(model), "version_mac": "page-v1"}
             legacy_source.upsert_source(conn, page, workspace["layer"], workspace["scopeId"],
                                         workspace["projectId"], workspace["config"], scope, workspace=workspace)
@@ -70,8 +76,6 @@ def refresh(home):
     is_page = identity["source_table"] == "page"
     row_file = f"{identity['source_id']}.json" if is_page else "database-fixture.json"
     row = json.loads((home / row_file).read_text(encoding="utf-8"))
-    if not is_page:
-        row.pop("system_id")  # The real exact procedure query does not select it.
     remote = MagicMock()
     cursor = remote.cursor.return_value.__enter__.return_value
     cursor.fetchall.return_value = [row]
@@ -90,7 +94,7 @@ def refresh(home):
                                       merged_workcopy=evidence.get("mergedWorkcopy") is True,
                                       platform_differs=evidence.get("platformDiffers") is True)
     expected = [version, identity["source_id"], identity["source_alias_id"], "SYS-1"] if is_page else [
-        "db-v2", "FN-ROW", "sample", "pkg.fixture", "DS-1"]
+        "db-v2", "FN-ROW", "sample", "pkg.fixture", "0001"]
     assert cursor.execute.call_args.args[1] == expected
     if is_page:
         assert "COALESCE(NULLIF(p.PAGE_ALIAS_ID, ''), p.PAGE_ID)" in cursor.execute.call_args.args[0]
@@ -103,4 +107,7 @@ if __name__ == "__main__":
     action, root = sys.argv[1:]
     home = Path(root).resolve()
     with runtime_home_context(home):
-        {"setup": setup, "refresh": refresh}[action](home)
+        if action == "setup-aliased":
+            setup(home, ordinary_page_alias="fixture.form")
+        else:
+            {"setup": setup, "refresh": refresh}[action](home)

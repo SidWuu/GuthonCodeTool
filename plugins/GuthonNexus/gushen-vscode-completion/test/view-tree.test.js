@@ -60,6 +60,32 @@ test('context commands preserve the API layout condition and project capabilitie
   assert.deepEqual(contextCommands('gushenCompletion.projectOverview','guthonProject.project',vscode),[]);
 });
 
+test('source menus share procedure operations, synchronize groups and put conflict handling first',()=>{
+    const vscode={workspace:{getConfiguration:()=>({get:()=> 'tree'})}};
+    const menu=context=>contextCommands('gushenCompletion.sourceView',context,vscode);
+    const labels=context=>menu(context).map(item=>item.label);
+    const api=labels('guthonApi.procedure');
+    assert.deepEqual(api,[
+        '复制绝对路径','复制相对路径','在系统文件管理器中显示','打开原文件','复制函数名',
+        '复制包名.函数名','查看引用','查看继承源码','在平台定位源码','复制源码定位链接','复制 AI 上下文',
+    ]);
+    assert.deepEqual(labels('guthonSvnProcedure'),api);
+    assert.deepEqual(labels('guthonDatabaseProcedure.workcopy')
+        .filter(label=>!['创建或打开工作副本','比较工作副本与只读源码'].includes(label)),api);
+    for(const context of ['guthonApi.category.procedures','guthonApi.procedureScope','guthonApi.procedurePackage',
+        'guthonSvnContainer','guthonDatabaseContainer'])
+        assert(labels(context).includes('同步此节点源码'),context);
+    for(const context of ['guthonApi.page','guthonApi.fragment.script','guthonApi.fragment.fields',
+        'guthonSvnPage','guthonSvnPageFragment','guthonDatabasePage.workcopy','guthonDatabaseInheritedFragment'])
+        assert(!labels(context).some(label=>['同步此节点源码','复制文件名'].includes(label)),context);
+    for(const [context,mode] of [['guthonApi.procedure.conflict','API'],['guthonSvnProcedure.conflict','SVN'],
+        ['guthonDatabaseProcedure.merge','DATABASE']]) {
+        assert.equal(labels(context)[0],`处理 ${mode} 源码冲突`);
+        assert(!labels(context).includes('同步此节点源码'));
+        assert(labels(context).includes('查看引用'));
+    }
+});
+
 test('the webview renders a distinct icon for each API source module separately from its expand arrow',()=>{
   const element=()=>({dataset:{},classList:{add(){}},style:{},children:[],hidden:true,
     setAttribute(){},append(...children){this.children.push(...children);},replaceChildren(...children){this.children=children;},

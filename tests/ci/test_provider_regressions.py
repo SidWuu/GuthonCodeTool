@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import build_script_tool
 import guthon_tool
-from common import database_source_exports, gusen_hub, legacy_source
+from common import config_store, database_source_exports, gusen_hub, legacy_source
 from common.database_exports._export_common import bill_type_output_dir, legacy_bill_type_dir
 from common.database_exports import export_bill_type_sql as exporter
 from common.inheritance import SOURCE_CATALOG_VERSION
@@ -497,6 +497,45 @@ class SourceSearchTypeTest(WorkspaceCase):
                          {(hit["sourceType"], hit["sourceId"], hit["pointer"]) for hit in pages})
         tables = self.tool("legacy-source", key=key, args=[*args, "--type", "table"])["items"]
         self.assertEqual([("table", "needle_table")], [(hit["sourceType"], hit["sourceId"]) for hit in tables])
+        selected = tables[0]
+        file_args = ["file", "--export-key=" + selected["exportKey"], "--source-id=needle_table",
+                     "--source-path=" + selected["sourcePath"]]
+        self.assertEqual(str(table), self.tool("legacy-source", key=key, args=file_args)["absolutePath"])
+        with self.assertRaisesRegex(SystemExit, "源码身份已变化"):
+            self.tool("legacy-source", key=key, args=[*file_args[:-1], "--source-path=another.json"])
+
+    def test_legacy_page_references_return_scoped_openable_locations(self):
+        for mode in ("database", "svn"):
+            with self.subTest(mode=mode):
+                workspace = self.register(mode)
+                if mode == "database":
+                    target = workspace["readonlyDir"] / "fixture" / "page" / "caller" / "raw.json"
+                    local_path = target.parent
+                else:
+                    target = workspace["checkoutPath"] / "systems" / "fixture" / "pages" / "caller.json"
+                    local_path = target
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("{}", encoding="utf-8")
+                with closing(legacy_source.connect_index_for_workspace(workspace)) as conn, conn:
+                    cursor = conn.execute("""INSERT INTO gusen_source_record (
+                        source_layer,scope_id,provider,source_table,source_id,source_alias_id,local_path,
+                        source_path,change_key,status,indexed_time
+                    ) VALUES ('project',?,?,'page','PG-CALLER','caller',?,?,'','OK','')""",
+                        (workspace["scopeId"], mode, str(local_path), "systems/fixture/pages/caller.json"))
+                    conn.executemany("""INSERT INTO gusen_invoke_call (
+                        source_record_id,script_type,json_path,line_no,target_alias_id,target_fun_id,invoke_type
+                    ) VALUES (?,'gss','/compScript',?,?,'',?)""",
+                        [(cursor.lastrowid, 2, "PG-TARGET", "vm_open"),
+                         (cursor.lastrowid, 3, "target", "gutil_request"),
+                         (cursor.lastrowid, 4, "target", "proc_invoke")])
+                key = workspace["workspaceKey"]
+                result = self.tool("legacy-source", key=key, args=["callers", "--locations", "--type=page",
+                                                                   "--source-id=PG-TARGET", "--alias=target"])
+                self.assertEqual([2, 3], [item["line"] for item in result["callers"]])
+                item = result["callers"][0]
+                file = self.tool("legacy-source", key=key, args=["file", "--record-id=" + str(item["recordId"]),
+                    "--source-id=PG-CALLER", "--source-path=" + item["sourcePath"]])
+                self.assertEqual(str(target), file["absolutePath"])
 
 
 class SvnWorkspaceTest(WorkspaceCase):
@@ -619,6 +658,61 @@ class DatabaseProcedureRouteTest(WorkspaceCase):
 
 
 class DatabaseWorkcopyBaselineTest(WorkspaceCase):
+    def test_local_merge_previews_a_candidate_and_advances_only_the_confirmed_workcopy(self):
+        workspace = self.register("database")
+        key = workspace["workspaceKey"]
+        row = {"source_table": "procedure", "source_id": "FN-MERGE", "fun_id": "sample",
+               "source_alias_id": "fixture.sample", "source_name": "Sample", "data_source_id": "DS-1"}
+
+        def sync(version, content):
+            row.update(source_content=content, version_mac=version)
+            with closing(legacy_source.connect_index_for_workspace(workspace)) as conn, conn:
+                legacy_source.upsert_source(conn, row, "project", workspace["scopeId"],
+                                            workspace["projectId"], {}, {}, workspace=workspace)
+            item, = self.tool("legacy-source", key=key, args=["catalog", "--type", "procedure"])["items"]
+            return {name: item[name] for name in ("recordId", "sourceId", "sourcePath")}
+
+        def edit(action, **payload):
+            return self.tool("legacy-source", key=key, args=[action], payload={**identity, **payload})
+
+        identity = sync("v1", "a();\nb();\nc();\n")
+        original = edit("edit-read")
+        local = "local();\nb();\nc();\n"
+        edit("edit-save", sourceHash=original["sourceHash"], content=local)
+        mirror = workspace["readonlyDir"] / identity["sourcePath"]
+        copy = workspace["workcopyDir"] / identity["sourcePath"]
+        identity = sync("v2", "a();\nb();\nremote();\n")
+        preview = edit("merge-preview", resolution="auto")
+        self.assertEqual("READY", preview["state"])
+        self.assertEqual("local();\nb();\nremote();", preview["content"])
+        self.assertEqual(local, copy.read_text())
+        identity = sync("v3", "a();\nb();\nnewer();\n")
+        with self.assertRaisesRegex(ValueError, "重新审阅"):
+            edit("merge-confirm", resolution="auto", reviewId=preview["reviewId"])
+        self.assertEqual(local, copy.read_text())
+        preview = edit("merge-preview", resolution="auto")
+        self.assertEqual("MERGED", edit("merge-confirm", resolution="auto", reviewId=preview["reviewId"])["state"])
+        self.assertEqual("local();\nb();\nnewer();\n", copy.read_text())
+        self.assertEqual("a();\nb();\nnewer();\n", mirror.read_text())
+        item, = self.tool("legacy-source", key=key, args=["review-workcopies"])["items"]
+        self.assertFalse(item["needsMerge"])
+        self.assertEqual(mirror.read_text(), edit("edit-comparison")["baseContent"])
+
+        identity = sync("v4", "remote();\nb();\nnewer();\n")
+        conflict = edit("merge-preview", resolution="auto")
+        self.assertEqual({"state": "CONFLICT", "conflictCount": 1,
+                          "conflicts": [{"path": "", "kind": "script", "lines": [1]}]},
+                         {name: conflict[name] for name in ("state", "conflictCount", "conflicts")})
+        opened = edit("edit-read")
+        edit("edit-save", sourceHash=opened["sourceHash"], content="manual();\nb();\nnewer();\n")
+        saved = copy.read_bytes()
+        manual = edit("merge-preview", resolution="manual")
+        self.assertEqual("MERGED", edit("merge-confirm", resolution="manual", reviewId=manual["reviewId"])["state"])
+        self.assertEqual(saved, copy.read_bytes())
+        self.assertEqual(mirror.read_text(), edit("edit-comparison")["baseContent"])
+        item, = self.tool("legacy-source", key=key, args=["review-workcopies"])["items"]
+        self.assertFalse(item["needsMerge"])
+
     def test_controlled_saves_keep_original_baseline_and_untracked_changes_do_not_gain_one(self):
         workspace = self.register("database")
         key = workspace["workspaceKey"]
@@ -657,13 +751,18 @@ class DatabaseWorkcopyBaselineTest(WorkspaceCase):
         confirmed = edit("publish-confirm", sourceHash=preview["sourceHash"], reviewId=preview["reviewId"])
         self.assertEqual(preview["content"], confirmed["content"])
         from common.database_workcopy_edit import run as edit_workcopy
-        config = gusen_hub.load_config()
         self.assertEqual("SYS-FIXTURE", preview["databaseIdentity"]["system_id"])
-        remapped = {**workspace, "systemMappings": {"other": {"system_id": "SYS-OTHER", "data_source_id": "DS-1"}}}
-        with self.assertRaisesRegex(ValueError, "基线或候选已变化"):
-            edit_workcopy(remapped, config, "publish-confirm", {
-                **identity, "sourceHash": preview["sourceHash"], "reviewId": preview["reviewId"],
-            })
+        original = config_store.read(self.home)
+        remapped = deepcopy(original)
+        remapped["workspaces"][key]["systems"] = {"include": {"mappings": {
+            "other": {"system_id": "SYS-OTHER", "data_source_id": "DS-1"},
+        }}}
+        config_store.write(self.home, remapped)
+        try:
+            with self.assertRaisesRegex(ValueError, "基线或候选已变化"):
+                edit("publish-confirm", sourceHash=preview["sourceHash"], reviewId=preview["reviewId"])
+        finally:
+            config_store.write(self.home, original)
         edit("edit-save", sourceHash=confirmed["sourceHash"], content="#return('third')")
         with self.assertRaisesRegex(ValueError, "源码已发生变化"):
             edit_workcopy(workspace, gusen_hub.load_config(), "publish-confirm", {
@@ -824,6 +923,47 @@ class DatabaseWorkcopyBaselineTest(WorkspaceCase):
 
 
 class DatabasePageEditorTest(WorkspaceCase):
+    def test_page_upload_preview_requires_a_content_change_beyond_number_representation(self):
+        from common.database_workcopy_edit import run as edit_workcopy
+        from common.page_comparison import same_database_page_value
+
+        self.assertTrue(same_database_page_value(0, -0.0))
+        self.assertFalse(same_database_page_value(1, True))
+        self.assertFalse(same_database_page_value(1, "1"))
+        self.assertFalse(same_database_page_value(1, 1.25))
+        self.assertFalse(same_database_page_value(9007199254740993, 9007199254740992.0))
+        workspace = self.register("database")
+        key = workspace["workspaceKey"]
+        model = {"pageId": "PG-NUMBERS", "pageType": 1, "params": {"isAutoLoad": 1.0}}
+        row = {"source_table": "page", "source_id": model["pageId"], "fun_id": "", "system_id": "SYS-FIXTURE",
+               "source_alias_id": model["pageId"], "source_name": "Numbers", "version_mac": "v1",
+               "source_content": json.dumps(model)}
+        with closing(legacy_source.connect_index_for_workspace(workspace)) as conn, conn:
+            legacy_source.upsert_source(conn, row, workspace["layer"], workspace["scopeId"],
+                                        workspace["projectId"], {}, {}, workspace=workspace)
+        item, = self.tool("legacy-source", key=key, args=["catalog", "--type", "page"])["items"]
+        identity = {field: item[field] for field in ("recordId", "sourceId", "sourcePath")}
+        before = self.tool("legacy-source", key=key, args=["edit-read"], payload=identity)
+        candidate = {**model, "params": {"isAutoLoad": 1}}
+        saved = self.tool("legacy-source", key=key, args=["edit-save"], payload={
+            **identity, "sourceHash": before["sourceHash"], "content": json.dumps(candidate),
+        })
+        config = gusen_hub.load_config()
+        review = {**identity, "compareMirror": True}
+        with self.assertRaisesRegex(ValueError, "没有 PAGE 内容变更"):
+            edit_workcopy(workspace, config, "publish-preview", review)
+        reopened = self.tool("legacy-source", key=key, args=["edit-read"], payload=identity)
+        self.assertEqual(saved["sourceHash"], reopened["sourceHash"])
+
+        candidate["params"]["isAutoLoad"] = False
+        self.tool("legacy-source", key=key, args=["edit-save"], payload={
+            **identity, "sourceHash": saved["sourceHash"], "content": json.dumps(candidate),
+        })
+        listed, = self.tool("legacy-source", key=key, args=["review-workcopies"])["items"]
+        self.assertEqual(model["pageId"], listed["sourceId"])
+        preview = self.tool("legacy-source", key=key, args=["publish-preview"], payload=review)
+        self.assertEqual(json.dumps(candidate, sort_keys=True), json.dumps(json.loads(preview["content"]), sort_keys=True))
+
     def test_refresh_tracks_semantically_clean_workcopy_and_marks_only_both_sides_changed(self):
         workspace = self.register("database")
         key = workspace["workspaceKey"]
