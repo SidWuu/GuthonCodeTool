@@ -173,7 +173,7 @@ class SvnCatalogTreeProvider {
   setStatus(workspaceKey, status) {
     this.changeStates.set(
       workspaceKey,
-      new Map((status?.changes || []).map((change) => [change.path, change.state || 'EXTERNAL_MODIFIED']))
+      new Map((status?.changes || []).map((change) => [change.path, change]))
     );
     this.changed.fire();
     this.decorationChanged.fire();
@@ -257,7 +257,10 @@ class SvnCatalogTreeProvider {
       return state && state !== 'OK' ? state : '';
     }
     const sourcePath = element.object?.sourcePath;
-    if (sourcePath) return this.changeStates.get(element.workspaceKey)?.get(sourcePath) || '';
+    if (sourcePath) {
+      const change=this.changeStates.get(element.workspaceKey)?.get(sourcePath);
+      return change ? change.state || 'EXTERNAL_MODIFIED' : '';
+    }
     const children = element.children || [];
     const states = children.map((child) => this._elementState(child)).filter(Boolean);
     if (states.includes('CONFLICT')) return 'CONFLICT';
@@ -364,9 +367,9 @@ class SvnCatalogTreeProvider {
       : this.vscode.TreeItemCollapsibleState.Collapsed;
     const object=element.object;
     const name=object?.sourceName!==object?.sourceId ? object?.sourceName : '';
-    const display=object && !['skill','public'].includes(object.sourceType) ?
-      sourceTreeIdentity(name,object.funId || object.sourceId,element.label)
-      : sourceTreeIdentity(element.label,element.code,element.label);
+    const display=object?.sourceType==='procedure' && object.funId ? sourceTreeIdentity(object.funId,name,element.label)
+      : object && !['skill','public'].includes(object.sourceType) ? sourceTreeIdentity(name,object.sourceId,element.label)
+        : sourceTreeIdentity(element.label,element.code,element.label);
     const item = new this.vscode.TreeItem(display.label, collapsible);
     if(display.code)item.guthonCode=display.code;
     item.description = element.description;
@@ -381,9 +384,9 @@ class SvnCatalogTreeProvider {
         : element.kind==='fragment' && element.parent?.object?.sourceType==='page' && element.fragment?.scriptType!=='fields'
           ? 'guthonSvnPageFragment'
         : element.object?.sourceType === 'page'
-          && String(element.object?.sourcePath || '').toLowerCase().endsWith('.json')
           ? 'guthonSvnPage'
         : 'guthonSvnSource';
+      if(object?.sourcePath && this._elementState(element)==='CONFLICT')item.contextValue+='.conflict';
     }
     if(['category','directory'].includes(element.kind))item.contextValue='guthonSvnContainer';
     if (element.command) item.command = element.command;
@@ -433,7 +436,7 @@ class SvnCatalogTreeProvider {
           }
           const row={kind:'fragment',label:fragment.label,code:fragment.code,icon:'json',
             tooltip:[object.sourcePath,fragment.code,fragment.jsonPointer].filter(Boolean).join(' · '),parent,
-            workspaceKey:element.workspaceKey,fragment,command:{command:'gushenCompletion.openSvnDocument',
+            workspaceKey:element.workspaceKey,fragment,sourceObject:object,command:{command:'gushenCompletion.openSvnDocument',
               title:'查看 SVN 参考条目',arguments:[{...fragmentIdentity(element.workspaceKey,object,fragment),documentName:fragment.label}]}};
           (parent===element?children:parent.children).push(row);
         }
@@ -453,7 +456,7 @@ class SvnCatalogTreeProvider {
     if (element.kind === 'object') {
       if (element.children) return element.children;
       const raw = element.object.referenceCategory ? [{
-        kind:'document',label:'查看原始 JSON',icon:'json',parent:element,
+        kind:'document',label:'查看原始 JSON',icon:'json',parent:element,workspaceKey:element.workspaceKey,
         command:{command:'gushenCompletion.openSvnDocument',title:'查看原始 JSON',
           arguments:[{...fragmentIdentity(element.workspaceKey,element.object),documentName:element.object.sourceName}]},
       }] : [];

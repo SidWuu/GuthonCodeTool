@@ -347,7 +347,7 @@ def catalog(workspace: dict, *, paths_by_entry: dict[str, set[str]] | None = Non
         if not parser or parser[0] != SOURCE_CATALOG_VERSION:
             raise SystemExit("SVN source catalog requires a full local reindex")
         query = """
-                SELECT source_table, source_namespace, source_id, source_alias_id, fun_id, source_name, source_path,
+                SELECT record_id, source_table, source_namespace, source_id, source_alias_id, fun_id, source_name, source_path,
                        local_path, working_copy_id, scope_entry_id, system_id, data_source_id, status
                 FROM gusen_source_record
                 WHERE provider='svn' AND source_table NOT IN ('procedure-inherit','page-inherit')
@@ -431,6 +431,7 @@ def catalog(workspace: dict, *, paths_by_entry: dict[str, set[str]] | None = Non
             tree_order = subsystem_orders[entry.id]
         counts[source_type] = counts.get(source_type, 0) + 1
         objects.append({
+            "recordId": row["record_id"],
             "sourceType": source_type,
             "sourceNamespace": row["source_namespace"],
             "sourceId": row["source_id"],

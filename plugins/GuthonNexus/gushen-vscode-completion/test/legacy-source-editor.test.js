@@ -6,7 +6,7 @@ const {SvnCatalogTreeProvider}=require('../src/svn/catalog-tree');
 const {createDatabaseSourceTree}=require('../src/database-source-tree');
 const {DatabaseSourceEditor}=require('../src/database-source-editor');
 const {registerLegacyProjects}=require('../src/legacy-project');
-const {ViewTree}=require('../src/view-tree');
+const {ViewTree,contextCommands}=require('../src/view-tree');
 const {createApiNavigation}=require('../src/api/navigation');
 const {quickPickFixture,waitFor}=require('./quick-pick-fixture');
 
@@ -60,6 +60,10 @@ test('SVN bill types expand directly into named datasource groups with naturally
   assert.deepEqual(group.children.map(item=>item.label),['前项','后项']);
   assert.equal(provider.getTreeItem(group.children[0]).guthonCode,'B2');
   assert.equal(group.children[0].command.arguments[0].sourcePath,'public/bill-types.json');
+  const procedure={...objects[1],funId:'save',sourceName:'保存基础数据'};
+  const leaf=provider.getTreeItem({kind:'source',object:procedure});
+  assert.equal(leaf.label,'save');
+  assert.equal(leaf.guthonCode,'保存基础数据');
   provider.dispose();
 });
 
@@ -82,6 +86,11 @@ test('legacy trees use the current project datasource ID and place unmapped subs
     }))}});
   const [procedures]=await dbTree.children(db);
   assert.deepEqual((await dbTree.children(db,procedures)).map(node=>node.code),['0001','0002','0007']);
+  const leaf={kind:'legacy-database-object',label:'查询往来单位列表',workspace:db,
+    record:{sourceType:'procedure',sourceId:'PROC',funId:'queryCompany'}};
+  assert.equal(dbTree.treeItem(leaf).label,'queryCompany');
+  assert.equal(dbTree.treeItem(leaf).guthonCode,'查询往来单位列表');
+  assert.equal(dbTree.treeItem({...leaf,label:'queryCompany'}).guthonCode,undefined);
 });
 
 test('DATABASE tree and search open pages and fragments in the corresponding Nexus editor',async t=>{
@@ -186,7 +195,7 @@ test('DATABASE tree and search open pages and fragments in the corresponding Nex
 });
 
 test('project source refresh rereads DATABASE Workcopy changes without watcher events',async t=>{
-  const workspace={workspaceKey:'ws-db',sourceMode:'database',index:{ready:true}};
+  const workspace={workspaceKey:'ws-db',sourceMode:'database',index:{ready:true},capabilities:{'workcopy.open':true}};
   const record={sourceType:'page',sourceId:'PG-A',sourcePath:'group/page/PG-A/raw.json',groups:['group']};
   const context={subscriptions:[],workspaceState:{get(){}}};
   const commands=new Map();
@@ -213,6 +222,7 @@ test('project source refresh rereads DATABASE Workcopy changes without watcher e
   const [category]=await legacy.children(workspace);
   const [group]=await legacy.children(workspace,category);
   const [page]=await legacy.children(workspace,group);
+  await assert.rejects(legacy.updateNode(workspace,page),/在源码分类、目录或过程包上同步/);
   const [,fragment]=await legacy.children(workspace,page);
   const view=new ViewTree({vscode:host,
     id:'gushenCompletion.sourceView',title:'项目源码',extensionPath:path.resolve(__dirname,'..'),provider:{
@@ -237,6 +247,8 @@ test('project source refresh rereads DATABASE Workcopy changes without watcher e
   await render;
   assert.deepEqual(rows.filter(row=>row.color==='gitDecoration.conflictingResourceForeground').map(row=>row.label),['页面','group','PG-A']);
   assert.equal(rows.find(row=>row.label==='PG-A')?.description,'C · 本地和谷神均有改动');
+  const conflicted=view.nodes.get(rows.find(row=>row.label==='PG-A').id).item;
+  assert.equal(contextCommands('gushenCompletion.sourceView',conflicted.contextValue,host)[0].label,'处理 DATABASE 源码冲突');
   changed=false;
   await refresh();
   await render;
@@ -250,7 +262,9 @@ test('SVN source refresh reads local status and projects its decoration into the
   const sourcePath='systems/S1/pages/page.json';
   const context={subscriptions:[],workspaceState:{get(){}}};
   let changes=[];
-  const host={...vscode,window:{showErrorMessage:assert.fail},
+  const commands=[];
+  const host={...vscode,window:{showErrorMessage:assert.fail,showQuickPick:async options=>options[0]},
+    Uri:{...vscode.Uri,file:fsPath=>({fsPath})},commands:{executeCommand:(...args)=>commands.push(args)},
     FileDecoration:class {constructor(badge,tooltip,color){Object.assign(this,{badge,tooltip,color});}},
     scm:{createSourceControl:()=>({inputBox:{},createResourceGroup:()=>({dispose(){}}),dispose(){}})}};
   const legacy=registerLegacyProjects({vscode:host,context,getTool:()=>({toolHome:'/fixture'}),
@@ -261,6 +275,10 @@ test('SVN source refresh reads local status and projects its decoration into the
       if(args[0]==='catalog')return {ok:true,objects:[
         {sourceType:'page',sourceId:'PG-A',sourcePath,treeScopeId:'S1',treePath:['S1']},
       ]};
+      if(args[0]==='conflict') {
+          assert.deepEqual(args,['conflict','--path',sourcePath]);
+          return {ok:true,basePath:'/base',input1Path:'/local',input2Path:'/remote',resultPath:'/result'};
+      }
       assert.deepEqual(args,['scm-status']);
       return {ok:true,changes,workingCopies:workspace.workingCopies};
     }}});
@@ -273,17 +291,31 @@ test('SVN source refresh reads local status and projects its decoration into the
   const node=legacy.treeItem(modified);
   assert.equal(node.description,'M · SVN 本地修改 · 1');
   assert.equal(node.iconPath.color.id,'gitDecoration.modifiedResourceForeground');
+  changes=[{path:sourcePath,state:'CONFLICT',conflictKind:'text'}];
+  await legacy.action(workspace,'refresh-source-view');
+  const [category]=await legacy.children(workspace);
+  const [group]=await legacy.children(workspace,category);
+  const [page]=await legacy.children(workspace,group);
+  const menu=contextCommands('gushenCompletion.sourceView',legacy.treeItem(page).contextValue,host);
+  assert.equal(menu[0].label,'处理 SVN 源码冲突');
+  await assert.rejects(legacy.updateNode(workspace,page),/在源码分类、目录或过程包上同步/);
+  await legacy.resolveSvnSourceConflict(page);
+  assert.equal(commands[0][0],'_open.mergeEditor');
+  assert.equal(commands[0][1].output.fsPath,'/result');
 });
 
 test('DATABASE virtual text editor highlights saved changes and preserves unsaved input on refresh',async t=>{
   const contents='first\nchanged\nlast', ranges=new Map();
   let content=contents,lineChanges=[{kind:'replace',start:1,end:2},{kind:'delete',start:3,end:3}];
-  let document;
-  const editor={get document(){return document;},setDecorations(style,value){ranges.set(style.borderColor.id,value);}};
+  let document, tabsChanged;
+  const group={viewColumn:1};
+  const editor={viewColumn:1,get document(){return document;},setDecorations(style,value){ranges.set(style.borderColor.id,value);}};
   const host={...vscode,Range:class {constructor(start,_a,end){Object.assign(this,{start,end});}},
     FileChangeType:{Changed:1},workspace:{textDocuments:[],async openTextDocument(uri){
       document={uri,lineCount:3,getText:()=>contents,isDirty:false};this.textDocuments=[document];return document;
-    }},window:{visibleTextEditors:[editor],createTextEditorDecorationType:style=>({...style,dispose(){}}),
+    }},window:{visibleTextEditors:[editor],tabGroups:{all:[group],onDidChangeTabs(listener){
+      tabsChanged=listener;return {dispose(){}};
+    }},createTextEditorDecorationType:style=>({...style,dispose(){}}),
       async showTextDocument(){return editor;}}};
   let reads=0;
   const provider=new DatabaseSourceEditor({vscode:host,getTool:()=>({toolHome:'/fixture'}),
@@ -295,6 +327,13 @@ test('DATABASE virtual text editor highlights saved changes and preserves unsave
   assert.equal(reads,1);
   assert.deepEqual(ranges.get('editorGutter.modifiedBackground').map(({start,end})=>[start,end]),[[1,1]]);
   assert.deepEqual(ranges.get('editorGutter.deletedBackground').map(({start,end})=>[start,end]),[[2,2]]);
+  group.activeTab={input:{original:{},modified:document.uri}};
+  tabsChanged();
+  assert.deepEqual(ranges.get('editorGutter.modifiedBackground'),[]);
+  assert.deepEqual(ranges.get('editorGutter.deletedBackground'),[]);
+  group.activeTab={input:{uri:document.uri}};
+  tabsChanged();
+  assert.equal(ranges.get('editorGutter.deletedBackground').length,1);
   document.isDirty=true;
   content='external';lineChanges=[];
   await provider.refresh('ws',new Set([identity.sourcePath]),assert.fail);

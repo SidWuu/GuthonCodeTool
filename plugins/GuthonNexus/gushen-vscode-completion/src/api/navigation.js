@@ -1,7 +1,7 @@
 const path=require('node:path');
 const {showWorkspaceSearch}=require('../workspace-search');
 const {procedureTargetAt,serviceComponentTargetAt,localFunctionDefinitionAt,localFunctionAt,inheritCallAt}=require('../definition');
-const {apiContext,exportAiContext}=require('../ai-context-export');
+const {apiContext,exportAiContext,MAX_CONTEXT_BYTES}=require('../ai-context-export');
 const {registerEditorAssistance}=require('../source/editor-assistance');
 const {decodeIdentity,SCHEME,scriptType}=require('../source/virtual-fs');
 const {SCHEME:DATABASE_SCHEME}=require('../database-source-editor');
@@ -51,8 +51,9 @@ async function sourceTreeAction(vscode,tree,command) {
   if (!selected) return vscode.window.showInformationMessage('请先选择源码树节点');
   await tree.reveal(selected,{select:true,focus:true});return vscode.commands.executeCommand(command);
 }
-function createApiNavigation({vscode,context,api,selectWorkspace,getWorkspaces,getTool,bridge,locateLegacy,legacyDefinitions,legacyAction}) {
+function createApiNavigation({vscode,context,api,selectWorkspace,getWorkspaces,getTool,bridge,locateLegacy,legacyDefinitions,legacyAction,legacySourceAction}) {
   const {run,sourceTree:ui,editorState}=api;
+  const isLegacySource=value=>value?.kind?.startsWith('legacy-');
   async function workspaceForDocument(document) {
     if(document?.uri?.scheme===SCHEME) return selectWorkspace(decodeIdentity(document.uri).workspaceKey);
     if(document?.uri?.scheme==='file') for(const [key,state] of editorState.workspaces) if(editorState.documentPath(key,state,document)) return selectWorkspace(key);
@@ -176,10 +177,18 @@ function createApiNavigation({vscode,context,api,selectWorkspace,getWorkspaces,g
     if(chosen?.node) return open(key,{sourceType:'page',path:p,jsonPointer:chosen.node.pointer});
   }
   async function copyProcedure(value,qualified) {
-    const {key,path:p,result}=await selectedObject(value);const context=await run(key,'context',{path:p,limit:1});
-    const source=context.source;if(source?.sourceHash!==result.sourceHash) throw new Error('索引与源码不一致，请先重建索引');
-    if(source.sourceType!=='procedure' || !source.funId || (qualified && !source.alias)) throw new Error('请选择身份明确的过程函数');
-    await vscode.env.clipboard.writeText(qualified ? `${source.alias}.${source.funId}` : source.funId);
+    let source;
+    if(isLegacySource(value)) {
+      source=await legacySourceAction('identity',value);
+    } else {
+      const {key,path:p,result}=await selectedObject(value);
+      const context=await run(key,'context',{path:p,limit:1});
+      source=context.source;
+      if(source?.sourceHash!==result.sourceHash)throw new Error('索引与源码不一致，请先重建索引');
+    }
+    const alias=source.sourceAliasId || source.alias;
+    if(source.sourceType!=='procedure' || !source.funId || (qualified && !alias))throw new Error('请选择身份明确的过程函数');
+    await vscode.env.clipboard.writeText(qualified ? `${alias}.${source.funId}` : source.funId);
     return vscode.window.showInformationMessage('过程函数名称已复制');
   }
   async function showCallers(value) {
@@ -190,6 +199,7 @@ function createApiNavigation({vscode,context,api,selectWorkspace,getWorkspaces,g
     if(chosen) return open(key,chosen.item);
   }
   async function showReferences(value) {
+    if(isLegacySource(value))return legacySourceAction('references',value);
     const {key,path:p,result}=await selectedObject(value);
     const contextResult=await run(key,'context',{path:p,limit:1});
     const source=contextResult.source;
@@ -271,15 +281,20 @@ function createApiNavigation({vscode,context,api,selectWorkspace,getWorkspaces,g
     }));
   }
   async function fileAction(value,action) {
-    const {key,path:sourcePath}=await selectedObject(value);
-    const workspace=await ui.ensureWorkspace(key),absolute=filePath(workspace.checkoutPath,sourcePath);
-    if(action==='reveal')return vscode.commands.executeCommand('revealFileInOS',vscode.Uri.file(absolute));
-    await vscode.env.clipboard.writeText(action==='name' ? path.basename(absolute) : action==='absolute' ? absolute : sourcePath);
+    let file;
+    if(isLegacySource(value))file=await legacySourceAction('file',value);
+    else {
+      const {key,path:sourcePath}=await selectedObject(value);
+      const workspace=await ui.ensureWorkspace(key);
+      file={sourcePath,absolutePath:filePath(workspace.checkoutPath,sourcePath)};
+    }
+    if(action==='reveal')return vscode.commands.executeCommand('revealFileInOS',vscode.Uri.file(file.absolutePath));
+    await vscode.env.clipboard.writeText(action==='absolute' ? file.absolutePath : file.sourcePath);
   }
   const commands={
     filterApiSources:async value=>{const workspace=await selectWorkspace(typeof value==='string'?value:value?.key || '');if(!workspace)return;const text=await vscode.window.showInputBox({title:'过滤当前源码树',prompt:'按名称、编码或相对路径过滤；留空清除，不改变拉取或上传范围',value:ui.filters.get(workspace.workspaceKey)||''});if(text!==undefined)ui.setFilter(workspace.workspaceKey,text);},
     clearApiSourceFilter:async value=>{const workspace=await selectWorkspace(typeof value==='string'?value:value?.key || '');if(workspace)ui.setFilter(workspace.workspaceKey,'');},
-    copyApiFileName:value=>fileAction(value,'name'),copyApiAbsolutePath:value=>fileAction(value,'absolute'),copyApiRelativePath:value=>fileAction(value,'relative'),revealApiFileInOS:value=>fileAction(value,'reveal'),
+    copyApiAbsolutePath:value=>fileAction(value,'absolute'),copyApiRelativePath:value=>fileAction(value,'relative'),revealApiFileInOS:value=>fileAction(value,'reveal'),
     searchWorkspace:search,searchCurrentApiWorkspace:()=>search(),quickOpenApiSource:search,
     locateApiPageById:locatePage,locateApiProcedureByName:locateProcedure,showApiPageNodes:showNodes,showApiProcedureCallers:showCallers,showApiReferences:showReferences,showApiProcedureTree:()=>setProcedureLayout('tree'),showApiProcedureFlat:()=>setProcedureLayout('flat'),copyApiProcedureName:value=>copyProcedure(value,false),copyApiQualifiedProcedureName:value=>copyProcedure(value,true),
     showApiImpact:showContext,browseApiImpactEvidence:browseImpact,searchApiPageFields:fields,locateActiveApiSource:locateActive,
@@ -319,6 +334,7 @@ function createApiNavigation({vscode,context,api,selectWorkspace,getWorkspaces,g
         : '当前索引没有待修复项');
     },
     showApiInheritance:async value=>{
+      if(isLegacySource(value))return legacySourceAction('inheritance',value);
       const {key,path:p,result:source}=await selectedObject(value);const target=value.target || value;
       if(String(source.metadata?.isInhert)==='0' && !/@?inherit\s*\(/.test(source.content)) return vscode.window.showInformationMessage('无继承源码');
       const pointer=await inheritancePointer(key,p,source,target.jsonPointer || '');if(pointer===undefined) return;
@@ -328,12 +344,51 @@ function createApiNavigation({vscode,context,api,selectWorkspace,getWorkspaces,g
       const doc=await vscode.workspace.openTextDocument({language:'markdown',content:`# 继承源码\n\n状态：${result.status}\n\n来源哈希：${result.sourceHash}\n\n父层：${result.parentPath || result.parentPointer || '未提供'}\n\n父层哈希：${result.parentHash || result.sourceHash}\n\n${fence}\n${body}\n${fence}\n`});
       return vscode.window.showTextDocument(doc,{preview:true});
     },
-    copyApiLocatorLink:async value=>{const {key,path:p}=await selectedObject(value);await vscode.env.clipboard.writeText(sourceLink(key,p));return vscode.window.showInformationMessage('源码定位链接已复制');},
-    copyApiAiContext:async value=>{const {key,path:p}=await selectedObject(value);const result=await apiContext({run,workspaceKey:key,identity:{path:p}});await vscode.env.clipboard.writeText(result.markdown);return vscode.window.showInformationMessage('源码上下文已复制');},
+    copyApiLocatorLink:async value=>{
+      let link;
+      if(isLegacySource(value)) {
+        const {workspaceKey,sourceType,sourceId,sourceAliasId,funId}=await legacySourceAction('identity',value);
+        const page=sourceType==='page';
+        if(page ? !sourceId : sourceType!=='procedure' || !sourceAliasId || !funId)throw new Error('源码定位身份不完整');
+        const params=new URLSearchParams(page?{workspaceKey,pageId:sourceId}:{workspaceKey,alias:sourceAliasId,funId});
+        link=`vscode://gushen-local.guthon-nexus-vscode/${page?'locate-page':'locate-procedure'}?${params}`;
+        parseSourceLink(vscode.Uri.parse(link));
+      } else {
+        const {key,path:p}=await selectedObject(value);
+        link=sourceLink(key,p);
+      }
+      await vscode.env.clipboard.writeText(link);
+      return vscode.window.showInformationMessage('源码定位链接已复制');
+    },
+    copyApiAiContext:async value=>{
+      let markdown;
+      if(isLegacySource(value)) {
+        const data=await legacySourceAction('context',value);
+        const body=JSON.stringify(data,null,2);
+        const fence='`'.repeat(Math.max(3,...(body.match(/`+/g) || []).map(run=>run.length+1)));
+        markdown=`# 源码上下文\n\n本地索引记录与静态引用。\n\n${fence}json\n${body}\n${fence}\n`;
+      } else {
+        const {key,path:p}=await selectedObject(value);
+        ({markdown}=await apiContext({run,workspaceKey:key,identity:{path:p}}));
+      }
+      if(Buffer.byteLength(markdown,'utf8')>MAX_CONTEXT_BYTES)throw new Error('AI 上下文超过 128 KiB 上限');
+      await vscode.env.clipboard.writeText(markdown);
+      return vscode.window.showInformationMessage('源码上下文已复制');
+    },
     exportAiContext:async value=>{if(!value?.object && !value?.target) return search(value,true);const {key,path:p}=await selectedObject(value);const workspace=await selectWorkspace(key);if(!workspace)return;const target=value.target || value.object;return saveContext(workspace,{...target,path:p,sourcePath:p});},
-    openApiSourceInBrowser:async value=>{const {key,path:p,result}=await selectedObject(value);const source=await run(key,'context',{path:p,limit:1});if(source.source.sourceHash!==result.sourceHash) throw new Error('索引与源码不一致');const info=source.source;return navigateInBrowser({vscode,bridge,tool:getTool(),identity:{workspaceKey:key,sourceType:info.sourceType,sourceId:info.sourceId,sourceAliasId:info.alias,funId:info.funId}});},
+    openApiSourceInBrowser:async value=>{
+      let identity;
+      if(isLegacySource(value))identity=await legacySourceAction('identity',value);
+      else {
+        const {key,path:p,result}=await selectedObject(value);
+        const {source}=await run(key,'context',{path:p,limit:1});
+        if(source.sourceHash!==result.sourceHash)throw new Error('索引与源码不一致');
+        identity={workspaceKey:key,sourceType:source.sourceType,sourceId:source.sourceId,sourceAliasId:source.alias,funId:source.funId};
+      }
+      return navigateInBrowser({vscode,bridge,tool:getTool(),identity});
+    },
   };
-  const execute=name=>async(...args)=>{try{return await commands[name](...args);}catch(error){return vscode.window.showErrorMessage(`API 源码：${error.message}`);}};
+  const execute=name=>async(...args)=>{try{return await commands[name](...args);}catch(error){return vscode.window.showErrorMessage(`谷神源码：${error.message}`);}};
   const registrations=[
     vscode.commands.registerCommand('gushenCompletion.openApiParentSource',async uri=>{
       const document=await vscode.workspace.openTextDocument(uri),location=await inheritanceDefinition(document);
@@ -342,7 +397,7 @@ function createApiNavigation({vscode,context,api,selectWorkspace,getWorkspaces,g
     vscode.commands.registerCommand('gushenCompletion.generateMcpConfiguration',value=>
       require('./mcp-configuration').generateConfiguration({vscode,getTool,selectWorkspace,workspaceKey:workspaceKeyFrom(value)})
         .catch(error=>vscode.window.showErrorMessage(error.message))),
-    ...['filterApiSources','clearApiSourceFilter','copyApiFileName','copyApiAbsolutePath','copyApiRelativePath','revealApiFileInOS'].map(name=>vscode.commands.registerCommand(`gushenCompletion.${name}`,execute(name))),
+    ...['filterApiSources','clearApiSourceFilter','copyApiAbsolutePath','copyApiRelativePath','revealApiFileInOS'].map(name=>vscode.commands.registerCommand(`gushenCompletion.${name}`,execute(name))),
     vscode.commands.registerCommand('gushenCompletion.searchWorkspace',execute('searchWorkspace')),
     vscode.commands.registerCommand('gushenCompletion.searchCurrentApiWorkspace',execute('searchCurrentApiWorkspace')),
     vscode.commands.registerCommand('gushenCompletion.quickOpenApiSource',execute('quickOpenApiSource')),

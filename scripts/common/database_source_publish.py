@@ -7,8 +7,8 @@ import json
 from importlib.resources import files
 from pathlib import Path
 
-from common.page_comparison import same_json_value
-from common.page_projection import comparable_script
+from common.page_comparison import same_database_page_value
+from common.page_projection import comparable_script, normalize_page_script_format
 from common.persistence import atomic_bytes, atomic_text
 
 
@@ -22,8 +22,16 @@ def source_identity(workspace, row):
     return {"workspaceKey": workspace["workspaceKey"], **{key: row[key] for key in _FIELDS}}
 
 
+def without_verified_page_alias(value, page_alias):
+    if page_alias and value.get("pageAliasId") == page_alias:
+        return {key: item for key, item in value.items() if key != "pageAliasId"}
+    return value
+
+
 def page_publication_model(value, *, comparable=True, page_alias=None):
     native_comparison = comparable and page_alias is not None
+    if native_comparison:
+        value = without_verified_page_alias(value, page_alias)
 
     def project(node, location=()):
         if isinstance(node, dict):
@@ -34,8 +42,6 @@ def page_publication_model(value, *, comparable=True, page_alias=None):
                 if comparable:
                     if type(item) in (int, float) and (item == defaults.get(key)
                             or (item == 0 and key in {"scale", "length"} and node.get("tbId") and node.get("fdId"))):
-                        continue
-                    if not location and key == "pageAliasId" and page_alias and item == page_alias:
                         continue
                     if node.get("pageId") and key == "pageType" and type(item) in (str, int):
                         item = str(item)
@@ -56,12 +62,14 @@ def page_publication_model(value, *, comparable=True, page_alias=None):
     return project(value)
 
 
-def same_page_workcopy(before, after):
+def same_page_workcopy(before, after, page_alias):
     if str(before.get("pageType")) == str(after.get("pageType")) == "0":
         scripts = [page.get("compScript") for page in (before, after)]
         if all(isinstance(script, str) for script in scripts):
             return comparable_script(scripts[0]) == comparable_script(scripts[1])
-    return same_json_value(page_publication_model(before), page_publication_model(after))
+    before, after = (page_publication_model(normalize_page_script_format(without_verified_page_alias(model, page_alias)))
+                     for model in (before, after))
+    return same_database_page_value(before, after)
 
 
 def workcopy_baseline(workspace, row, source_path, current_hash, *, capture=None, candidate_hash=None, match_candidate=True):
@@ -103,7 +111,8 @@ def same_workcopy_source(row, before, after):
     if row["source_table"] == "procedure":
         return comparable_script(left) == comparable_script(right)
     try:
-        return same_page_workcopy(_page(left, row["source_id"])[1], _page(right, row["source_id"])[1])
+        return same_page_workcopy(_page(left, row["source_id"])[1], _page(right, row["source_id"])[1],
+                                  row["source_alias_id"])
     except (ValueError, RecursionError):
         return False
 
@@ -179,7 +188,7 @@ def reviewable_workcopies(workspace, *, include_unindexed=False):
                 before, after = (decode_source(_bytes(file))[0] for file in (mirror, target))
                 if identity["source_table"] == "page":
                     before, after = (_page(text, identity["source_id"])[1] for text in (before, after))
-                    matches = same_page_workcopy(before, after)
+                    matches = same_page_workcopy(before, after, identity["source_alias_id"])
                 else:
                     matches = before == after
                 if matches:
@@ -244,7 +253,7 @@ def advance_workcopy_baseline(workspace, indexed, *, base_version, reviewed_work
     before, after = (decode_source(value)[0] for value in (current, published))
     if is_page:
         before, after = (_page(value, indexed["source_id"])[1] for value in (before, after))
-        return "CLEAN" if same_page_workcopy(before, after) else "EDITED"
+        return "CLEAN" if same_page_workcopy(before, after, indexed["source_alias_id"]) else "EDITED"
     return "CLEAN" if comparable_script(before) == comparable_script(after) else "EDITED"
 
 

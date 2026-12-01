@@ -28,6 +28,8 @@ class DatabaseSourceEditor {
         if(record)void onSave(doc.uri,record.identity);
       }),
       vscode.window.onDidChangeVisibleTextEditors?.(editors=>editors.forEach(editor=>this.highlight(editor))),
+      vscode.window.tabGroups?.onDidChangeTabs?.(()=>this.refreshDecorations()),
+      vscode.window.tabGroups?.onDidChangeTabGroups?.(()=>this.refreshDecorations()),
       vscode.workspace.onDidChangeTextDocument?.(({document})=>{
         if(document.uri.scheme===SCHEME) this.highlightVisible(document.uri.toString());
       }),
@@ -38,7 +40,9 @@ class DatabaseSourceEditor {
     const document=editor.document;
     const record=this.findDocument(document.uri);
     const value=record?.value;
-    const visibleChanges=record?.home===this.getTool()?.toolHome && value && !document.isDirty
+    const activeTab=this.vscode.window.tabGroups?.all.find(group=>group.viewColumn===editor.viewColumn)?.activeTab;
+    const inDiff=activeTab?.input?.modified?.toString()===document.uri.toString();
+    const visibleChanges=!inDiff && record?.home===this.getTool()?.toolHome && value && !document.isDirty
       && document.getText().replace(/\r\n?/g,'\n')===value.content.replace(/\r\n?/g,'\n') ? value.lineChanges || [] : [];
     const ranges={insert:[],replace:[],delete:[]};
     for(const {kind,start,end} of visibleChanges) {
@@ -47,6 +51,9 @@ class DatabaseSourceEditor {
       ranges[kind].push(new this.vscode.Range(first,0,last,0));
     }
     for(const [kind,decoration] of Object.entries(this.decorations)) editor.setDecorations(decoration,ranges[kind]);
+  }
+  refreshDecorations() {
+    for(const editor of this.vscode.window.visibleTextEditors || []) this.highlight(editor);
   }
   highlightVisible(key) {
     for(const editor of this.vscode.window.visibleTextEditors || []) {
@@ -172,7 +179,7 @@ class DatabaseSourceEditor {
 
 function databaseEditIdentity(workspace,item,home) {
   return {workspaceKey:workspace.workspaceKey,root:workspace.root,sourcePath:item.record.sourcePath,
-    sourceId:item.record.sourceId,sourceType:item.record.sourceType,sourceName:item.record.name,
+    sourceId:item.record.sourceId,sourceType:item.record.sourceType,sourceName:item.record.name,pageAlias:item.record.alias,
     recordId:item.record.recordId,documentName:item.label || item.record.name || item.record.funId,
     sourceMode:'database',home,workcopyDir:workspace.workcopyDir};
 }

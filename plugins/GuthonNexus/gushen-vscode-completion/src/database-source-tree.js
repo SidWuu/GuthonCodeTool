@@ -121,10 +121,12 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
     const category=SOURCE_CATEGORIES[sourceType] || 'public';
     const branch=['legacy-database-category','legacy-database-folder'].includes(item.kind)
       || item.kind==='legacy-database-object' && sourceType==='page';
-    const display=sourceTreeIdentity(item.label,item.kind==='legacy-database-object'?item.record.funId || item.record.sourceId:item.code,item.label);
+    const object=item.kind==='legacy-database-object' ? item.record : undefined;
+    const display=object?.sourceType==='procedure' && object.funId ? sourceTreeIdentity(object.funId,item.label,item.label)
+      : sourceTreeIdentity(item.label,object?.sourceId || item.code,item.label);
     const node=new vscode.TreeItem(display.label,branch?vscode.TreeItemCollapsibleState.Collapsed:vscode.TreeItemCollapsibleState.None);
     if(display.code)node.guthonCode=display.code;
-    node.contextValue='guthonDatabaseSource';
+    node.contextValue='guthonDatabaseContainer';
     const serviceComponent=item.kind==='legacy-database-object' && isServiceComponent(item.record);
     const icon=serviceComponent?'symbol-event'
       : item.kind==='legacy-database-folder'?'folder'
@@ -141,11 +143,15 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
     const record=item.record;
     node.id=JSON.stringify([item.kind,item.id,item.workspace.workspaceKey,sourceType,record?.sourcePath,item.pointer,record?.exportKey]);
     if(record) {
+      node.contextValue=item.kind==='legacy-database-fragment' && item.inherited
+        ? 'guthonDatabaseInheritedFragment' : 'guthonDatabaseSource';
       node.tooltip=[record.sourcePath,item.pointer].filter(Boolean).join('\n');
       if(!branch || item.kind==='legacy-database-object')node.command={command:'gushenCompletion.openLegacyDocument',title:'打开本地源码',arguments:[item]};
-      if(item.kind==='legacy-database-object' && item.workspace.capabilities?.['workcopy.open']) {
-        if(sourceType==='page')node.contextValue='guthonDatabaseWorkcopySource';
+      if(item.kind==='legacy-database-object') {
+        if(sourceType==='page')node.contextValue='guthonDatabasePage';
         if(sourceType==='procedure')node.contextValue='guthonDatabaseProcedure';
+        if(['page','procedure'].includes(sourceType) && item.workspace.capabilities?.['workcopy.open'])
+          node.contextValue+=item.conflict || item.needsReview ? '.merge' : '.workcopy';
       }
     }
     return node;
@@ -200,15 +206,6 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
       return open({...record,workspace,record,kind});
     }
   }
-  async function callers(item) {
-    const workspace=await current(item);
-    const result=await query(workspace,'callers','--locations','--alias='+item.record.alias,'--fun-id='+item.record.funId);
-    if(!result.callers.length)return vscode.window.showInformationMessage('当前同步范围内没有已索引的静态调用');
-    const chosen=await vscode.window.showQuickPick(result.callers.map(record=>({label:label(record),
-      description:[record.pointer || record.sourcePath,record.line].filter(Boolean).join(' · '),record})),
-    {title:`${item.record.funId} · 调用方`});
-    if(chosen)return open({...chosen.record,record:chosen.record,workspace});
-  }
   async function workcopy(item,diff=false) {
     const workspace=await current(item);
     if(!workspace.capabilities?.['workcopy.open'])throw new Error('当前项目没有 DATABASE Workcopy 能力');
@@ -221,10 +218,11 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
   function syncTarget(workspace,item) {
     if(item.workspace?.workspaceKey!==workspace.workspaceKey || item.workspace.root!==workspace.root)
       throw new Error('请重新选择当前项目源码节点');
-    return item.record ? {sourceType:item.record.sourceType,recordId:item.record.recordId,exportKey:item.record.exportKey}
-      : {sourceType:item.sourceType,groups:item.groups || []};
+    if(!['legacy-database-category','legacy-database-folder'].includes(item.kind))
+      throw new Error('请在源码分类、目录或过程包上同步');
+    return {sourceType:item.sourceType,groups:item.groups || []};
   }
-  return {children,treeItem,open,search,callers,workcopy,syncTarget,
+  return {children,treeItem,open,search,workcopy,syncTarget,
     refreshChanges:()=>changes.clear(),refresh(){catalog.clear();changes.clear();}};
 }
 

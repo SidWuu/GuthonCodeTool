@@ -248,6 +248,13 @@ def _run(command, args, config, workspace):
         elif arg.startswith("--workspace=") and arg.split("=", 1)[1] != workspace["workspaceKey"]:
             raise SystemExit("The provider command cannot change the selected workspace")
     if command == "legacy-source":
+        if args == ["page-diff"]:
+            from common.database_workcopy_edit import readable_page_diff
+
+            if mode != "database" or not workspace["capabilities"].get("workcopy.open"):
+                raise ValueError("PAGE 可读差异需要 DATABASE 工作区")
+            print(json.dumps({"ok": True, **readable_page_diff(json.load(sys.stdin))}, ensure_ascii=False))
+            return 0
         if args == ["sync-node"]:
             from common.database_node_sync import sync
             if mode != "database":
@@ -256,7 +263,8 @@ def _run(command, args, config, workspace):
             print(json.dumps({"ok":True,"workspaceKey":workspace["workspaceKey"],**result},ensure_ascii=False))
             return 0
         if args and args[0] in {"edit-read", "edit-preview", "edit-save", "edit-comparison",
-                                 "publish-preview", "publish-confirm", "revert-preview", "revert-confirm"}:
+                                 "publish-preview", "publish-confirm", "revert-preview", "revert-confirm",
+                                 "merge-preview", "merge-confirm"}:
             from common.database_workcopy_edit import run as workcopy_edit
 
             if len(args) != 1 or mode != "database" or not workspace["capabilities"].get("workcopy.open"):
@@ -291,12 +299,13 @@ def _run(command, args, config, workspace):
             return 0
         from common import legacy_source_read
         parser = argparse.ArgumentParser(prog="guthon_tool.py legacy-source")
-        parser.add_argument("action", choices=["catalog", "callers", "read", "locate", "fragments", "search", "local-changes"])
+        parser.add_argument("action", choices=["catalog", "callers", "read", "locate", "file", "fragments", "search", "local-changes"])
         parser.add_argument("--type", default="")
         parser.add_argument("--after", type=int, default=0)
         parser.add_argument("--limit", type=int, default=100)
         parser.add_argument("--record-id", type=int, default=0)
         parser.add_argument("--source-id", default="")
+        parser.add_argument("--source-path", default="")
         parser.add_argument("--alias", default="")
         parser.add_argument("--fun-id", default="")
         parser.add_argument("--pointer", default="")
@@ -313,6 +322,9 @@ def _run(command, args, config, workspace):
         elif parsed.action == "locate":
             result = legacy_source_read.locate(workspace, source_type=parsed.type, source_id=parsed.source_id,
                                                 alias=parsed.alias, fun_id=parsed.fun_id)
+        elif parsed.action == "file":
+            result = legacy_source_read.source_file(workspace, parsed.record_id, source_id=parsed.source_id,
+                                                    source_path=parsed.source_path, export_key=parsed.export_key)
         elif parsed.action in {"read", "fragments"}:
             result = legacy_source_read.read(workspace, parsed.record_id, limit=200000, source_id=parsed.source_id,
                 pointer=parsed.pointer, export_key=parsed.export_key, fragments=parsed.action == "fragments")
@@ -321,7 +333,8 @@ def _run(command, args, config, workspace):
         elif parsed.action == "search":
             raise ValueError("此查询需要 DATABASE 源码工作区")
         else:
-            result = legacy_source_read.callers(workspace, parsed.alias, parsed.fun_id, locations=parsed.locations)
+            result = legacy_source_read.callers(workspace, parsed.alias, parsed.fun_id, locations=parsed.locations,
+                                                page_id=parsed.source_id if parsed.type == "page" else "")
         print(json.dumps({"ok": True, "workspaceKey": workspace["workspaceKey"], **result}, ensure_ascii=False))
         return 0
     if command == "svn":

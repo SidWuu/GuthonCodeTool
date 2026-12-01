@@ -1,7 +1,7 @@
 const {createHash} = require('node:crypto');
 const {createDatabasePublishJournal, sourceHash, MAX_PAGE_BYTES} = require('./database-source-publish');
 
-function createDatabasePublication(directory, { resolveContext, assertDatabaseWorkspace, authorizeTarget, confirmCandidate, browserRequest, refreshMirror }) {
+function createDatabasePublication(directory, { resolveContext, assertDatabaseWorkspace, authorizeTarget, confirmCandidate, browserRequest, refreshMirror, onProgress }) {
   const journalFor = (context, recheckCandidate) => createDatabasePublishJournal(directory, {
     async readPlatform(target, evidence) {
       const actual = await browserRequest(context, 'read', target, evidence);
@@ -10,6 +10,7 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
     },
     savePlatform: (target, evidence) => browserRequest(context, 'save', target, evidence),
     refreshMirror,
+    onProgress,
   });
 
   async function reviewedTarget(input, readOnly = false) {
@@ -23,15 +24,15 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
     const isPage = identity.source_table === 'page';
     if (candidate.workspaceKey !== workspaceKey || identity.workspaceKey !== workspaceKey
         || candidate.reviewId !== reviewId || candidate.sourceHash !== expectedHash || identity.source_id !== sourceId
-        || !systemId
         || ((!readOnly || candidate.pageOrigins.length) && !candidate.pageOrigins.includes(context.pageOrigin))
-        || (!readOnly && (context.pageOrigin !== native?.origin || native.systemId !== systemId))) {
+        || (!readOnly && context.pageOrigin !== native?.origin)) {
       throw new Error('平台、系统或源码与本地审阅不一致');
     }
     let target;
     if (isPage) {
-      if (!/^PG-[A-Za-z0-9-]{1,96}$/.test(sourceId) || !candidate.pageType
-          || (!readOnly && (native.pageId !== sourceId || native.pageAlias !== alias || native.pageType !== candidate.pageType))) {
+      if (!systemId || !/^PG-[A-Za-z0-9-]{1,96}$/.test(sourceId) || !candidate.pageType
+          || (!readOnly && (native.systemId !== systemId || native.pageId !== sourceId
+            || native.pageAlias !== alias || native.pageType !== candidate.pageType))) {
         throw new Error('平台 PAGE 与本地审阅不一致');
       }
       target = {origin:context.pageOrigin, systemId, pageId:sourceId, pageAlias:alias, pageType:candidate.pageType, sourceId};
@@ -41,7 +42,7 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
           || !/^PR-[A-Za-z0-9-]{1,96}$/.test(native.procedureId || '')))) {
         throw new Error('平台过程、函数或数据源与本地审阅不一致');
       }
-      target = {origin:context.pageOrigin, systemId, dataSourceId, procedureAlias:alias, funId,
+      target = {origin:context.pageOrigin, dataSourceId, procedureAlias:alias, funId,
         ...(readOnly ? {} : {procedureId:native.procedureId}), sourceId};
     }
     await authorizeTarget(workspaceKey, target, identity.workspaceBinding);
@@ -109,6 +110,7 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
       const journal = journalFor(context, async () => {
         await resolveContext(workspaceKey, contextId, identity.workspaceBinding);
         await confirmCandidate(workspaceKey, approval);
+        await authorizeTarget(workspaceKey, target, identity.workspaceBinding);
       });
       let {baseContent, content} = candidate;
       if (mergeReviewId !== undefined) {
@@ -152,9 +154,10 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
 }
 
 function publicationStatus(record) {
-  const {workspaceKey, operationId, state, reason, originalOperationId, platformVersion, platformCode, target, workcopyState, platformDiffers} = record;
+  const {workspaceKey, operationId, state, reason, originalOperationId, platformVersion, platformCode, target, workcopyState, platformDiffers, pageDifferences} = record;
   return {workspaceKey, operationId, state, reason, originalOperationId, platformVersion, platformCode, workcopyState, platformDiffers,
     ...(record.reviewedVersion ? {saveBaseVersion:record.expectedVersion} : {}),
+    ...(pageDifferences ? {pageDifferences} : {}),
     target: {origin:target.origin, systemId:target.systemId, dataSourceId:target.dataSourceId,
       procedureId:target.procedureId, procedureAlias:target.procedureAlias, funId:target.funId,
       pageId:target.pageId, pageAlias:target.pageAlias, pageType:target.pageType}};

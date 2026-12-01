@@ -1,12 +1,18 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
+const { performance } = require('node:perf_hooks');
 const { isWorkspaceKey } = require('./page-context');
 
 const sha256 = content => createHash('sha256').update(content).digest('hex');
 const pageFields = ['origin', 'systemId', 'pageId', 'pageAlias', 'pageType'];
-const procedureFields = ['origin', 'systemId', 'dataSourceId', 'procedureId', 'procedureAlias', 'funId'];
-const identityFields = target => target?.pageId ? pageFields : procedureFields;
+const procedureFields = ['origin', 'dataSourceId', 'procedureId', 'procedureAlias', 'funId'];
+const legacyProcedureFields = ['origin', 'systemId', ...procedureFields.slice(1)];
+function identityFields(target) {
+    if (target?.pageId) return pageFields;
+    // Retain the original field order and identity of already recorded uploads.
+    return target?.systemId === undefined ? procedureFields : legacyProcedureFields;
+}
 const MAX_PAGE_BYTES = 4 * 1024 * 1024;
 const procedureSaveBlockers = ['CHECKOUT_REQUIRED', 'CHECKED_OUT_BY_OTHER', 'PLATFORM_LOGIN_REQUIRED'];
 const nativeRejections = [...procedureSaveBlockers, 'CHECKOUT_UNVERIFIED',
@@ -42,12 +48,41 @@ function canonicalPage(value, pageAlias, includeDefaults, location = []) {
     return JSON.stringify(typeof value === 'string' ? value.replaceAll('\r\n', '\n') : value);
 }
 
+function canonicalPageText(target, content, version) {
+    return canonicalPage(JSON.parse(content), target.pageAlias, version === 1);
+}
+
 function sourceHash(target, content, version = target.pageId ? PAGE_HASH_VERSION : PROCEDURE_HASH_VERSION) {
-    if (target.pageId) return sha256(canonicalPage(JSON.parse(content), target.pageAlias, version === 1));
+    if (target.pageId) return sha256(canonicalPageText(target, content, version));
     if (version === 1) return sha256(content.replaceAll('\r\n', '\n'));
     // Match comparable_script in the DATABASE Workcopy and source database.
     const normalized = content.replace(/\r\n?/g, '\n');
     return sha256(normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized);
+}
+
+function pageReadbackDifferences(target, candidate, readback, version) {
+    const [before, after] = [candidate, readback].map(content => JSON.parse(canonicalPageText(target, content, version)));
+    const changes = [];
+    let total = 0;
+    function compare(left, right, pointer = '') {
+        if (left === right) return;
+        if (left && right && typeof left === 'object' && typeof right === 'object'
+            && Array.isArray(left) === Array.isArray(right)) {
+            for (const key of new Set([...Object.keys(left), ...Object.keys(right)])) {
+                const part = key.replaceAll('~', '~0').replaceAll('/', '~1');
+                compare(Object.hasOwn(left, key) ? left[key] : undefined,
+                    Object.hasOwn(right, key) ? right[key] : undefined, `${pointer}/${part}`);
+            }
+            return;
+        }
+        total++;
+        if (changes.length < 24 && pointer.length <= 384) {
+            const kind = left === undefined ? 'added' : right === undefined ? 'removed' : 'modified';
+            changes.push({pointer, kind});
+        }
+    }
+    compare(before, after);
+    return {total, changes};
 }
 
 function publicationFingerprint({target, databaseIdentity, databaseBaseVersion, expectedVersion, reviewedVersion, candidateHash}, expectedHash) {
@@ -58,7 +93,7 @@ function readbackHash(record, content) {
     return sourceHash(record.target, content, record.pageHashVersion ?? record.procedureHashVersion ?? 1);
 }
 
-function createDatabasePublishJournal(directory, { readPlatform, savePlatform, refreshMirror }) {
+function createDatabasePublishJournal(directory, { readPlatform, savePlatform, refreshMirror, onProgress }) {
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   if (fs.lstatSync(directory).isSymbolicLink()) throw new Error('发布记录目录不得为符号链接');
 
@@ -130,11 +165,27 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
       return read(file);
   }
 
-  async function reconcile(file, record, closeUnchanged = false) {
+  async function publicationStep({workspaceKey, operationId, target}, phase, invoke) {
+    if (!onProgress) return invoke();
+    const scope = {workspaceKey, operationId, sourceId:target.sourceId, phase};
+    const started = performance.now();
+    onProgress({...scope, status:'STARTED'});
+    try {
+      const result = await invoke();
+      onProgress({...scope, status:'RETURNED', elapsedMs:Math.round(performance.now() - started)});
+      return result;
+    } catch (error) {
+      onProgress({...scope, status:'FAILED', elapsedMs:Math.round(performance.now() - started)});
+      throw error;
+    }
+  }
+
+  async function reconcile(file, record, closeUnchanged = false, candidateContent) {
     try {
       if (record.state === 'PLATFORM_UNKNOWN') {
         if (!fs.existsSync(`${file}.evidence`)) {
-          const actual = await readPlatform(record.target, { operationId: record.operationId });
+          const actual = await publicationStep(record, '保存后回读', () =>
+            readPlatform(record.target, {operationId:record.operationId}));
           verifyIdentity(record.target, actual);
           const accepted = savedReceipt(file);
           const actualHash = typeof actual.content === 'string' ? readbackHash(record, actual.content) : '';
@@ -159,13 +210,17 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
           const differs = actualHash !== record.candidateHash;
           if (differs && !(record.target.pageId && provenByVersion)) return statusWithReceipt(file);
           persist(`${file}.evidence`, {version:actual.version, content:actual.content,
-            ...(differs ? {contentHash:actualHash} : {})});
+            ...(differs ? {contentHash:actualHash} : {}),
+            ...(differs && candidateContent !== undefined ? {
+              pageDifferences:pageReadbackDifferences(record.target, candidateContent, actual.content, record.pageHashVersion),
+            } : {})});
         } else if (closeUnchanged) {
           throw new Error('这次保存已有回读证据，请继续核对本地更新。');
         }
         const proof = JSON.parse(fs.readFileSync(`${file}.evidence`, 'utf8'));
         persist(`${file}.mirror`, {...record, state:'MIRROR_PENDING', platformVersion:proof.version,
-          ...(proof.contentHash ? {platformDiffers:true} : {})});
+          ...(proof.contentHash ? {platformDiffers:true} : {}),
+          ...(proof.pageDifferences ? {pageDifferences:proof.pageDifferences} : {})});
         record = read(file);
       }
       if (record.state === 'VERIFIED' || record.state === 'SAVED_WITH_DIFFERENCES') return record;
@@ -175,13 +230,13 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
           || (proof.contentHash && (!record.target.pageId || savedReceipt(file)?.version !== proof.version))) {
         throw new Error('发布回读证据不一致');
       }
-      const mirror = await refreshMirror(record.target, {
+      const mirror = await publicationStep(record, '源库核验与回拉', () => refreshMirror(record.target, {
         workspaceKey: record.workspaceKey, operationId: record.operationId,
         baseVersion: record.databaseBaseVersion, version: proof.version, content: proof.content,
         ...(record.databaseIdentity ? {databaseIdentity:record.databaseIdentity} : {}),
         ...(record.reviewedWorkcopyHash ? {reviewedWorkcopyHash:record.reviewedWorkcopyHash} : {}),
         ...(record.mergedWorkcopy ? {mergedWorkcopy:true, platformDiffers:!!record.platformDiffers} : {}),
-      });
+      }));
       if (!mirror.verified) return { ...read(file), ...(mirror.reason ? {reason:mirror.reason} : {}) };
       persist(`${file}.verified`, {...record, state:record.platformDiffers ? 'SAVED_WITH_DIFFERENCES' : 'VERIFIED',
         ...(mirror.workcopyState ? {workcopyState:mirror.workcopyState} : {}) });
@@ -222,7 +277,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
       };
       if (fs.existsSync(file)) return existing();
       if (candidateHash === expectedHash) throw new Error('没有需要上传的源码改动');
-      const before = await readPlatform(target);
+      const before = await publicationStep({workspaceKey, operationId, target}, '保存前回读', () => readPlatform(target));
       verifyIdentity(target, before);
       if (typeof before.version !== 'string' || !before.version || before.version.length > 128
           || typeof before.content !== 'string') throw new Error('谷神回读缺少可核对的版本或正文');
@@ -255,10 +310,10 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
       }
       if (!persist(`${file}.dispatch`, {operationId})) return existing();
       try {
-        const receipt = await savePlatform(target, {
+        const receipt = await publicationStep(record, '平台保存', () => savePlatform(target, {
           operationId, expectedVersion:dispatchVersion, content: target.pageId ? content : content.replaceAll('\r\n', '\n'),
           ...(!target.pageId ? {expectedContent:before.content} : {}),
-        });
+        }));
         if (receipt?.operationId === operationId) {
           if (nativeRejections.includes(receipt.rejected)) {
             return recordUnwritten(file, record, {state:'NOT_WRITTEN', reason:receipt.rejected});
@@ -276,7 +331,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
       } catch {
         return read(file);
       }
-      return reconcile(file, record);
+      return reconcile(file, record, false, content);
     },
     status(workspaceKey, operationId) {
       return statusWithReceipt(location(workspaceKey, operationId));

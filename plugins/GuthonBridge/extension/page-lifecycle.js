@@ -111,7 +111,8 @@ async function runPageLifecycle(payload) {
       }
       if (databasePage) {
         const {pageId, pageAlias, pageType, evidence} = payload;
-        if (!page || (page.pageAliasId || nativeModel.pageAliasId || pageId) !== pageAlias
+        const nativeAlias = page?.pageAliasId || nativeModel?.pageAliasId;
+        if (!page || (nativeAlias || pageId) !== pageAlias
             || String(page.pageType ?? nativeModel.pageType) !== pageType) {
           throw new Error('平台 PAGE 编码或类型与审阅目标不一致');
         }
@@ -137,6 +138,9 @@ async function runPageLifecycle(payload) {
           throw new Error('PAGE 候选身份与平台不一致');
         }
         const model = pageType === '0' ? {...nativeModel, compScript:candidate.compScript} : candidate;
+        // The designer may supply pageId as a fallback when no alias is registered.
+        const registeredAlias = page.pageAliasId || (nativeAlias !== pageId ? nativeAlias : undefined);
+        if (registeredAlias) model.pageAliasId = registeredAlias;
         // The PAGE designer posts plain JSON as a form field with flag=0.
         const json = JSON.stringify(model);
         if (new TextEncoder().encode(json).byteLength > 4 * 1024 * 1024) throw new Error('PAGE 超出上传大小限制');

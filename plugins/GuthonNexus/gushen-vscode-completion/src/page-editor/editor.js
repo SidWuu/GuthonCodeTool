@@ -63,7 +63,7 @@
       root.append(actions);
     }
     if (info.truncated) root.append(el('p',`共 ${info.total} 项差异，仅展示前 ${info.rows.length} 项；完整差异请从源代码管理查看。`,'notice'));
-    if (baseline && state.comparison.baseline.formatOnly) root.append(el('p','仅 JSON 格式或键顺序发生变化，页面结构和值相同；原文差异请从源代码管理查看。','notice'));
+    if (baseline && state.comparison.baseline.formatOnly) root.append(el('p','JSON 原文有差异，页面结构和值相同。','notice'));
     const collection=state.model.collections.find(item=>item.pointer===selection?.collection);
     const field=collection?.fields.find(item=>item.key===selection?.key);
     const code=state.model.nodes.find(item=>item.key===selectedCode);

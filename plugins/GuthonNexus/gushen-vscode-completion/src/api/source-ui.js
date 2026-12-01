@@ -70,10 +70,18 @@ function sourceLabel(object,{signature=false}={}) {
   const name=object.name && object.name!==object.path ? object.name : '';
   const label=[id,name && name!==id ? name : ''].filter(Boolean).join(' · ') || name;
   if(!signature || object.sourceType!=='procedure' || !id) return label;
+  const display=procedureTreeDisplay(object,name);
+  return [display.label,display.code].filter(Boolean).join(' ');
+}
+
+function procedureTreeDisplay(object,name,fallback) {
+  if(!object.funId) return sourceTreeIdentity(name,'',fallback);
   const declared=object.procedureSignature;
   const parameters=declared?.parameters == null ? '无' : declared.parameters.join(', ');
   const returned=declared?.returnExpressions?.length ? declared.returnExpressions.map(value=>value.replace(/\s*\r?\n\s*/g,' ')).join(' | ') : '无';
-  return `${id}(${parameters})${name && name!==id ? ' '+name : ''}${declared?.hasReturn===true ? ` [return ${returned}]` : ''}`;
+  const caption=String(name || '').trim();
+  return {label:`${object.funId}(${parameters})`,
+    code:[caption!==object.funId ? caption : '',declared?.hasReturn===true ? `[return ${returned}]` : ''].filter(Boolean).join(' ')};
 }
 
 function buildCatalogTree(key, workspace, objects, project={}, options={}) {
@@ -348,9 +356,9 @@ class ApiSourceUI {
     const pendingPage=isPageObject && object.pageSource==='batch-export';
     const isPage=isPageObject && !['native-page-minimal','unsupported'].includes(object.sourceFormat) && (['json','xml','native-xml'].includes(object.sourceFormat) || /\.(?:json|xml)$/i.test(object.path));
     const name=object?.name===object?.path ? '' : object?.name;
-    const display=object ? sourceTreeIdentity(name,object.sourceType==='procedure'
-      ? sourceLabel({...object,name:''},{signature:true}) : object.sourceId,item.label)
-      : sourceTreeIdentity(item.label,item.systemId || item.dataSourceId,item.label);
+    const display=object?.sourceType==='procedure' ? procedureTreeDisplay(object,name,item.label)
+      : object ? sourceTreeIdentity(name,object.sourceId,item.label)
+        : sourceTreeIdentity(item.label,item.systemId || item.dataSourceId,item.label);
     const tree=new v.TreeItem(display.label, item.children || isPage ? v.TreeItemCollapsibleState.Collapsed : v.TreeItemCollapsibleState.None);
     if(display.code)tree.guthonCode=display.code;
     if(item.kind==='message') {

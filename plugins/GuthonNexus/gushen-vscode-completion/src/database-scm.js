@@ -16,29 +16,40 @@ function changeState(record) {
     return '本地修改';
 }
 
+function sameSource(left, right) {
+    return !!left && !!right && left.sourceId === right.sourceId && left.sourceType === right.sourceType;
+}
+
 class DatabaseScm {
     constructor(vscode, readChanges) {
         this.vscode = vscode;
         this.readChanges = readChanges;
+        this.stages = new Map();
     }
 
     setWorkspace(workspace, home) {
         const enabled = home && workspace?.sourceMode === 'database'
             && workspace.capabilities?.['workcopy.open'] && this.vscode.scm;
-        const scopeKey = enabled && JSON.stringify([home, workspace.workspaceKey, workspace.root,
-            workspace.readonlyDir, workspace.workcopyDir, workspace.displayName]);
+        const stageKey = enabled && JSON.stringify([home, workspace.workspaceKey, workspace.root,
+            workspace.readonlyDir, workspace.workcopyDir, workspace.workspaceBinding?.digest]);
+        const scopeKey = enabled && JSON.stringify([stageKey, workspace.displayName]);
         if (scopeKey && this.scope?.scopeKey === scopeKey) {
             this.scope.workspace = workspace;
             return;
         }
-        this.dispose();
+        this.scope?.control.dispose();
+        this.scope = undefined;
         if (!scopeKey) return;
 
         const control = this.vscode.scm.createSourceControl(
             `guthon-database-${workspace.workspaceKey}`, `${workspace.displayName} · 谷神 DATABASE 源码`);
         control.inputBox.visible = false;
+        const stagedGroup = control.createResourceGroup('database-staged', '暂存区');
+        stagedGroup.hideWhenEmpty = true;
         const group = control.createResourceGroup('database-changes', '本地修改');
-        this.scope = { scopeKey, workspace, home, token: randomUUID(), control, group, changes: new Map(), version: 0 };
+        const staged = this.stages.get(stageKey) || new Map();
+        this.stages.set(stageKey, staged);
+        this.scope = { scopeKey, workspace, home, token: randomUUID(), control, group, stagedGroup, staged, changes: new Map(), version: 0 };
     }
 
     async refresh(scope = this.scope) {
@@ -46,10 +57,21 @@ class DatabaseScm {
         const version = ++scope.version;
         const records = await this.readChanges(scope.workspace);
         if (this.scope !== scope || scope.version !== version) return;
+        this.render(scope, records);
+    }
+
+    render(scope, records) {
         const { vscode } = this;
-        const signature = JSON.stringify(records);
+        const changes = new Map(records.map(record => [record.sourcePath, record]));
+        for (const [sourcePath, staged] of scope.staged) {
+            if (!sameSource(staged, changes.get(sourcePath))) scope.staged.delete(sourcePath);
+        }
+        const signature = JSON.stringify([records, [...scope.staged]]);
         if (signature === scope.signature) return;
-        const rows = records.map(record => {
+        const rows = [], stagedRows = [];
+        for (const record of records) {
+            const staged = scope.staged.get(record.sourcePath);
+            const outdated = staged && staged.sourceHash !== record.sourceHash;
             const extension = record.sourceType === 'procedure' || record.pageType === '0' ? 'gss' : 'json';
             const label = changeLabel(record).replace(/[\\/]+/g, ' · ');
             const resourceUri = vscode.Uri.from({
@@ -58,24 +80,33 @@ class DatabaseScm {
                 path: posix.join('/', posix.dirname(record.sourcePath), `${label}.${extension}`),
                 query: new URLSearchParams({ path: record.sourcePath, scope: scope.token }).toString(),
             });
-            const decorations = { tooltip: `${changeState(record)} · ${record.sourcePath}` };
-            if (vscode.ThemeIcon) decorations.iconPath = new vscode.ThemeIcon(record.needsMerge ? 'warning' : 'diff-modified');
-            return { resourceUri, decorations, command: {
+            const decorations = { tooltip: [changeState(record), record.sourcePath,
+                outdated ? '源码已变化，请重新暂存' : ''].filter(Boolean).join(' · ') };
+            if (vscode.ThemeIcon) decorations.iconPath = new vscode.ThemeIcon(record.needsMerge || outdated ? 'warning' : 'diff-modified');
+            const contextValue = `guthonDatabase.change${record.needsMerge || record.needsReview ? '.merge' : ''}`
+                + (record.sourceHash ? '.stageable' : '') + (outdated ? '.outdated' : '');
+            (staged ? stagedRows : rows).push({ resourceUri, decorations, contextValue, command: {
                 command: DIFF_COMMAND, title: '查看 DATABASE 差异', arguments: [resourceUri],
-            } };
-        });
-        scope.changes = new Map(records.map(record => [record.sourcePath, record]));
+            } });
+        }
+        scope.changes = changes;
         scope.signature = signature;
         scope.group.resourceStates = rows;
-        scope.control.count = rows.length;
+        scope.stagedGroup.resourceStates = stagedRows;
+        scope.control.count = records.length;
     }
 
     selection(args) {
         const { scope } = this;
         if (!scope) throw new Error('请先选择有工作副本的 DATABASE 项目');
         const [first] = args;
-        const all = args.length === 0 || args.length === 1 && (first === scope.control || first === scope.group);
+        const all = args.length === 0 || args.length === 1 && first === scope.control;
         if (all) return { scope, all, paths: [...scope.changes.keys()] };
+        if (args.length === 1 && (first === scope.group || first === scope.stagedGroup)) {
+            const group = first === scope.stagedGroup ? 'staged' : 'unstaged';
+            const paths = [...scope.changes.keys()].filter(sourcePath => scope.staged.has(sourcePath) === (group === 'staged'));
+            return { scope, all:false, group, paths };
+        }
         const paths = args.flat().map(item => {
             const uri = item?.resourceUri || item;
             const query = new URLSearchParams(uri?.query);
@@ -92,7 +123,8 @@ class DatabaseScm {
     dispose() {
         this.scope?.control.dispose();
         this.scope = undefined;
+        this.stages.clear();
     }
 }
 
-module.exports = { DatabaseScm, changeLabel, changeState };
+module.exports = { DatabaseScm, changeLabel, changeState, sameSource };

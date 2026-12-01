@@ -1,11 +1,9 @@
 """Clipboard batches for applying saved DATABASE UI field changes in Bridge."""
 
-import json
-
 from common import page_design, page_structure
 from common.inheritance import project as inheritance_projection
-from common.page_comparison import baseline_pointer
-from common.page_projection import pointer_value
+from common.page_comparison import baseline_pointer, same_database_page_value
+from common.page_projection import comparable_script, pointer_value
 
 
 _KINDS = {"input-box": "FIELD", "search-box": "FIELD", "table-main": "COLUMN", "table-item": "COLUMN"}
@@ -43,14 +41,14 @@ def _changes(before, after, kind):
     events = [(group, name) for group, names in page_design.allowed_events(kind, after).items() for name in names]
     for path in sorted([tuple(name.split(".")) for name in properties] + events):
         left, right = _value(before, path), _value(after, path)
-        if left is right or (left is not _ABSENT and right is not _ABSENT
-                             and json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)):
+        if same_database_page_value(left, right):
             continue
-        if path[0] in ("pageEvents", "serviceEvents") and any(
-            inheritance_projection(value, None)["status"] != "INACTIVE"
-            for value in (left, right) if isinstance(value, str)
-        ):
-            continue
+        if path[0] in ("pageEvents", "serviceEvents"):
+            if isinstance(left, str) and isinstance(right, str) and comparable_script(left) == comparable_script(right):
+                continue
+            if any(inheritance_projection(value, None)["status"] != "INACTIVE"
+                   for value in (left, right) if isinstance(value, str)):
+                continue
         yield {"path": list(path), **({"before": left} if left is not _ABSENT else {}),
                **({"after": right} if right is not _ABSENT else {})}
 

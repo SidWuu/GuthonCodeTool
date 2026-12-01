@@ -32,14 +32,14 @@ test('reference picker opens original registered file without changing contents'
   assert.deepEqual(opened,[['projects.A','skills/platform-kit/apis/javascript/self.md',true,{raw:true,lineNumber:9}]]);
 });
 
-test('reference contexts expose typed file refresh alongside system-script navigation',()=>{
+test('reference contexts expose navigation on files and refresh on their categories',()=>{
   const menu=require('../package.json').contributes.menus['view/item/context'];
-  for(const command of ['openApiSource','openApiOriginalSource','previewApiSource','refreshApiObject'])
+  for(const command of ['openApiSource','openApiOriginalSource','previewApiSource'])
     assert(menu.find(item=>item.command==='gushenCompletion.'+command).when.includes('system-script'));
   const refresh=menu.find(item=>item.command==='gushenCompletion.refreshApiObject').when;
   const regex=new RegExp(refresh.match(/=~ \/(.*)\/$/)[1]);
   for(const kind of ['bill-type','dropdown']) {
-    assert(regex.test('guthonApi.'+kind));assert(regex.test('guthonApi.category.'+kind));
+    assert(!regex.test('guthonApi.'+kind));assert(regex.test('guthonApi.category.'+kind));
   }
   assert(regex.test('guthonApi.category.skills'));
   assert(!menu.some(item=>item.command==='gushenCompletion.uploadApiSource' && /bill-type|dropdown/.test(item.when)));

@@ -548,7 +548,9 @@ test('the index diagnostic row opens the report and routes full rebuild and incr
 });
 
 test('procedure layout retains package identity, signature and physical refresh scope',()=>{
-  const {buildCatalogTree}=require('../src/api/source-ui');
+  const f=fixture();
+  f.vscode.TreeItem=class {constructor(label){this.label=label;}};
+  f.vscode.TreeItemCollapsibleState={Collapsed:1,None:0};
   const objects=[{path:'datasources/D/procedures/com/demo/save.gss',sourceType:'procedure',dataSourceId:'D',sourceId:'PKG',funId:'save',name:'保存',procedureSignature:{parameters:['$id'],hasReturn:true,returnExpressions:['$result']}},
     {path:'datasources/D/procedures/com/demo/load.gss',sourceType:'procedure',dataSourceId:'D',sourceId:'PKG',funId:'load',name:'读取',procedureSignature:{parameters:[],hasReturn:false}}];
   const project={dataSources:[{dataSourceId:'D',dataSourceName:'公共数据'},{dataSourceId:'D2',dataSourceName:'其他'}]};
@@ -558,8 +560,15 @@ test('procedure layout retains package identity, signature and physical refresh 
     const pkg=layout==='tree'?scope.children[0].children[0]:scope.children[0];
     assert.equal(pkg.label,layout==='tree'?'demo':'com.demo');
     assert.equal(pkg.packageIdentities.size,1);assert.equal(pkg.sourcePrefix,'datasources/D/procedures/com/demo');
-    assert.equal(pkg.children.find(x=>x.object.funId==='save').label,'save($id) 保存 [return $result]');
-    assert.equal(pkg.children.find(x=>x.object.funId==='load').label,'load() 读取');
+    const save=pkg.children.find(x=>x.object.funId==='save');
+    assert.equal(save.label,'save($id) 保存 [return $result]');
+    assert.equal(f.ui.getTreeItem(save).label,'save($id)');
+    assert.equal(f.ui.getTreeItem(save).guthonCode,'保存 [return $result]');
+    const load=pkg.children.find(x=>x.object.funId==='load');
+    assert.equal(load.label,'load() 读取');
+    assert.equal(f.ui.getTreeItem(load).label,'load()');
+    assert.equal(f.ui.getTreeItem(load).guthonCode,'读取');
+    assert.equal(f.ui.getTreeItem({...load,object:{...load.object,name:'load'}}).guthonCode,undefined);
     assert.deepEqual([...category.refreshPrefixes].sort(),['datasources/D/procedures','datasources/D2/procedures']);
   }
 });

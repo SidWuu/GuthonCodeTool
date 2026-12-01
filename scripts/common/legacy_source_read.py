@@ -3,13 +3,25 @@ import json
 
 from common import legacy_source as hub
 from common import database_source_exports as exports
-from common.page_comparison import baseline_pointer, same_json_value
-from common.page_projection import comparable_script, extract_page_fields, extract_page_scripts
+from common.page_comparison import baseline_pointer, same_database_page_value
+from common.page_projection import comparable_script, extract_page_fields, extract_page_scripts, normalize_page_script_format
 from common.source_format import decode_source
 
 SOURCE_TYPES = ("page", "procedure", "system-script", "table", "view", "skill", "public")
 DATABASE_TYPES = ("page", "procedure", *exports.TYPES)
 RECORD_COLUMNS = "record_id, source_table, source_id, source_alias_id, fun_id, source_name, source_path, local_path, working_copy_id"
+
+
+def _source_metadata(target):
+    path = target.with_name("meta.json")
+    if path.is_file() and path.resolve() == path:
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(value, dict):
+                return value
+        except (OSError, ValueError):
+            pass
+    return {}
 
 
 def _record(workspace, row, scope_codes=None):
@@ -28,16 +40,7 @@ def _record(workspace, row, scope_codes=None):
         result.update(sourcePath=relative, groups=groups)
         page = row["source_table"] == "page"
         needs_scope_code = scope_codes is not None and groups and groups[0] not in scope_codes
-        metadata = {}
-        if page or needs_scope_code:
-            path = target.with_name("meta.json")
-            if path.is_file() and path.resolve() == path:
-                try:
-                    value = json.loads(path.read_text(encoding="utf-8"))
-                    if isinstance(value, dict):
-                        metadata = value
-                except (OSError, ValueError):
-                    pass
+        metadata = _source_metadata(target) if page or needs_scope_code else {}
         if page:
             page_type = metadata.get("page_type")
             if page_type is None:
@@ -165,6 +168,7 @@ def local_changes(workspace, *, include_records=False):
                 latest = current = None
             base = None
             trusted = False
+            candidate_hash = None
             if current is not None:
                 if same_workcopy_source(row, latest, current):
                     continue
@@ -179,6 +183,8 @@ def local_changes(workspace, *, include_records=False):
                 continue
             if include_records or needs_merge or base is None:
                 item.update(trustedBaseline=trusted, needsMerge=needs_merge, needsReview=base is None)
+            if include_records and candidate_hash is not None:
+                item["sourceHash"] = candidate_hash
             items.append(item)
     return {"items": items}
 
@@ -215,6 +221,26 @@ def _page_fragments(data):
     for field in extract_page_fields(data, include_buttons=True):
         fragments[field["json_pointer"]] = (field["label"], "json", field["content"], False)
     return fragments
+
+
+def source_file(workspace, record_id, *, source_id, source_path, export_key):
+    with hub.index_connection(workspace, action="locate-local-source-file") as conn:
+        if export_key and workspace["sourceMode"] == "database":
+            row, target = exports.indexed_file(conn, workspace, export_key)
+            relative = row["local_path"]
+        else:
+            row = conn.execute(
+                f"SELECT {RECORD_COLUMNS} FROM gusen_source_record WHERE scope_id=? AND provider=? AND record_id=?",
+                (workspace["scopeId"], workspace["sourceMode"], record_id),
+            ).fetchone()
+            target = _indexed_file(workspace, row) if row and row["source_table"] in SOURCE_TYPES else None
+            if not target:
+                raise SystemExit("所选源码已移除或超出当前工作区")
+            relative = (target.relative_to(workspace["readonlyDir"]).as_posix()
+                        if workspace["sourceMode"] == "database" else row["source_path"])
+        if row["source_id"] != source_id or relative != source_path:
+            raise SystemExit("源码身份已变化，请刷新源码树")
+        return {"absolutePath": str(target), "sourcePath": relative}
 
 
 def read(workspace, record_id, *, limit=24000, pointer="", fragments=False, export_key="", source_id=""):
@@ -263,16 +289,17 @@ def read(workspace, record_id, *, limit=24000, pointer="", fragments=False, expo
                         raise ValueError("超过本地源码预览上限")
                     if raw != original:
                         base_data = _page_data(decode_source(original)[0])
-                        service = str(base_data.get("pageType")) == str(data.get("pageType")) == "0"
                         original_scripts = _page_fragments(base_data)
                         for key, value in scripts.items():
                             prior = original_scripts.get(baseline_pointer(base_data, data, key))
-                            if prior is not None and (prior[2] == value[2] or (
-                                    prior[1] == value[1] == "json"
-                                    and same_json_value(json.loads(prior[2]), json.loads(value[2]))) or (
-                                    service and key == "/compScript"
-                                    and comparable_script(prior[2]) == comparable_script(value[2]))):
-                                continue
+                            if prior is not None and prior[1] == value[1]:
+                                if value[1] == "json":
+                                    left, right = (normalize_page_script_format(json.loads(side[2])) for side in (prior, value))
+                                    equal = same_database_page_value(left, right)
+                                else:
+                                    equal = comparable_script(prior[2]) == comparable_script(value[2])
+                                if equal:
+                                    continue
                             modified.add(key)
                 except (OSError, ValueError) as error:
                     diagnostic = f"无法读取 DATABASE 只读基线：{error}"
@@ -287,6 +314,9 @@ def read(workspace, record_id, *, limit=24000, pointer="", fragments=False, expo
         from common.procedure_signature import procedure_signature
 
         result["procedureSignature"] = procedure_signature(content, {"funId": row["fun_id"]})
+        status = _source_metadata(target).get("source_inheritance")
+        if isinstance(status, str):
+            result["inheritanceStatus"] = status
     return result
 
 
@@ -380,16 +410,25 @@ def search(workspace, keyword, *, limit=80, source_type=""):
     return {"items": items[:limit], "truncated": len(items) > limit}
 
 
-def callers(workspace, alias, fun_id, *, locations=False):
-    if not isinstance(alias, str) or not alias.strip() or not isinstance(fun_id, str) or not fun_id.strip():
-        raise ValueError("Explicit procedure alias and function ID required")
-    with hub.index_connection(workspace, action="callers") as conn:
-        if locations and workspace["sourceMode"] == "database":
+def callers(workspace, alias, fun_id, *, locations=False, page_id=""):
+    if locations and (page_id or alias and fun_id):
+        if page_id:
+            condition = "c.target_alias_id IN (?,?) AND c.invoke_type IN ('vm_open','vm_open_dialog','gutil_request')"
+            parameters = (page_id, alias or page_id)
+        else:
+            condition = "c.target_alias_id=? AND c.target_fun_id=?"
+            parameters = (alias, fun_id)
+        with hub.index_connection(workspace, action="callers") as conn:
             columns = ", ".join(f"s.{column.strip()}" for column in RECORD_COLUMNS.split(","))
             rows = conn.execute(f"""SELECT {columns}, c.json_path, c.line_no
                 FROM gusen_invoke_call c JOIN gusen_source_record s ON c.source_record_id=s.record_id
-                WHERE s.scope_id=? AND s.provider='database' AND c.target_alias_id=? AND c.target_fun_id=?
-                ORDER BY s.record_id, c.line_no LIMIT 100""", (workspace["scopeId"], alias, fun_id))
+                WHERE s.scope_id=? AND s.provider=? AND {condition}
+                ORDER BY s.record_id, c.line_no, c.id LIMIT 101""",
+                                (workspace["scopeId"], workspace["sourceMode"], *parameters)).fetchall()
             return {"callers": [{**item, "pointer": row["json_path"], "line": row["line_no"]}
-                                for row in rows if (item := _record(workspace, row))]}
+                                for row in rows[:100] if (item := _record(workspace, row))],
+                    "truncated": len(rows) > 100}
+    if not isinstance(alias, str) or not alias.strip() or not isinstance(fun_id, str) or not fun_id.strip():
+        raise ValueError("Explicit procedure alias and function ID required")
+    with hub.index_connection(workspace, action="callers") as conn:
         return {"callers": [dict(row) for row in hub.query_incoming_callers(conn, workspace["scopeId"], alias, fun_id, 100)]}

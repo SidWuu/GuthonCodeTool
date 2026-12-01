@@ -3,10 +3,8 @@ from decimal import Decimal, DecimalException
 from pathlib import PurePosixPath
 import json
 import math
-import re
 
-from common.page_comparison import compare_pages
-from common.page_projection import extract_page_scripts
+from common.page_comparison import render_page_diff
 from .client import ApiError
 from .content import source_name
 from .index import _page_data, page_format
@@ -63,64 +61,9 @@ def _page_views(before, after, metadata, *, conflict=False):
         from .page_source import normalize_saved_model
         original = normalize_saved_model(original)
         current = normalize_saved_model(current)
-    changes = compare_pages(original, current, limit=10000)
-    if changes['truncated']:
-        raise ValueError('语义变化超过10000项，改用原始源码对比')
-    old_scripts = {item.json_pointer: item for item in extract_page_scripts(original, include_empty_inherited=True)}
-    new_scripts = {item.json_pointer: item for item in extract_page_scripts(current, include_empty_inherited=True)}
-    left, right = ['# PAGE 可读差异'], ['# PAGE 可读差异']
-    labels = {'added': '新增', 'removed': '删除', 'modified': '修改', 'order': '排序'}
-
-    def append(kind, label, pointer, before_text, after_text, language):
-        heading = ['', '## ' + labels[kind] + ' · ' + label, '@json-pointer ' + pointer]
-        for output, text in ((left, before_text), (right, after_text)):
-            if language != 'json':
-                text = text.replace('\r\n', '\n').replace('\r', '\n')
-            longest = max([2, *[len(part) for part in re.findall(r'`+', text)]])
-            fence = '`' * (longest + 1)
-            output.extend([*heading, fence + language, text, fence])
-
-    def script_language(script):
-        return {'sql': 'sql', 'js': 'javascript', 'vm': 'guthon-gss'}.get(script.script_type, 'guthon-gss')
-
-    for row in changes['rows']:
-        old_script = old_scripts.get(row['beforePointer'])
-        new_script = new_scripts.get(row['pointer'])
-        script = new_script or old_script
-        before_text = old_script.original_value if old_script else row['beforeText']
-        after_text = new_script.original_value if new_script else row['afterText']
-        language = script_language(script) if script else (
-            'sql' if row['pointer'].rsplit('/', 1)[-1] == 'superSql' else 'json'
-        )
-        append(row['kind'], row['label'], row['pointer'], before_text, after_text, language)
-        # Added/removed containers are one semantic row; expose their scripts as
-        # separate readable fragments without guessing identities for arrays.
-        if row['kind'] in {'added', 'removed'} and not script:
-            scripts = new_scripts if row['kind'] == 'added' else old_scripts
-            root = row['pointer'] if row['kind'] == 'added' else row['beforePointer']
-            for pointer, fragment in scripts.items():
-                if pointer.startswith(root + '/'):
-                    append(row['kind'], fragment.display_name, pointer,
-                           '（不存在）' if row['kind'] == 'added' else fragment.original_value,
-                           fragment.original_value if row['kind'] == 'added' else '（已删除）',
-                           script_language(fragment))
-        elif row['kind'] == 'modified' and not script:
-            # A whole ambiguous collection can change without safe element pairing.
-            # Show each side's scripts independently, alongside the original row.
-            for side, scripts, root in (('原侧', old_scripts, row['beforePointer']),
-                                        ('现侧', new_scripts, row['pointer'])):
-                for pointer, fragment in scripts.items():
-                    if pointer.startswith(root + '/'):
-                        append('modified', side + '脚本（未配对） · ' + fragment.display_name, pointer,
-                               fragment.original_value if side == '原侧' else '（未配对）',
-                               fragment.original_value if side == '现侧' else '（未配对）',
-                               script_language(fragment))
-    if not changes['rows']:
-        note = ('可读内容一致。原文格式、键顺序或平台默认值写法可能不同，可选择原始源码对比。'
-                if conflict else '语义内容一致；原文格式或键顺序可能不同，可选择原始源码对比。')
-        left.append(note)
-        right.append(note)
-    return '\n'.join(left) + '\n', '\n'.join(right) + '\n', changes['total']
+    if conflict:
+        return render_page_diff(original, current, note='可读内容一致。原文格式、键顺序或平台默认值写法可能不同，可选择原始源码对比。')
+    return render_page_diff(original, current)
 
 
 def read_diff(workspace, path, *, view='auto', offset=0, max_chars=50000, conflict=False):
