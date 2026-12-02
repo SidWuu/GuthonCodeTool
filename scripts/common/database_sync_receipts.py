@@ -16,12 +16,16 @@ def file_stamp(stat):
 def file_version(path, retained=None):
     if path.resolve() != path:
         raise ValueError("DATABASE 同步产物路径包含链接")
+    stamp = file_stamp(path.lstat())
     with path.open("rb") as stream:
-        before = file_stamp(os.fstat(stream.fileno()))
+        opened = file_stamp(os.fstat(stream.fileno()))
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if file_stamp(path.lstat()) != before:
+        # Windows can report different ctime semantics for path and handle stats.
+        if (file_stamp(os.fstat(stream.fileno())) != opened
+                or file_stamp(path.lstat()) != stamp
+                or stamp.rsplit(":", 1)[0] != opened.rsplit(":", 1)[0]):
             raise ValueError("DATABASE 文件在生成同步回执期间发生变化")
-    return before, digest, retained
+    return stamp, digest, retained
 
 
 def managed_file(workspace, path):

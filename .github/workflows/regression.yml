@@ -26,6 +26,12 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -m unittest discover -s tests/ci -p test_api_baseline_storage.py -v
 
+      - name: Verify DATABASE shared directory links on Windows
+        env:
+          PYTHONPATH: scripts
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -m unittest discover -s tests/ci -p test_database_procedure_links.py -v
+
   regression:
     name: Regression gate
     runs-on: ubuntu-latest
