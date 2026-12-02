@@ -3,11 +3,13 @@
 from contextlib import closing, nullcontext
 import hashlib
 import json
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from common import database_checkout, database_workcopy_edit, gusen_hub, legacy_source, legacy_source_read
 from common.database_node_sync import sync_verified_source
 from common.database_source_publish import source_identity
+from common.database_sync_receipts import file_stamp, file_version
 from test_provider_regressions import WorkspaceCase
 
 
@@ -245,3 +247,17 @@ class DatabaseCheckoutTest(WorkspaceCase):
         self.assertEqual("v1", indexed["version_mac"])
         self.assertEqual(b"old();", path.read_bytes())
         self.assertEqual(b"old();", database_checkout.require(self.workspace, indexed).content)
+
+    def test_sync_receipt_compares_path_and_handle_time_within_each_source(self):
+        path = self.home / "sync-source.vm"
+        content = b"return 1;"
+        path.write_bytes(content)
+        observed = path.lstat()
+        handle = SimpleNamespace(st_ino=observed.st_ino, st_size=observed.st_size,
+                                 st_mtime_ns=observed.st_mtime_ns, st_ctime_ns=observed.st_ctime_ns + 1)
+        with patch("common.database_sync_receipts.os.fstat", return_value=handle):
+            self.assertEqual(file_version(path), (file_stamp(observed), hashlib.sha256(content).hexdigest(), None))
+        changed = SimpleNamespace(**{**vars(handle), "st_ctime_ns": handle.st_ctime_ns + 1})
+        with patch("common.database_sync_receipts.os.fstat", side_effect=[handle, changed]):
+            with self.assertRaisesRegex(ValueError, "生成同步回执期间发生变化"):
+                file_version(path)
