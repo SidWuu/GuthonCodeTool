@@ -1,16 +1,17 @@
 """The shared Git root and directories of its registered projects."""
 from __future__ import annotations
 
+from codecs import BOM_UTF8
 from pathlib import Path
 import re
 import subprocess
 
-from common.persistence import atomic_text
+from common.persistence import atomic_bytes, atomic_text
 
 RESERVED = {"rules", "docs", "runtime", "nexus", "tools", ".guthon", ".codebuddy", ".codex", ".vscode", ".git"}
 PROJECTS_DIRECTORY = "workspace"
-IGNORE_BEGIN = "# BEGIN Guthon workspace runtime"
-IGNORE_END = "# END Guthon workspace runtime"
+IGNORE_BEGIN = b"# BEGIN Guthon workspace runtime"
+IGNORE_END = b"# END Guthon workspace runtime"
 
 
 def directory_name(value, *, reserved=RESERVED):
@@ -118,24 +119,36 @@ def initialize_space(home, *, existing=False, directory="var", team_source=None)
 
 def update_workspace_ignores(space):
     target = space / ".gitignore"
-    original = target.read_text(encoding="utf-8") if target.exists() else ""
-    block = "\n".join([
-        IGNORE_BEGIN,
-        "/*/runtime/", "/*/context/",
-        f"/{PROJECTS_DIRECTORY}/*/runtime/", f"/{PROJECTS_DIRECTORY}/*/context/",
-        f"/{PROJECTS_DIRECTORY}/**/checkout/",
-        f"/{PROJECTS_DIRECTORY}/**/readonly/",
-        f"/{PROJECTS_DIRECTORY}/**/database/",
-        "/runtime/", "/nexus/", "/tools/", "/.guthon/", "/.codebuddy/settings.json",
-        IGNORE_END,
-    ])
-    if IGNORE_BEGIN in original or IGNORE_END in original:
-        if original.count(IGNORE_BEGIN) != 1 or original.count(IGNORE_END) != 1 or original.index(IGNORE_BEGIN) > original.index(IGNORE_END):
-            raise ValueError("工作空间 .gitignore 受管区块损坏，请先检查原文件")
-        start = original.index(IGNORE_BEGIN)
-        end = original.index(IGNORE_END) + len(IGNORE_END)
-        updated = original[:start] + block + original[end:]
-    else:
-        updated = original + ("\n" if original and not original.endswith("\n") else "") + block + "\n"
-    if updated != original:
-        atomic_text(target, updated)
+    try:
+        original = target.read_bytes()
+    except FileNotFoundError:
+        original = b""
+    projects = f"/{PROJECTS_DIRECTORY}/".encode("ascii")
+    rules = [
+        b"/*/runtime/", b"/*/context/",
+        projects + b"*/runtime/", projects + b"*/context/",
+        projects + b"**/checkout/", projects + b"**/readonly/", projects + b"**/database/",
+        b"/runtime/", b"/nexus/", b"/tools/", b"/.guthon/", b"/.codebuddy/settings.json",
+    ]
+    lines = original.split(b"\n")
+    contents = [line.removesuffix(b"\r") for line in lines]
+    contents[0] = contents[0].removeprefix(BOM_UTF8)
+    starts = [index for index, line in enumerate(contents) if line == IGNORE_BEGIN]
+    ends = [index for index, line in enumerate(contents) if line == IGNORE_END]
+    if not starts and not ends:
+        newline = b"\r\n" if b"\r\n" in original else b"\n"
+        if original not in (b"", BOM_UTF8) and not original.endswith(b"\n"):
+            original += newline
+        atomic_bytes(target, original + newline.join([IGNORE_BEGIN, *rules, IGNORE_END, b""]))
+        return
+    if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
+        raise ValueError("工作空间 .gitignore 受管区块损坏，请先检查原文件")
+
+    begin = starts[0]
+    managed = set(contents[begin + 1:ends[0]])
+    missing = [rule for rule in rules if rule not in managed]
+    if missing:
+        # Insert defaults before existing rules so custom exceptions can still override them.
+        suffix = b"\r" if lines[begin].endswith(b"\r") else b""
+        lines[begin + 1:begin + 1] = [rule + suffix for rule in missing]
+        atomic_bytes(target, b"\n".join(lines))

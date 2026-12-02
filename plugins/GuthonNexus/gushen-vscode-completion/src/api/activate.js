@@ -2,9 +2,10 @@ const path = require('node:path');
 const {ToolJsonClient} = require('../tool-json-client');
 const {ToolProcessClient} = require('../tool-process-client');
 const {operationTimer} = require('../output-logging');
+const {sourceSyncLines,scopeReportLines} = require('./source-results');
 const {ApiLoginStore}=require('./login-store');
 const {ApiAuthentication}=require('./authentication');
-const {ApiSourceUI,READONLY_SCHEME,assertClean,identity,showReport,sourceSyncLines,uploadRecoveryLines,filePath} = require('./source-ui');
+const {ApiSourceUI,READONLY_SCHEME,assertClean,identity,filePath} = require('./source-ui');
 const {openDesigner} = require('./designer');
 const {ApiEditorState} = require('./editor-state');
 const {openProjectWorkspace} = require('./project-workspace');
@@ -50,39 +51,8 @@ function logApiResult(output, label, result) {
     output.appendLine(`${label} · 索引诊断 · ${logCode(code) || '未知错误码'}${relative ? ` · ${JSON.stringify(sourcePath)}` : ''}`);
   }
   if (index.truncated || diagnostics.length > logged.length || index.diagnosticCount > logged.length) {
-    output.appendLine(`${label} · 完整索引诊断见操作结果`);
+    output.appendLine(`${label} · 索引诊断详情见项目源码`);
   }
-}
-
-function scopeReportLines(key,result) {
-  const state=value=>value===true?'完成':value===false?'未完成':'未返回';
-  const saved=value=>value===true?'已保存':value===false?'未保存':'未返回';
-  const publication=result.publication,index=result.index || publication?.index;
-  const lines=[`工作区：${key}`,`操作编号：${result.operationId || '未返回'}`,`操作阶段：${result.stage || '未返回'}`,
-    `范围设置：${saved(result.settingsSaved)}`,`总体结果：${state(result.complete)}`,`平台源码读取：${state(result.remoteDownloadComplete)}`,
-    `本地发布与合并：${state(result.downloadComplete)}`];
-  if(result.failedStage) lines.push(`失败阶段：${result.failedStage}`);
-  if(result.error) lines.push(`错误：${result.error.code || '未返回错误码'} · ${result.error.message || '未返回详情'}`);
-  if(result.menuError) lines.push(`菜单更新未完成：${result.menuError.code} · ${result.menuError.message}`);
-  lines.push(`源码发布：${result.publicationState || (publication ? state(publication.complete) : '未返回')}`);
-  if(publication) {
-    const count=name=>Array.isArray(publication[name]) ? String(publication[name].length) : '未返回';
-    lines.push(`发布操作编号：${publication.operationId || result.publicationOperationId || '未返回'}`,
-      `更新 ${count('updated')} 个，保留 ${count('preserved')} 个，冲突 ${count('conflicts')} 个。`);
-    lines.push(...uploadRecoveryLines(publication.uploadRecovery));
-    if(publication.conflicts?.length) lines.push('','## 文件冲突',...publication.conflicts.map(item=>`- ${item.path}：${item.reason}`));
-  }
-  if(result.cleanup) {
-    const cleanup=result.cleanup,removed=Number.isInteger(cleanup.removedCount)?cleanup.removedCount:'未返回';
-    lines.push('','## 退出范围清理',`已清理文件：${removed} 个`,`备份位置：${cleanup.backupPath || '未返回'}`);
-    if(cleanup.removedPaths?.length) lines.push(...cleanup.removedPaths.map(path=>`- ${JSON.stringify(path)}`));
-    if(cleanup.truncated) lines.push('- 文件列表已截断，完整清单请查看备份记录。');
-    if(cleanup.blocked?.length) lines.push('清理受阻：',...cleanup.blocked.map(item=>typeof item==='string'?`- ${item}`:`- ${item.code || '未知原因'}：${item.message || '未返回详情'}`));
-  }
-  lines.push(`索引结果：${state(index?.complete)}`,`索引诊断数量：${index?.diagnosticCount ?? '未返回'}`);
-  if(index?.diagnostics?.length) lines.push('','## 索引诊断',...index.diagnostics.map(item=>`- ${item.path || '未知文件'}：${item.code || ''} ${item.message || ''}`),...(index.truncated?['- 诊断列表已截断，请检查索引状态。']:[]));
-  if(result.complete!==true) lines.push('','请在操作记录中核对操作编号及当前源码和索引状态；索引未完成时可检查诊断并重建。');
-  lines.push('','本次未执行上传。');return lines;
 }
 
 function activateApi({vscode, context, getTool, processClient, onUpdated, onStatus, getOutput, loginStore, openLegacyOriginalSource}) {
@@ -239,7 +209,7 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
   const closeEditorState=()=>closingEditorState ||= editorState.close().finally(()=>stateProcessClient.dispose());
   let pageEditor,virtualFs,virtualRegistration,sourceWatcher,selectWorkspace,inheritanceDecorations,moduleEditor,workspaceSyncGeneration=0;
   const deferredScopeEvents=new Map(),designerPanels=new Map();
-  const ui = new ApiSourceUI({vscode,run,onUpdated,onStatus,editorState,canLoadMenu:()=>!sourceUpdateInProgress(),onOpenModule:(key,path)=>getModuleEditor().open(key,path),onModuleUpload:(key,paths)=>getModuleEditor().upload(key,paths),onWorkspace:(key,root)=>sourceWatcher.register(key,root),indexRecovery:key=>sourceWatcher.recovery(key),onOpenVirtual:async identity=>{getPageEditor();return virtualFs.openEditor(identity);},onSourceChanged:async(key,paths)=>{
+  const ui = new ApiSourceUI({vscode,run,getOutput,onUpdated,onStatus,editorState,canLoadMenu:()=>!sourceUpdateInProgress(),onOpenModule:(key,path)=>getModuleEditor().open(key,path),onModuleUpload:(key,paths)=>getModuleEditor().upload(key,paths),onWorkspace:(key,root)=>sourceWatcher.register(key,root),indexRecovery:key=>sourceWatcher.recovery(key),onOpenVirtual:async identity=>{getPageEditor();return virtualFs.openEditor(identity);},onSourceChanged:async(key,paths)=>{
     try {
       virtualFs?.invalidate(key,paths);
       const deferred=deferredScopeEvents.get(key);
@@ -381,12 +351,13 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
         await vscode.window.showErrorMessage(`范围更新未完成${scopeError.code ? `（${scopeError.code}）` : ''}：${scopeError.message}；请核对当前范围和源码状态${refreshError ? `；状态刷新失败：${refreshError.message}` : ''}`);
         return;
       }
-      if(!scopeResult) {
-        if(refreshError)await vscode.window.showErrorMessage(`源码状态刷新失败：${refreshError.message}。拉取与索引结果见报告。`);
-        await showReport(vscode,'API 源码拉取结果',sourceSyncLines(key,pulled));return pulled;
-      }
-      if(refreshError) await vscode.window.showErrorMessage(`${pulled.complete===true?'范围和源码已更新':'范围更新未完成'}，但状态刷新失败：${refreshError.message}`);
-      await showReport(vscode,'API 范围更新结果',scopeReportLines(key,pulled));return pulled;
+      const summary = scopeResult ? scopeReportLines(pulled) : sourceSyncLines(pulled);
+      if(refreshError) summary.push(`源码状态刷新失败：${refreshError.message}`);
+      ui.showResult(key,scopeResult?'API 范围更新结果':'API 源码拉取结果',summary);
+      if(refreshError) await vscode.window.showErrorMessage(scopeResult
+        ? `${pulled.complete===true?'范围和源码已更新':'范围更新未完成'}，但状态刷新失败：${refreshError.message}`
+        : `源码状态刷新失败：${refreshError.message}。拉取与索引结果见“输出 → GuthonCodeTool”。`);
+      return pulled;
     },
     openApiCheckout: async key => {
       if(selectWorkspace && !await selectWorkspace(key,{switchWindow:true}))return;
@@ -455,20 +426,13 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
     syncModuleParameters: async key => {
       await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:'同步模块参数',cancellable:false},async()=>{
         const result=await run(key,'module-parameters-sync',{});ui.invalidate(key);ui.setIndexResult(key,result.index);await ui.updateScm(key);onUpdated?.();
-        await showReport(vscode,'模块参数同步',[
-          `清单包含 ${result.downloadedParameters} 个模块参数，同步 ${result.downloadedFiles} 个文件。`,
-          ...result.conflicts.map(item=>`- ${item.path}：${item.reason}`),
-          `索引诊断 ${result.index.diagnosticCount || 0} 项。`,
-          '按当前子系统范围读取汇总清单；打开具体参数时读取详情，data 可本地编辑。本次同步未修改平台配置。']);
+        ui.showResult(key,'模块参数同步结果',sourceSyncLines(result));
       });
     },
     syncPlatformReferences: async key => {
       await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:'同步官方参考资料',cancellable:false},async()=>{
         const result=await run(key,'reference-sync',{});ui.invalidate(key);ui.setIndexResult(key,result.index);await ui.updateScm(key);onUpdated?.();
-        await showReport(vscode,'官方参考资料同步',[
-          `登记 ${result.registeredReferences} 份资料。`,
-          ...(result.preservedLocalReferences.length ? ['以下本地文件与平台版本不同，已保留原文：',...result.preservedLocalReferences.map(path=>'- '+path)] : []),
-          '本次未拉取业务源码，未上传平台。',`索引${result.index.complete?'完成':'存在诊断，请从索引管理核对'}`]);
+        ui.showResult(key,'官方参考资料同步结果',sourceSyncLines(result));
       });
     },
     configureReferenceAssets: async key => {

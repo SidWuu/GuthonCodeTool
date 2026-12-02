@@ -62,6 +62,7 @@ def prune_outside_scope(workspace, scope):
     if not systems or not data_sources:
         raise ValueError("缺少可核对的 DATABASE 同步范围，未清理本地导出")
     removed = 0
+    versions = {}
     roots = [*_roots(workspace).items(), ("bill-type", legacy_bill_type_dir(workspace))]
     for source_type, root in roots:
         for candidate in sorted(root.glob(EXPORT_PATTERNS[source_type])):
@@ -103,6 +104,11 @@ def prune_outside_scope(workspace, scope):
                         isinstance(meta.get("billTypes"), list) and target.name.startswith(f"{sanitize_name(identifier)} ")
                     ):
                         continue
+            if source_type == "system-script" and workspace.get("databaseCheckout"):
+                from common.database_sync_receipts import file_stamp
+
+                for path in (target, companion):
+                    versions[path] = (file_stamp(path.lstat()), None, None)
             target.unlink()
             if companion:
                 companion.unlink()
@@ -111,6 +117,10 @@ def prune_outside_scope(workspace, scope):
                 if parent == root or any(parent.iterdir()):
                     break
                 parent.rmdir()
+    if versions:
+        from common.database_sync_receipts import record_versions
+
+        record_versions(workspace, versions)
     return removed
 
 

@@ -26,16 +26,23 @@ GITHUB_MIRROR_SOURCE = "SidWuu/GuthonCodeTool"
 GITEE_MIRROR_TARGET = "sidwu/GuthonCodeTool"
 MAX_ASSET_BYTES = 512 * 1024 * 1024
 METADATA_BYTES = 4 * 1024 * 1024
+SKILL_ARCHIVE = "guthon-database-query-verify.zip"
+LEGACY_SKILL_ARCHIVE = "guthon-testing.zip"
 EXPECTED_ASSETS = frozenset((
     "GuthonCodeTool-windows-x64.exe", "GuthonCodeTool-macos-arm64.zip",
     "GuthonCodeTool-python.pyz", "GuthonCodeTool-python-requirements.txt",
-    "GuthonCodeTool-chrome.zip", "guthon-nexus-vscode.vsix", "guthon-testing.zip",
+    "GuthonCodeTool-chrome.zip", "guthon-nexus-vscode.vsix", SKILL_ARCHIVE,
     "GuthonCodeTool-release.json", "GuthonCodeTool-checksums.txt",
     "GuthonCodeTool-checksums.signature.json",
 ))
 CORE_ASSETS = EXPECTED_ASSETS - {"GuthonCodeTool-release.json"}
 INSTALLER_ASSETS = EXPECTED_ASSETS | {"GuthonCodeSetup.exe", "GuthonCodeSetup.sha256"}
-ASSET_SETS = (CORE_ASSETS, EXPECTED_ASSETS, INSTALLER_ASSETS)
+# Historical releases must still count as complete and support signed re-verification.
+CURRENT_ASSET_SETS = (CORE_ASSETS, EXPECTED_ASSETS, INSTALLER_ASSETS)
+ASSET_SETS = CURRENT_ASSET_SETS + tuple(
+    (names - {SKILL_ARCHIVE}) | {LEGACY_SKILL_ARCHIVE} for names in CURRENT_ASSET_SETS
+)
+KNOWN_ASSETS = INSTALLER_ASSETS | {LEGACY_SKILL_ARCHIVE}
 RELEASE_SOURCE = re.compile(r"^<!-- guthon-release-source: ([a-f0-9]{40}) -->$", re.M)
 
 
@@ -381,7 +388,7 @@ def asset_map(release: dict) -> dict[str, dict]:
         if not isinstance(asset, dict) or not isinstance(asset.get("name"), str):
             raise MirrorError("Gitee 返回无效附件记录")
         name = asset["name"]
-        if name in INSTALLER_ASSETS:
+        if name in KNOWN_ASSETS:
             if name in result:
                 raise MirrorError(f"Gitee 存在重复附件，请人工核查：{name}")
             result[name] = asset
@@ -577,7 +584,7 @@ def mirror(client: GiteeClient, tag: str, directory: Path, hashes: dict[str, str
     if final.get("body", "").replace("\r\n", "\n").strip() != notes.strip():
         raise MirrorError("Gitee 发行说明与指定 GitHub 版本不一致")
     final_sizes = {name: asset["size"] for name, asset in client.attachments(release_id).items()
-                   if name in INSTALLER_ASSETS}
+                   if name in KNOWN_ASSETS}
     if final_sizes != sizes:
         raise MirrorError("Gitee 附件最终名称或大小与 GitHub 发行不一致")
     log(f"完成：Gitee {tag} 的发行说明和全部 {len(hashes)} 个附件的名称、大小与 GitHub 发行一致")

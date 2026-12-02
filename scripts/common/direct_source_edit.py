@@ -6,10 +6,12 @@ from pathlib import Path
 import re
 import sqlite3
 
+from common.database_sync_receipts import file_stamp
+
 PURE_SUFFIXES = {".gss", ".js", ".css", ".sql", ".vm", ".java"}
 
 
-def workcopy_snapshot(root):
+def workcopy_snapshot(root, suffixes=PURE_SUFFIXES | {".json", ".xml"}):
     # Workcopy also contains generated page projections. Compare inexpensive local file
     # stamps at the two hook boundaries; only changed paths need provider verification.
     result = {}
@@ -23,9 +25,8 @@ def workcopy_snapshot(root):
         directories[:] = [name for name in directories if name not in {".svn", ".git"}]
         for name in files:
             path = Path(folder) / name
-            if path.suffix.lower() in PURE_SUFFIXES | {".json", ".xml"}:
-                stat = path.lstat()
-                result[str(path)] = f"{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
+            if path.suffix.lower() in suffixes:
+                result[str(path)] = file_stamp(path.lstat())
     return result
 
 
@@ -41,7 +42,7 @@ def run(workspace, action, payload):
         raise ValueError("当前工作区不支持本地源码直改")
     response = {"ok": True, "workspaceKey": workspace["workspaceKey"], "root": str(workspace["root"]), "sourceMode": mode}
     roots = [entry["path"] for entry in workspace["sourceRoots"]
-             if entry["role"] in {"api-checkout", "svn-working-copy", "svn-checkout", "workcopy"}]
+             if entry["role"] in {"api-checkout", "svn-working-copy", "svn-checkout", "workcopy", "database-checkout"}]
     if any(root.resolve() != root for root in roots):
         raise ValueError("工作区的登记源码目录已被替换为链接，请核对配置")
     if action == "snapshot" and payload == {}:
@@ -51,7 +52,27 @@ def run(workspace, action, payload):
             changes = workcopy_snapshot(workspace["workcopyDir"])
         else:
             changes = provider.changed_files(workspace)
+        if workspace.get("databaseCheckout"):
+            state = workspace["statePath"]
+            baselines = workspace["indexPath"].parent / "baselines"
+            if any(path.resolve() != path for path in (state, baselines)):
+                raise ValueError("DATABASE 基线或同步状态路径包含链接")
+            changes.update(workcopy_snapshot(baselines, {".zlib"}))
+            if state.exists():
+                changes[str(state)] = file_stamp(state.lstat())
         return {**response, "changes": changes}
+    if action == "verify-database-sync" and workspace.get("databaseCheckout"):
+        from common.database_sync_receipts import verify_versions
+
+        if (not isinstance(payload, dict) or set(payload) != {"files", "controlled"}
+                or not isinstance(payload["files"], list) or not isinstance(payload["controlled"], dict)
+                or any(not isinstance(entry, dict) or set(entry) != {"path", "sourceHash", "before"}
+                       or not isinstance(entry["path"], str)
+                       or entry["sourceHash"] is not None and not isinstance(entry["sourceHash"], str)
+                       or entry["before"] is not None and not isinstance(entry["before"], str)
+                       for entry in payload["files"])):
+            raise ValueError("DATABASE 同步核验需要本轮文件、磁盘哈希和原版本")
+        return {**response, "verified": verify_versions(workspace, payload["files"], payload["controlled"])}
     if (action not in {"inspect", "refresh"} or not isinstance(payload, dict) or set(payload) != {"files"}
             or not isinstance(payload["files"], list) or not payload["files"]):
         raise ValueError("需要明确的直改文件清单")

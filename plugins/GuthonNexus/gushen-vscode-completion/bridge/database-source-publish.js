@@ -3,6 +3,7 @@ const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { performance } = require('node:perf_hooks');
 const { isWorkspaceKey } = require('./page-context');
+const { comparePageModels } = require('./database-page-comparison');
 
 const sha256 = content => createHash('sha256').update(content).digest('hex');
 const pageFields = ['origin', 'systemId', 'pageId', 'pageAlias', 'pageType'];
@@ -14,7 +15,7 @@ function identityFields(target) {
     return target?.systemId === undefined ? procedureFields : legacyProcedureFields;
 }
 const MAX_PAGE_BYTES = 4 * 1024 * 1024;
-const procedureSaveBlockers = ['CHECKOUT_REQUIRED', 'CHECKED_OUT_BY_OTHER', 'PLATFORM_LOGIN_REQUIRED'];
+const procedureSaveBlockers = ['CHECKOUT_REQUIRED', 'CHECKED_OUT_BY_OTHER', 'PLATFORM_LOGIN_REQUIRED', 'PROCEDURE_INHERITED'];
 const nativeRejections = [...procedureSaveBlockers, 'CHECKOUT_UNVERIFIED',
     'PLATFORM_VERSION_CHANGED', 'PLATFORM_CONTENT_CHANGED', 'PAGE_DRAFT_PENDING'];
 
@@ -60,29 +61,14 @@ function sourceHash(target, content, version = target.pageId ? PAGE_HASH_VERSION
     return sha256(normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized);
 }
 
-function pageReadbackDifferences(target, candidate, readback, version) {
-    const [before, after] = [candidate, readback].map(content => JSON.parse(canonicalPageText(target, content, version)));
-    const changes = [];
-    let total = 0;
-    function compare(left, right, pointer = '') {
-        if (left === right) return;
-        if (left && right && typeof left === 'object' && typeof right === 'object'
-            && Array.isArray(left) === Array.isArray(right)) {
-            for (const key of new Set([...Object.keys(left), ...Object.keys(right)])) {
-                const part = key.replaceAll('~', '~0').replaceAll('/', '~1');
-                compare(Object.hasOwn(left, key) ? left[key] : undefined,
-                    Object.hasOwn(right, key) ? right[key] : undefined, `${pointer}/${part}`);
-            }
-            return;
-        }
-        total++;
-        if (changes.length < 24 && pointer.length <= 384) {
-            const kind = left === undefined ? 'added' : right === undefined ? 'removed' : 'modified';
-            changes.push({pointer, kind});
-        }
-    }
-    compare(before, after);
-    return {total, changes};
+function pageComparison(target, before, after, version, readback) {
+    const models = [before, after].map(content => JSON.parse(canonicalPageText(target, content, version)));
+    return comparePageModels(...models, readback);
+}
+
+function summarizeComparison({total,formatCount,changes}) {
+    return {total:total+formatCount, changes:changes.map(({pointer,kind})=>({pointer,kind})),
+        ...(formatCount ? {reviewCount:total,formatCount} : {})};
 }
 
 function publicationFingerprint({target, databaseIdentity, databaseBaseVersion, expectedVersion, reviewedVersion, candidateHash}, expectedHash) {
@@ -180,12 +166,13 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
     }
   }
 
-  async function reconcile(file, record, closeUnchanged = false, candidateContent) {
+  async function reconcile(file, record, closeUnchanged = false, candidateContent = record.submittedContent) {
     try {
       if (record.state === 'PLATFORM_UNKNOWN') {
         if (!fs.existsSync(`${file}.evidence`)) {
           const actual = await publicationStep(record, '保存后回读', () =>
-            readPlatform(record.target, {operationId:record.operationId}));
+            readPlatform(record.target, {operationId:record.operationId,
+              ...(record.emptyBaseVersion ? {emptyBaseVersion:record.emptyBaseVersion} : {})}));
           verifyIdentity(record.target, actual);
           const accepted = savedReceipt(file);
           const actualHash = typeof actual.content === 'string' ? readbackHash(record, actual.content) : '';
@@ -212,7 +199,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
           persist(`${file}.evidence`, {version:actual.version, content:actual.content,
             ...(differs ? {contentHash:actualHash} : {}),
             ...(differs && candidateContent !== undefined ? {
-              pageDifferences:pageReadbackDifferences(record.target, candidateContent, actual.content, record.pageHashVersion),
+              pageDifferences:summarizeComparison(pageComparison(record.target, candidateContent, actual.content, record.pageHashVersion, true)),
             } : {})});
         } else if (closeUnchanged) {
           throw new Error('这次保存已有回读证据，请继续核对本地更新。');
@@ -236,6 +223,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
         ...(record.databaseIdentity ? {databaseIdentity:record.databaseIdentity} : {}),
         ...(record.reviewedWorkcopyHash ? {reviewedWorkcopyHash:record.reviewedWorkcopyHash} : {}),
         ...(record.mergedWorkcopy ? {mergedWorkcopy:true, platformDiffers:!!record.platformDiffers} : {}),
+        ...(record.reviewedContent !== undefined ? {reviewedContent:record.reviewedContent, submittedContent:record.submittedContent} : {}),
       }));
       if (!mirror.verified) return { ...read(file), ...(mirror.reason ? {reason:mirror.reason} : {}) };
       persist(`${file}.verified`, {...record, state:record.platformDiffers ? 'SAVED_WITH_DIFFERENCES' : 'VERIFIED',
@@ -249,13 +237,15 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
 
   return {
     async publish({ workspaceKey, operationId, target: requested, databaseIdentity, databaseBaseVersion,
-                    expectedVersion, expectedContent, content, reviewedWorkcopyHash, mergedWorkcopy }) {
+                    expectedVersion, expectedContent, content, emptyBaseVersion, reviewedWorkcopyHash,
+                    mergedWorkcopy, reviewedContent, sourceIdentity }) {
       const file = location(workspaceKey, operationId);
       const target = Object.fromEntries([...identityFields(requested), 'sourceId'].map(key => [key, requested?.[key]]));
       const maxBytes = target.pageId ? MAX_PAGE_BYTES : 196608;
       if (Object.values(target).some(value => typeof value !== 'string' || !value || value.length > 256)
           || [databaseBaseVersion, expectedVersion].some(value => typeof value !== 'string' || !value || value.length > 128)
-          || [expectedContent, content].some(value => typeof value !== 'string' || Buffer.byteLength(value) > maxBytes)) {
+          || [expectedContent, content, ...(reviewedContent === undefined ? [] : [reviewedContent])]
+            .some(value => typeof value !== 'string' || Buffer.byteLength(value) > maxBytes)) {
         throw new Error('源码上传需要明确目标、版本及符合大小限制的正文');
       }
       const origin = new URL(target.origin);
@@ -277,10 +267,14 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
       };
       if (fs.existsSync(file)) return existing();
       if (candidateHash === expectedHash) throw new Error('没有需要上传的源码改动');
-      const before = await publicationStep({workspaceKey, operationId, target}, '保存前回读', () => readPlatform(target));
+      const emptyBase = !target.pageId && expectedContent === '' && emptyBaseVersion === databaseBaseVersion
+        ? {emptyBaseVersion} : undefined;
+      const before = await publicationStep({workspaceKey, operationId, target}, '保存前回读', () => readPlatform(target, emptyBase));
       verifyIdentity(target, before);
       if (typeof before.version !== 'string' || !before.version || before.version.length > 128
-          || typeof before.content !== 'string') throw new Error('谷神回读缺少可核对的版本或正文');
+          || typeof before.content !== 'string' || Buffer.byteLength(before.content) > maxBytes) {
+        throw new Error('谷神回读缺少可核对的版本，或正文为空或超过大小限制');
+      }
       let reason;
       if (sourceHash(target, before.content) !== expectedHash) {
           reason = before.version !== expectedVersion ? 'PLATFORM_VERSION_CHANGED' : 'PLATFORM_CONTENT_CHANGED';
@@ -293,9 +287,13 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
         state: reason ? 'NOT_WRITTEN' : 'PLATFORM_UNKNOWN',
         ...(dispatchVersion !== expectedVersion ? {reviewedVersion:expectedVersion} : {}),
         ...(target.pageId ? {pageHashVersion:PAGE_HASH_VERSION} : {procedureHashVersion:PROCEDURE_HASH_VERSION}),
+        ...(emptyBase?.emptyBaseVersion === dispatchVersion ? emptyBase : {}),
         ...(databaseIdentity ? {databaseIdentity} : {}),
         ...(reviewedWorkcopyHash ? {reviewedWorkcopyHash} : {}),
         ...(mergedWorkcopy ? {mergedWorkcopy:true} : {}),
+        ...(reviewedContent !== undefined ? {reviewedContent,
+          submittedContent:target.pageId ? content : content.replaceAll('\r\n', '\n'), sourceIdentity} : {}),
+        ...(target.pageId && reviewedContent !== undefined && !reason ? {hasBeforeContent:true} : {}),
         ...(reason ? {reason} : {}) };
       if (!persist(file, record)) return existing();
       if (reason) return record;
@@ -308,11 +306,13 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
         persist(`${file}.rejected`, blocked);
         return read(file);
       }
+      if (record.hasBeforeContent) persist(`${file}.before`, {version:before.version,content:before.content});
       if (!persist(`${file}.dispatch`, {operationId})) return existing();
       try {
         const receipt = await publicationStep(record, '平台保存', () => savePlatform(target, {
           operationId, expectedVersion:dispatchVersion, content: target.pageId ? content : content.replaceAll('\r\n', '\n'),
           ...(!target.pageId ? {expectedContent:before.content} : {}),
+          ...(record.emptyBaseVersion ? {emptyBaseVersion:record.emptyBaseVersion} : {}),
         }));
         if (receipt?.operationId === operationId) {
           if (nativeRejections.includes(receipt.rejected)) {
@@ -339,6 +339,38 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
     find(workspaceKey, operationId) {
       const file = location(workspaceKey, operationId);
       return fs.existsSync(file) ? statusWithReceipt(file) : undefined;
+    },
+    differences(workspaceKey, operationId, includeBefore = false) {
+      const file = location(workspaceKey, operationId);
+      const record = read(file);
+      if (record.workspaceKey !== workspaceKey || record.operationId !== operationId || !record.target.pageId
+          || !['VERIFIED','SAVED_WITH_DIFFERENCES'].includes(record.state)
+          || (!record.platformDiffers && !record.hasBeforeContent) || typeof record.submittedContent !== 'string') {
+        throw new Error('此上传记录没有可比较的提交正文和回读证据');
+      }
+      const proof = JSON.parse(fs.readFileSync(`${file}.evidence`, 'utf8'));
+      const acceptedVersion = savedReceipt(file)?.version;
+      if (proof.version !== record.platformVersion
+          || readbackHash(record, record.submittedContent) !== record.candidateHash
+          || readbackHash(record, proof.content) !== (proof.contentHash ?? record.candidateHash)
+          || ((proof.contentHash || acceptedVersion) && acceptedVersion !== proof.version)) {
+        throw new Error('发布回读证据不一致');
+      }
+      let submitted = null;
+      if (record.hasBeforeContent) {
+        const base = JSON.parse(fs.readFileSync(`${file}.before`, 'utf8'));
+        if (base.version !== record.expectedVersion || typeof base.content !== 'string'
+            || publicationFingerprint(record,readbackHash(record,base.content)) !== record.fingerprint) {
+          throw new Error('上传前平台正文与原审阅证据不一致');
+        }
+        if (includeBefore) return {baseContent:base.content};
+        submitted = pageComparison(record.target, base.content, record.submittedContent, record.pageHashVersion, false);
+      }
+      if (includeBefore) throw new Error('此上传记录未保存上传前平台正文');
+      const readback = pageComparison(record.target, record.submittedContent, proof.content, record.pageHashVersion, true);
+      return {submittedContent:record.submittedContent, actualContent:proof.content, target:record.target,
+        ...(record.sourceIdentity ? {sourceIdentity:record.sourceIdentity} : {}),
+        pageDifferences:summarizeComparison(readback), pageComparison:{submitted,readback}};
     },
     list(workspaceKey) {
       if (!isWorkspaceKey(workspaceKey)) throw new Error('必须指定有效 workspaceKey');

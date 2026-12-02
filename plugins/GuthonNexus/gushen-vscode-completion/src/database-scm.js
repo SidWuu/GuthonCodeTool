@@ -31,7 +31,7 @@ class DatabaseScm {
         const enabled = home && workspace?.sourceMode === 'database'
             && workspace.capabilities?.['workcopy.open'] && this.vscode.scm;
         const stageKey = enabled && JSON.stringify([home, workspace.workspaceKey, workspace.root,
-            workspace.readonlyDir, workspace.workcopyDir, workspace.workspaceBinding?.digest]);
+            workspace.databaseCheckout, workspace.checkoutPath, workspace.readonlyDir, workspace.workcopyDir, workspace.workspaceBinding?.digest]);
         const scopeKey = enabled && JSON.stringify([stageKey, workspace.displayName]);
         if (scopeKey && this.scope?.scopeKey === scopeKey) {
             this.scope.workspace = workspace;
@@ -98,7 +98,7 @@ class DatabaseScm {
 
     selection(args) {
         const { scope } = this;
-        if (!scope) throw new Error('请先选择有工作副本的 DATABASE 项目');
+        if (!scope) throw new Error('请先选择支持本地源码编辑的 DATABASE 项目');
         const [first] = args;
         const all = args.length === 0 || args.length === 1 && first === scope.control;
         if (all) return { scope, all, paths: [...scope.changes.keys()] };

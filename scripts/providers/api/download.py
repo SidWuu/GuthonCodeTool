@@ -301,7 +301,7 @@ def _download_pages(client, system_id, page_store):
     from .page_source import from_bulk
 
     pages = paged(client, BASE + "getModulePages.htm", {"systemId": system_id})
-    return [from_bulk(file, page_store) for page in pages for file in page_files(page, system_id)]
+    return [from_bulk(client, file, page_store) for page in pages for file in page_files(page, system_id)]
 
 
 def _download_data_source(client, data_source_id):
@@ -456,7 +456,7 @@ def download_prefixes(client, prefixes, scope, systems, *, page_store=None):
             continue
         for obj in objects:
             if any(item.path.startswith(prefix + "/") for item in obj for prefix in selected):
-                files.extend(from_bulk(item, page_store) for item in obj)
+                files.extend(from_bulk(client, item, page_store) for item in obj)
     if parameter_directory_requested:
         from .module_parameters import download_parameters
         by_id = {str(item["systemId"]): item for item in systems if item.get("systemId") is not None}

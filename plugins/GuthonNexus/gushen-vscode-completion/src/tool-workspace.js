@@ -162,7 +162,7 @@ function workspaceActions() {
 const WORKSPACE_SOURCE_MODES = [
   { label: 'API', sourceMode: 'api', description: '推荐 · 通过谷神开发平台拉取和上传源码' },
   { label: 'SVN', sourceMode: 'svn', description: '通过授权 SVN 工作副本同步' },
-  { label: 'DATABASE', sourceMode: 'database', description: '使用已配置的数据库来源与 Workcopy' },
+  { label: 'DATABASE', sourceMode: 'database', description: '使用已配置的数据库来源同步源码' },
 ];
 
 async function pickWorkspaceSourceMode(window, allowedModes, currentMode) {

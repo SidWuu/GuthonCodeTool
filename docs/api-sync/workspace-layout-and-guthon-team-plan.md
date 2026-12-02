@@ -11,7 +11,7 @@
 - 单个工作区有 `checkout/`、`context/`、`runtime/`、初始为空的 `docs/`。索引可重建；`context/` 中基线、冲突、回执等是恢复材料，需保留备份。`runtime/` 保存日志、缓存。两者默认由根 `.gitignore` 忽略，不等于可以随意清除。
 - 首次初始化全新 API 工作空间时创建空 `var/rules/` 和 `var/docs/`，前者承载团队谷神开发规范，后者承载共用参考；工作区 docs 保存该工作区文档。guthon-team 更新现有工作空间时按下节选择规则目录：已有 `var/rules/` 使用该目录，没有时继续使用原 `var/docs/`。既有 `var/nexus/`、`var/tools/`、`var/.guthon/` 等共用运行目录继续遵循各自正式契约，并由根忽略规则覆盖；本方案不声称这些目录迁入每个工作区。
 - 平台源码继承、产品源码和只读约束来自对象元数据及真实平台契约，不由工作区分类推断；取消分类身份不取消写入门禁、继承保护或实际业务中的产品/项目概念。
-- 已有空间重跑 setup 保留现有规范根，不自动补建 rules。工具的 `initialize_space` 初始化新 var 的 Git、根规则入口及受管 `.gitignore` 块；保留已有 AGENTS 和块外人工内容，不生成各工作区重复的 `AGENTS.md`、`CODEBUDDY.md`、`.gitignore` 或嵌套 Git。
+- 已有空间重跑 setup 保留现有规范根，不自动补建 rules。工具的 `initialize_space` 初始化新 var 的 Git、根规则入口及受管 `.gitignore` 块；保留已有 AGENTS 和忽略文件中块内外的人工内容，不生成各工作区重复的 `AGENTS.md`、`CODEBUDDY.md`、`.gitignore` 或嵌套 Git。
 
 ## 规范目录选择与旧布局兼容
 
@@ -49,7 +49,7 @@
 - 新 API 目录：工具初始化新 var、根 Git、空 rules/docs、非覆盖式 AGENTS 和受管 ignore；随后安装团队插件时已存在 `rules/`，规范分发至该目录，参考资料保留在 `docs/`。预览规范分发和 Hook 配置，核对人工内容。创建工作区后仅在其目录生成四个子目录，项目 docs 初始为空。
 - 现有工作空间更新团队规范：在写入前检查 `var/rules/`；不存在时沿用 `var/docs/`，必要时只创建 `docs/`。保留原有文件、相对目录及锁记录的更新关系，不要求先创建 `rules/`、迁移规范或更换本地数据目录。
 - 源码接入升级：以下是 API 工具的配置升级边界，不是 guthon-team 在旧 `docs/` 中更新规范的前提。schema 1 和分类 YAML 不自动转换，旧 `configuration-migrate` 命令和向导退役。不原地改写或覆盖旧目录；先保留旧源码、未上传修改、基线、冲突及回执，在新数据目录创建新工作区，确认平台身份、范围后重新从 API 拉取。旧 SVN 修改按原流程处理，API 操作记录不替代 SVN 历史；恢复或交付证据另行核验。
-- 已有根 AGENTS、用户规则、`.gitignore` 块外内容及已有 Hook 配置均须保留；规范冲突和现有 `core.hooksPath` 先报告，不静默覆盖。损坏的受管区块停止并提示人工检查。不得以忽略 Git 为理由删除 context 恢复材料。
+- 已有根 AGENTS、用户规则、`.gitignore` 块内外已有内容及已有 Hook 配置均须保留；规范冲突和现有 `core.hooksPath` 先报告，不静默覆盖。损坏的受管区块停止并提示人工检查。不得以忽略 Git 为理由删除 context 恢复材料。
 
 ## 分阶段实施与验收
 

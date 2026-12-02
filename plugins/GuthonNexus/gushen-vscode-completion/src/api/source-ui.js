@@ -1,3 +1,5 @@
+const { limitedResultLines } = require('../output-logging');
+const { UPLOAD_DONE, receiptLines, sourceSyncLines, uploadResultLines, needsUploadVerification, resultError } = require('./source-results');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const {isInlineInherited,scriptType}=require('../source/virtual-fs');
@@ -243,39 +245,15 @@ function scmResourcePaths(key, changes, project, options) {
   return paths;
 }
 
-function uploadRecoveryLines(recovery) {
-  if(!recovery?.length) return [];
-  return ['','## 先前 PAGE 上传回读',...recovery.map(item=>
-    `- ${item.path} · ${item.stage==='REMOTE_READBACK_VERIFIED'?'已确认保存并更新本地基线':`仍待处理（${item.code}）`} · ${item.operationId}`)];
-}
-
-function sourceSyncLines(key,result) {
-  const state=value=>value===true?'完成':value===false?'未完成':'未返回';
-  const index=result.index || {}, diagnostics=index.diagnostics || [];
-  const lines=[`工作区：${key}`,`总体结果：${state(result.complete)}`,`文件拉取与合并：${state(result.downloadComplete)}`,
-    `索引结果：${state(index.complete)}`,`索引诊断数量：${index.diagnosticCount ?? '未返回'}`,
-    `更新 ${result.updated?.length || 0} 个文件，保留 ${result.preserved?.length || 0} 个文件，冲突 ${result.conflicts?.length || 0} 个文件。`,
-    ...(result.downloadedParameters!==undefined ? [`清单包含 ${result.downloadedParameters} 个模块参数，同步 ${result.downloadedFiles} 个文件。`] : [])];
-  if(result.menuError) lines.push(`菜单更新未完成：${result.menuError.code} · ${result.menuError.message}`);
-  lines.push(...uploadRecoveryLines(result.uploadRecovery));
-  if(result.conflicts?.length) lines.push('','## 文件冲突',...result.conflicts.map(x=>`- ${x.path}：${x.reason}`));
-  if(index.complete===false || index.diagnosticCount) lines.push('','## 索引诊断','部分源码未完成解析，相关检索和分析可能不完整。',
-    ...diagnostics.map(x=>`- ${x.path || '未知文件'}：${x.code || ''} ${x.message || ''}`),
-    ...(index.truncated ? ['- 诊断列表已截断，请检查索引状态。'] : []));
-  lines.push('','本次未执行上传。');return lines;
-}
-const UPLOAD_UNVERIFIED_STAGES=new Set(['UNKNOWN','REMOTE_REQUEST_STARTED','REMOTE_ACKNOWLEDGED','SAVE_REQUEST_STARTED','CHECKOUT_REQUEST_STARTED']);
-function needsUploadVerification(item) {
-  return ['upload','module-upload'].includes(item.kind) && (UPLOAD_UNVERIFIED_STAGES.has(item.stage) || (item.results || []).some(row=>UPLOAD_UNVERIFIED_STAGES.has(row.stage)) || item.kind==='module-upload' && (item.stage==='PREPARED' || (item.results || []).some(row=>row.stage==='PREPARED')));
-}
 async function showReport(vscode,title,lines) {
   const doc=await vscode.workspace.openTextDocument({language:'markdown',content:`# ${title}\n\n${lines.join('\n')}\n`});
   await vscode.window.showTextDocument(doc,{preview:true});
 }
 
 class ApiSourceUI {
-  constructor({vscode, run, onUpdated, onStatus, editorState, onSourceChanged, onWorkspace, onOpenVirtual, onOpenModule, onModuleUpload, indexRecovery, canLoadMenu=()=>true, reviewUpload=selectUploadFiles}) {
+  constructor({vscode, run, getOutput, onUpdated, onStatus, editorState, onSourceChanged, onWorkspace, onOpenVirtual, onOpenModule, onModuleUpload, indexRecovery, canLoadMenu=()=>true, reviewUpload=selectUploadFiles}) {
     this.onStatus=onStatus;
+    this.getOutput=getOutput;
     this.canLoadMenu=canLoadMenu;
     this.vscode=vscode; this.run=run; this.reviewUpload=reviewUpload; this.onUpdated=onUpdated; this.editorState=editorState; this.onSourceChanged=onSourceChanged; this.onWorkspace=onWorkspace; this.onOpenVirtual=onOpenVirtual; this.indexRecovery=indexRecovery;this.onOpenModule=onOpenModule;this.onModuleUpload=onModuleUpload; this.scopeGeneration=0;this.watchers=new Map(); this.workspaces=new Map(); this.controls=new Map();this.scmGenerations=new Map();this.sourceChanges=new Map();
     this.diffProvider=new SourceDiffProvider(vscode,run);
@@ -291,6 +269,11 @@ class ApiSourceUI {
     this.configurationListener=vscode.workspace?.onDidChangeConfiguration?.(event=>{
       if(event.affectsConfiguration('gushenCompletion.procedureTreeLayout')) {this.invalidate();this.refresh();}
     });
+  }
+  showResult(key, title, lines) {
+    const workspace = this.workspaces.get(key);
+    const name = workspace?.displayName || workspace?.name;
+    this.getOutput?.()?.showResult?.(title, [`工作区：${name && name !== key ? `${name} · ${key}` : key}`, ...lines]);
   }
   syncWorkspaces(workspaces) {
     const keys=new Set();
@@ -522,7 +505,11 @@ class ApiSourceUI {
   }
   async showIndexDiagnostics(key) {
     const index=this.indexDiagnostics.get(key);if(!index) return this.vscode.window.showInformationMessage('当前没有本次操作保留的索引诊断，请检查或重建索引');
-    await showReport(this.vscode,'API 索引诊断',sourceSyncLines(key,{index}));
+    await showReport(this.vscode,'API 索引诊断',[
+      `工作区：${key}`, `索引诊断数量：${index.diagnosticCount ?? '未返回'}`, '',
+      ...(index.diagnostics || []).map(item => `- ${item.path || '未知文件'}：${resultError(item)}`),
+      ...(index.truncated ? ['诊断列表已截断，可检查索引状态。'] : []),
+    ]);
   }
   async registerWorkspace(key,checkoutPath) {
     const generation=this.scopeGeneration;
@@ -700,7 +687,7 @@ class ApiSourceUI {
   async diff(key, sourcePath, expectedSourceHash) {
     const value=await this.diffProvider.open(key,sourcePath,{expectedSourceHash});
     if(value.sourceType==='page' && value.view==='readable') {
-      void this.vscode.window.showInformationMessage('PAGE 可读差异忽略原文格式和键顺序。','查看原始源码对比').then(async choice=>{
+      void this.vscode.window.showInformationMessage('PAGE 可读差异只显示有效变更。平台等价默认值可在原始源码中核对。','查看原始源码对比').then(async choice=>{
         if(choice==='查看原始源码对比') await this.diffProvider.open(key,sourcePath,{view:'raw',expectedSourceHash:value.sourceHash,expectedBaseHash:value.baseHash});
       }).catch(error=>this.vscode.window.showErrorMessage(`API 差异：${error.message}`));
     } else if(value.message) {
@@ -811,8 +798,14 @@ class ApiSourceUI {
       catch(error) {results.push({path:p,stage:'未确认或失败',message:error.message});failure=error;break;}
     }
     const done=new Set(results.map(x=>x.path));
-    await showReport(this.vscode,'API 本地还原结果',[...results.map(x=>`- ${JSON.stringify(x.path)}：${x.stage}${x.operationId ? ` · ${x.operationId}` : ''}${x.message ? ` · ${x.message}` : ''}`),
-      ...paths.filter(p=>!done.has(p)).map(p=>`- ${JSON.stringify(p)}：未执行`),'','如结果未确认，请先核对操作历史和本地文件。']);
+    const restored=results.filter(item=>item.stage==='LOCAL_WRITE_VERIFIED').length;
+    const details=results.filter(item=>paths.length===1 || item.stage!=='LOCAL_WRITE_VERIFIED');
+    this.showResult(key,'API 本地还原结果',[
+      `已还原 ${restored} 项 · 待核对或未执行 ${paths.length-restored} 项`,
+      ...limitedResultLines([...details, ...paths.filter(p=>!done.has(p)).map(path=>({path,stage:'未执行'}))],
+        item=>[item.path,item.stage,item.operationId,item.message].filter(Boolean).join(' · ')),
+      failure && '请先核对操作历史和本地文件',
+    ]);
     await this.updateScm(key);this.onUpdated?.();if(failure) throw failure;return results;
   }
   async upload(key, paths, {scmMode,remark=''}={}) {
@@ -894,22 +887,20 @@ class ApiSourceUI {
     catch(error) {requestError=error;}
     finally {this.activeUploads.delete(state.checkoutPath);}
     if(requestError) {
-      await showReport(this.vscode,'API 上传结果',['请求未取得完整回执，请先查看操作历史并核对平台状态，勿直接重试。', '', `错误：${requestError.message}`]);throw requestError;
+      this.showResult(key,'API 上传结果',['待核对 · 请查看操作历史和平台状态，避免重复上传', resultError(requestError)]);
+      throw requestError;
     }
-    const results=result.results || [], completed=new Set(results.map(x=>x.path));
+    const results=result.results || [];
     if(useStaged) {
       const latest=this.stagedFiles(key,state.checkoutPath);
       for(const {path:p,stage} of results) {
-        if(latest && latest.get(p)===staged.get(p) && staged.has(p) && ['REMOTE_READBACK_VERIFIED','UNCHANGED','ALREADY_REMOTE'].includes(stage)) latest.delete(p);
+        if(latest && latest.get(p)===staged.get(p) && staged.has(p) && UPLOAD_DONE.has(stage)) latest.delete(p);
       }
     }
-    const lines=[`工作区：${key}`,`操作编号：${result.operationId || '未返回'}`,`总体状态：${result.stage || '未返回'}`,`完成：${result.complete===true ? '是' : '否'}`,
-      ...(result.remark ? [`上传备注：${JSON.stringify(result.remark)}`]
-        : remark ? ['上传回执未包含备注，备注输入已保留。'] : []),'',
-      ...results.map(x=>`- ${JSON.stringify(x.path)}：${x.stage || '未知'}${x.code ? `（${x.code}）` : ''}${x.message ? `：${x.message}` : ''}${x.sourceNormalized===true && x.stage==='REMOTE_READBACK_VERIFIED' ? '；平台已格式化或补全源码，回读结果已同步到本地源码' : ''}`),
-      ...chosen.filter(p=>!completed.has(p)).map(p=>`- ${JSON.stringify(p)}：未执行`),
-      '', 'REMOTE_READBACK_VERIFIED 表示对应文件已通过平台回读；UNKNOWN 表示结果未知，先查操作历史和平台，不自动重试。', '平台最终提交：未执行。'];
-    await showReport(this.vscode,'API 上传结果',lines);
+    this.showResult(key,'API 上传结果',[
+      ...uploadResultLines(result,chosen),
+      remark && !result.remark && '备注未记录，已保留输入',
+    ]);
     await this.updateScm(key);this.onUpdated?.();return result;
   }
   async history(key) {
@@ -926,8 +917,9 @@ class ApiSourceUI {
     if(!operations.length) return this.vscode.window.showInformationMessage('最近操作中没有需要核对的上传');
     const selected=await this.vscode.window.showQuickPick(operations.map(item=>({label:item.operationId,description:item.stage,detail:(item.paths || []).join('、'),operation:item})),{title:'选择要回读核对的上传'});
     if(!selected) return;
-    const result=await this.run(key,selected.operation.kind==='module-upload'?'module-upload':'verify-upload',{...(selected.operation.kind==='module-upload'?{action:'verify'}:{}),operationId:selected.operation.operationId});
-    await showReport(this.vscode,'上传回读核对',[`操作编号：${result.operationId || selected.operation.operationId}`,`状态：${result.stage || '未知'}`,`完成：${result.complete===true?'是':'否'}`,`重放上传：${result.mutationRetried===false?'否':'未确认'}`,'','```json',JSON.stringify(result.results || [],null,2),'```']);
+    const operation=selected.operation;
+    const result=await this.run(key,operation.kind==='module-upload'?'module-upload':'verify-upload',{...(operation.kind==='module-upload'?{action:'verify'}:{}),operationId:operation.operationId});
+    this.showResult(key,'上传回读核对',uploadResultLines({...result,operationId:result.operationId || operation.operationId},result.paths || operation.paths));
     await this.updateScm(key);this.onUpdated?.();return result;
   }
   async exportChanges(key) {
@@ -936,7 +928,7 @@ class ApiSourceUI {
     if(registered && this.editorState.documents(key,registered).some(item=>item.dirty)) throw new Error('当前项目有未保存输入，请先保存后导出');
     const target=await this.vscode.window.showSaveDialog({title:'导出当前项目的本地修改',filters:{'修改包':['json']}});if(!target) return;
     const result=await this.run(key,'export-changes',{output:target.fsPath});
-    await showReport(this.vscode,'API 修改包导出',[`文件：${result.path}`,`源码数：${result.fileCount}`,`修改包 SHA-256：${result.bundleHash}`,'','本次未上传谷神。']);return result;
+    this.showResult(key,'API 修改包导出结果',[`文件：${result.path}`,`源码数：${result.fileCount}`]);return result;
   }
   async importChanges(key) {
     const state=await this.status(key);const selected=await this.vscode.window.showOpenDialog({title:'选择当前项目修改包',canSelectFiles:true,canSelectFolders:false,canSelectMany:false,filters:{'修改包':['json']}});
@@ -948,8 +940,8 @@ class ApiSourceUI {
     const paths=(preview.changes || []).map(item=>item.path);assertClean(this.vscode,state.checkoutPath,paths);await this.editorState?.flush(key);
     let result;
     try {result=await this.run(key,'import-changes',{input,apply:true,planHash:preview.planHash});}
-    catch(error) {await showReport(this.vscode,'API 修改包导入结果',['未取得完整回执，请查看操作历史并核对本地文件，勿直接重试。','',`错误：${error.message}`]);throw error;}
-    await showReport(this.vscode,'API 修改包导入结果',[`操作编号：${result.operationId || '未返回'}`,`状态：${result.stage || '未知'}`,`本地写入：${result.applied?.length || 0} 个`,'','本次未上传谷神。']);
+    catch(error) {this.showResult(key,'API 修改包导入结果',['待核对 · 请检查操作历史和本地文件',resultError(error)]);throw error;}
+    this.showResult(key,'API 修改包导入结果',[...receiptLines(result),`本地写入：${result.applied?.length || 0} 个`]);
     await this.updateScm(key);this.onUpdated?.();return result;
   }
   async systemMenu(key) {
@@ -994,7 +986,7 @@ class ApiSourceUI {
     const presentation=this.updateScm(key).then(()=>this.onUpdated?.());
     if(waitForPresentation)await presentation;
     else void presentation.catch(error=>this.vscode.window.showWarningMessage(`源码状态刷新失败：${error.message}`));
-    if(showResult) await showReport(this.vscode,'API 源码更新结果',sourceSyncLines(key,result));
+    if(showResult) this.showResult(key,'API 源码更新结果',sourceSyncLines(result));
     return result;
   }
   async createFunction(key,value) {
@@ -1011,8 +1003,8 @@ class ApiSourceUI {
     await this.editorState?.flush(key);
     try {result=await this.run(key,'create-function',{procedureId:String(meta.procedureId),dataSourceId:String(meta.dataSourceId),funId,funName,
       isTran:flags.some(x=>x.id==='isTran'),isReturn:flags.some(x=>x.id==='isReturn'),confirm:true});}
-    catch(error) {await showReport(this.vscode,'创建函数结果',['未取得完整回执，请先查看操作历史并核对平台状态，勿直接重试。','',`错误：${error.message}`]);throw error;}
-    await showReport(this.vscode,'创建函数结果',[`函数：${meta.procedureId}.${funId}`,`操作编号：${result.operationId || '未返回'}`,`平台状态：${result.stage || '未知'}`,'','仅 REMOTE_READBACK_VERIFIED 表示已回读平台对象。']);
+    catch(error) {this.showResult(key,'创建函数结果',['待核对 · 请检查操作历史和平台状态',resultError(error)]);throw error;}
+    this.showResult(key,'创建函数结果',[`函数：${meta.procedureId}.${funId}`,...receiptLines(result)]);
     await this.updateScm(key);this.onUpdated?.();return result;
   }
   async syncDatabase(key,sourcePath) {
@@ -1024,8 +1016,8 @@ class ApiSourceUI {
     assertClean(this.vscode,state.checkoutPath,[sourcePath]);await this.editorState?.flush(key);
     let result;
     try {result=await this.run(key,'sync-database',{path:sourcePath,confirm:true});}
-    catch(error) {await showReport(this.vscode,'结构同步结果',['未取得完整回执，请查看操作历史并核对开发数据库，勿直接重试。','',`错误：${error.message}`]);throw error;}
-    await showReport(this.vscode,'结构同步结果',[`对象：${sourcePath}`,`操作编号：${result.operationId || '未返回'}`,`平台状态：${result.stage || '未知'}`,`数据库独立验证：${result.databaseVerification || '未返回'}`,'','平台确认不代表数据库结构已独立验证。']);
+    catch(error) {this.showResult(key,'结构同步结果',['待核对 · 请检查操作历史和开发数据库',resultError(error)]);throw error;}
+    this.showResult(key,'结构同步结果',[`对象：${sourcePath}`,...receiptLines(result),`数据库独立验证：${result.databaseVerification || '未返回'}`]);
     return result;
   }
   async resolveConflict(key,sourcePath) {
@@ -1093,10 +1085,10 @@ class ApiSourceUI {
       path:sourcePath,choice:choice.choice,expectedHash:inspection.sourceHash,expectedRemoteHash:inspection.remoteHash,
     });
     this.setIndexResult(key,result.index);
-    await showReport(this.vscode,'API 冲突处理结果',[`对象：${sourcePath}`,`本地源码 SHA-256：${result.sourceHash || '未返回'}`,`操作编号：${result.operationId || '未返回'}`,'','此操作未上传谷神。']);
+    this.showResult(key,'API 冲突处理结果',[`对象：${sourcePath}`,...receiptLines(result),'本地冲突已处理']);
     await this.updateScm(key);this.onUpdated?.();return result;
   }
   clear(){this.treeView?.setScope?.(undefined);this.scopeGeneration++;for(const [key,generation] of this.scmGenerations)this.scmGenerations.set(key,generation+1);this.invalidate();this.treeCache.clear();this.treeLoads.clear();this.indexGenerations.clear();this.rootItems=null;for(const {control,refreshTimer} of this.controls.values()) {clearTimeout(refreshTimer);control.dispose();}this.controls.clear();this.sourceChanges.clear();this.stagedChanges.clear();this.scmUploadRequests.clear();this.scmUploadDrafts.clear();this.scmProjects.clear();for(const watcher of this.watchers.values()) watcher.dispose();this.watchers.clear();this.readonlyDocuments.clear();this.indexDiagnostics.clear();this.menuAttempts.clear();this.workspaces.clear();this.sourceNames.clear();this.filters.clear();this.decorationEmitter?.fire();this.refresh();}
   dispose(){if(this.disposed)return;this.disposed=true;this.clear();this.diffProvider.dispose();this.configurationListener?.dispose();this.emitter?.dispose();this.decorationEmitter?.dispose();}
 }
-module.exports={ApiSourceUI,READONLY_SCHEME,assertClean,buildCatalogTree,dirtyDocuments,filePath,identity,isStructuredPage,showReport,sourceLabel,sourceSyncLines,uploadRecoveryLines};
+module.exports={ApiSourceUI,READONLY_SCHEME,assertClean,buildCatalogTree,dirtyDocuments,filePath,identity,isStructuredPage,sourceLabel};

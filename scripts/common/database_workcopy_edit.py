@@ -38,6 +38,19 @@ def _digest(content):
     return hashlib.sha256(content).hexdigest()
 
 
+def _upstream(workspace, row, source):
+    if workspace.get("databaseCheckout"):
+        from common.database_checkout import require
+
+        return require(workspace, row).content
+    return _bytes(source)
+
+
+def _refresh_checkout(workspace, row, target, content):
+    if workspace.get("databaseCheckout"):
+        hub.refresh_database_checkout_object(workspace, row, target, content)
+
+
 def _page(text, source_id, **parse_options):
     value = json.loads(text, **parse_options)
     double_encoded = isinstance(value, str)
@@ -187,7 +200,7 @@ def _revert_workcopy(workspace, row, source_path, source, target, action, review
         raise ValueError("同步镜像已变化或不可用，请重新核对")
     if not target.is_file():
         raise ValueError("工作副本已不存在，请刷新源代码管理")
-    mirror, current = _bytes(source), _bytes(target)
+    mirror, current = _upstream(workspace, row, source), _bytes(target)
     if row["source_table"] == "page":
         _page(decode_source(mirror)[0], row["source_id"])
     if same_workcopy_source(row, mirror, current):
@@ -199,7 +212,7 @@ def _revert_workcopy(workspace, row, source_path, source, target, action, review
               "sourcePath": source_path, "reviewId": reviewed}
     if action == "revert-preview":
         return result
-    if review_id != reviewed or _bytes(source) != mirror or _bytes(target) != current:
+    if review_id != reviewed or _upstream(workspace, row, source) != mirror or _bytes(target) != current:
         raise ValueError("同步镜像或工作副本已变化，请重新审阅后退回")
     atomic_bytes(target, mirror)
     if _bytes(target) != mirror:
@@ -211,6 +224,7 @@ def _revert_workcopy(workspace, row, source_path, source, target, action, review
     warning = record_cli_file_versions(workspace, row["source_id"], target, {target: mirror_hash})
     if warning:
         result["receiptWarning"] = "\n".join(filter(None, (result.get("receiptWarning"), warning)))
+    _refresh_checkout(workspace, row, target, mirror)
     return {**result, "restored": True, "sourceHash": mirror_hash}
 
 
@@ -221,16 +235,21 @@ def _merge_workcopy(workspace, row, source_path, source, target, action, payload
         indexed = conn.execute("SELECT * FROM gusen_source_record WHERE record_id=?", (row["record_id"],)).fetchone()
     if indexed != row or not row["version_mac"] or not source.is_file() or not target.is_file():
         raise ValueError("同步镜像或工作副本已变化，请重新打开比较")
-    mirror, current = _bytes(source), _bytes(target)
+    mirror, current = _upstream(workspace, row, source), _bytes(target)
     mirror_hash, current_hash = _digest(mirror), _digest(current)
     resolution = payload.get("resolution")
     if resolution not in ("auto", "manual", "mirror"):
         raise ValueError("请选择自动合并、保留本地内容或采用同步镜像内容")
+    is_page = row["source_table"] == "page"
+    if workspace.get("databaseCheckout") and not is_page and resolution != "mirror":
+        from common.database_checkout import procedure_is_writable
+
+        if not procedure_is_writable(workspace, row, source, mirror):
+            raise ValueError("继承过程函数或来源不明的过程函数只读，请采用同步基线")
     if (payload.get("expectedMirrorHash", mirror_hash) != mirror_hash
             or payload.get("expectedSourceHash", current_hash) != current_hash):
         raise ValueError("同步镜像或工作副本已变化，请重新比较后合并")
     ancestor, base = workcopy_baseline(workspace, row, source_path, current_hash, match_candidate=False)
-    is_page = row["source_table"] == "page"
     source_id = row["source_id"]
     local, file_format = decode_source(current)
     remote = decode_source(mirror)[0]
@@ -279,7 +298,7 @@ def _merge_workcopy(workspace, row, source_path, source, target, action, payload
         if resolution == "auto":
             result.update(baseContent=local, content=merged)
         return result
-    if payload.get("reviewId") != review_id or _bytes(source) != mirror or _bytes(target) != current:
+    if payload.get("reviewId") != review_id or _upstream(workspace, row, source) != mirror or _bytes(target) != current:
         raise ValueError("同步镜像或工作副本已变化，请重新审阅后合并")
     result = {"state": "MERGED"}
     if candidate != current:
@@ -295,6 +314,7 @@ def _merge_workcopy(workspace, row, source_path, source, target, action, payload
         warning = record_cli_file_versions(workspace, source_id, target, {target: candidate_hash})
         if warning:
             result["receiptWarning"] = "\n".join(filter(None, (result.get("receiptWarning"), warning)))
+        _refresh_checkout(workspace, row, target, candidate)
     return result
 
 
@@ -306,6 +326,7 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
     if (type(record_id) is not int or record_id <= 0 or not isinstance(source_id, str) or not source_id
             or not isinstance(source_path, str) or not source_path):
         raise ValueError("需要明确的 DATABASE 源码身份")
+    checkout = workspace.get("databaseCheckout")
     readonly_root = workspace["readonlyDir"].resolve()
     with hub.index_connection(workspace, action="workcopy-editor-target") as conn:
         row = conn.execute("""SELECT * FROM gusen_source_record WHERE scope_id=? AND provider='database'
@@ -339,6 +360,11 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
         workcopy_root = workspace["workcopyDir"].resolve()
         target = workcopy_root / source.relative_to(readonly_root)
         if action == "create":
+            if checkout:
+                if not is_page or not target.is_file() or payload.get("baselineSourceHash") != _digest(_bytes(target)):
+                    raise ValueError("请重新读取 checkout 中的 PAGE")
+                return {"action": "EXISTS", "workspaceKey": workspace["workspaceKey"], "sourceId": source_id,
+                        "sourcePath": source_path, "workcopyPath": str(target), "writeArtifacts": []}
             if (not is_page or source != indexed or readonly_root != workspace["readonlyDir"]
                     or workcopy_root != workspace["workcopyDir"]):
                 raise ValueError("仅支持从登记目录下的普通 Readonly PAGE 创建 Workcopy")
@@ -355,10 +381,18 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
     reviewing_publish = action in {"publish-preview", "publish-confirm"}
     reverting = action in {"revert-preview", "revert-confirm"}
     merging = action in {"merge-preview", "merge-confirm"}
-    lock_version = saving or reviewing_publish or reverting or action == "merge-confirm"
+    reapplying = action in {"reapply-preview", "reapply-confirm"}
+    lock_version = saving or reviewing_publish or reverting or action == "merge-confirm" or checkout
     source_lock = hub.file_lock(workspace["contextDir"] / ".source-write.lock") if lock_version else nullcontext()
     copy_lock = hub.file_lock(workspace["contextDir"] / ".workcopy.lock") if lock_version else nullcontext()
     with source_lock, copy_lock:
+        if checkout:
+            with hub.index_connection(workspace, action="database-checkout-target") as conn:
+                latest = conn.execute("SELECT * FROM gusen_source_record WHERE record_id=?", (row["record_id"],)).fetchone()
+            if latest != row:
+                raise ValueError("DATABASE 源码已更新，请重新打开")
+            if not target.is_file():
+                raise ValueError("checkout 文件缺失，请检查工作区")
         if target.resolve() != target:
             raise ValueError("工作副本路径包含符号链接")
         if reverting:
@@ -369,12 +403,42 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
             if indexed != source:
                 raise ValueError("同步镜像路径包含符号链接")
             return _merge_workcopy(workspace, row, source_path, source, target, action, payload)
+        if reapplying:
+            if not checkout:
+                raise ValueError("重新应用上传差异仅适用于 DATABASE checkout")
+            from common.database_checkout import reapply, require
+
+            current = _bytes(target)
+            baseline = require(workspace, row)
+            if baseline.ancestor is not None:
+                raise ValueError("请先处理该源码的同步冲突")
+            candidate = reapply(workspace, row, current, payload.get("operationId"), payload.get("paths"))
+            if candidate is None:
+                return {"state": "CONFLICT"}
+            if same_workcopy_source(row, current, candidate):
+                return {"state": "CLEAN", "sourceHash": _digest(current)}
+            if len(candidate) > page_editor.MAX_PAGE_BYTES:
+                raise ValueError("重新应用的 PAGE 超过 4 MB 上限")
+            review_id = _digest(json.dumps(
+                [workspace["workspaceBinding"], source_path, row["version_mac"], payload["operationId"],
+                 payload["paths"], _digest(current), _digest(candidate)], sort_keys=True,
+            ).encode())
+            if action == "reapply-preview":
+                return {"state": "READY", "reviewId": review_id, "sourceHash": _digest(current),
+                        "baseContent": decode_source(current)[0], "content": decode_source(candidate)[0]}
+            if review_id != payload.get("reviewId") or current != _bytes(target):
+                raise ValueError("源码或重新应用候选已变化，请重新审阅")
+            atomic_bytes(target, candidate)
+            warning = record_cli_file_versions(workspace, source_id, target, {target: _digest(candidate)})
+            _refresh_checkout(workspace, row, target, candidate)
+            return {"state": "APPLIED", "sourceHash": _digest(candidate), "path": str(target),
+                    **({"receiptWarning": warning} if warning else {})}
         existing = target.is_file()
         if target.exists() and not existing:
             raise ValueError("工作副本目标不是文件")
         disk_content = _bytes(target if existing else source)
         current = disk_content
-        if existing and source.is_file():
+        if existing and source.is_file() and not checkout:
             _revision, original = workcopy_baseline(workspace, row, source_path, _digest(current), match_candidate=False)
             if original is not None and same_workcopy_source(row, current, original):
                 mirror = _bytes(source)
@@ -383,12 +447,19 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                     current = mirror
         source_hash = _digest(current)
         text, file_format = decode_source(current)
+        editable = True
+        if checkout and not is_page:
+            from common.database_checkout import procedure_is_writable
+
+            editable = procedure_is_writable(workspace, row, source, _upstream(workspace, row, source))
         result = {"workspaceKey": workspace["workspaceKey"], "sourcePath": source_path,
-                  "sourceId": source_id, "sourceHash": source_hash, "editable": True,
+                  "sourceId": source_id, "sourceHash": source_hash, "editable": editable,
                   "workcopy": existing, "workcopyPath": str(target), "language": "json" if is_page else "guthon-gss"}
         if (editing or action == "publish-confirm") and payload.get("sourceHash") != source_hash:
             raise ValueError("源码已发生变化，请保留修改并重新打开后比较")
         if reviewing_publish:
+            if row["status"] == "OUT_OF_SCOPE":
+                raise ValueError("该源码已移出谷神同步范围")
             if (not existing or not row["source_alias_id"]
                     or (is_page and not row["system_id"])
                     or (not is_page and (not row["data_source_id"] or not row["fun_id"]))):
@@ -401,7 +472,7 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                     latest = conn.execute("SELECT * FROM gusen_source_record WHERE record_id=?", (row["record_id"],)).fetchone()
                 if latest is None or dict(latest) != dict(row):
                     raise ValueError("同步镜像已发生变化，请重新审阅")
-                original = _bytes(source)
+                original = _upstream(workspace, row, source)
                 baseline = {
                     "identity": source_identity(workspace, row),
                     "sourceVersion": row["version_mac"], "sourceHash": _digest(original),
@@ -436,6 +507,8 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                 if max(len(value.encode("utf-8")) for value in (baseline_text, text)) > page_editor.MAX_PAGE_BYTES:
                     raise ValueError("PAGE 超出上传大小限制")
             else:
+                if not editable:
+                    raise ValueError("继承过程函数或来源不明的过程函数不能上传")
                 if comparable_script(baseline_text) == comparable_script(text):
                     raise ValueError("没有正文变更可供上传审阅")
                 if (project_inheritance(baseline_text, None)["status"] != "INACTIVE"
@@ -475,10 +548,13 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                         raise ValueError("合并候选超过源码上传大小限制")
                     else:
                         merge.update(state="READY", content=merged)
+            empty_base = (checkout and not is_page and row["status"] == "EMPTY_CONTENT" and original == b""
+                          and row["version_mac"] and row["version_mac"] == baseline["sourceVersion"])
             return {**result, "reviewId": review_id, "databaseIdentity": identity,
                     "workspaceBinding": binding, "pageOrigins": origins,
                     "uploadOrigin": workspace["sourceUpload"]["origin"], "databaseBaseVersion": baseline["sourceVersion"],
                     "baseContent": baseline_text, "content": text, "compareMirror": compare_mirror,
+                    **({"emptyBaseVersion": row["version_mac"]} if empty_base else {}),
                     **({"merge": merge} if merge else {}),
                     **({"pageType": page_type} if is_page else {})}
         if is_page:
@@ -493,7 +569,7 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
             if not is_page or payload.get("publicationDiff") is True:
                 use_edit_baseline = existing and payload.get("compareMirror") is not True
                 baseline, original = workcopy_baseline(workspace, row, source_path, source_hash) if use_edit_baseline else (None, None)
-                before = original if baseline else (_bytes(source) if source.is_file() else None)
+                before = original if baseline else (_upstream(workspace, row, source) if source.is_file() else None)
                 original = decode_source(before)[0] if before is not None else None
                 changed = before is not None and before != current
                 format_page = is_page and payload.get("pageSnapshots") is not True
@@ -512,7 +588,7 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                 raise ValueError("PAGE 已变化，请重新打开后比较")
             from common.database_page_fields import field_batches
 
-            base = _bytes(source)
+            base = _upstream(workspace, row, source)
             _base_text, base_data, _wrapped = _page(decode_source(base)[0], source_id)
             base_hash = _digest(base)
             if "fieldBatchPointer" in payload:
@@ -557,7 +633,7 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
             projection = project_inheritance(fragment, product)
             if not projection["materializable"] or project_inheritance(product, None)["status"] != "INACTIVE":
                 raise ValueError("产品来源或继承控制流不能安全展开")
-            _, mirror, _ = _page(decode_source(_bytes(source))[0], source_id)
+            _, mirror, _ = _page(decode_source(_upstream(workspace, row, source))[0], source_id)
             original_pointer = baseline_pointer(mirror, data, pointer)
             if original_pointer is None or inherited_page_script(mirror, original_pointer)[1] != product:
                 raise ValueError("同步基线的产品层与 Workcopy 不一致，请先比较来源")
@@ -582,7 +658,7 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                 result["lineChanges"] = []
                 if existing:
                     try:
-                        original = _bytes(source)
+                        original = _upstream(workspace, row, source)
                         if original != current:
                             baseline = decode_source(original)[0]
                             if is_page:
@@ -604,7 +680,7 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
             return {**result, "content": content}
 
         if not result["editable"]:
-            raise ValueError("继承脚本只读")
+            raise ValueError("继承脚本只读" if is_page else "继承过程函数或来源不明的过程函数只读")
         if design:
             candidate = page_editor.apply_operations(projected, payload.get("operations"))
         else:
@@ -619,6 +695,8 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
         if is_page:
             _page(candidate, source_id)
             candidate = json.dumps(candidate, ensure_ascii=False) if wrapped else candidate
+        elif checkout and project_inheritance(candidate, None)["status"] != "INACTIVE":
+            raise ValueError("过程函数不能通过本地编辑更改继承关系")
         encoded = encode_source_exact(candidate, file_format)
         if len(encoded) > page_editor.MAX_PAGE_BYTES:
             raise ValueError("保存结果超过源码编辑器的 4 MB 上限")
@@ -629,6 +707,17 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
             raise ValueError("保存内容与 Workcopy 预览哈希不一致")
         if candidate_hash == source_hash:
             return result
+        if checkout:
+            if _bytes(target) != disk_content:
+                raise ValueError("保存前源码发生变化，请重新核对")
+            atomic_bytes(target, encoded)
+            if _bytes(target) != encoded:
+                raise ValueError("checkout 保存回读与候选不一致")
+            warning = record_cli_file_versions(workspace, source_id, target, {target: candidate_hash}) if record_cli_save else None
+            _refresh_checkout(workspace, row, target, encoded)
+            return {**result, "sourceHash": candidate_hash, "path": str(target),
+                    **({"receiptWarning": warning} if warning else {}),
+                    **({"writeArtifacts": []} if include_write_artifacts else {})}
         metadata = {**dict(row), "workspaceKey": workspace["workspaceKey"]}
         folder = target.parent
         archive = folder / hub.WORK_COPY_META_FILE

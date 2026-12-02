@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -2229,7 +2229,8 @@ def _included(layer_cfg, row):
     return any((row["source_alias_id"] or "").startswith(prefix) for prefix in prefixes)
 
 
-def upsert_source(conn, row, layer, scope_id, project_id, layer_cfg, system_scope, force=False, workspace=None, *, preserve_record_id=False):
+def upsert_source(conn, row, layer, scope_id, project_id, layer_cfg, system_scope, force=False, workspace=None, *,
+                  preserve_record_id=False, publication=None):
     change_key = _change_key(row)
     source_alias_id = _source_alias_id(row)
     existing = conn.execute(
@@ -2243,19 +2244,23 @@ def upsert_source(conn, row, layer, scope_id, project_id, layer_cfg, system_scop
     procedure = row["source_table"] != PAGE_SOURCE_TYPE
     if procedure:
         _require_physical_procedure_directory(desired_path.parent.parent)
-    if existing and existing["change_key"] == change_key and not force:
+    if existing and existing["change_key"] == change_key and existing["status"] != "OUT_OF_SCOPE" and not force:
         indexed_path = ROOT / existing["local_path"] if existing["local_path"] else None
-        if indexed_path.resolve() == desired_path.resolve() and desired_path.exists() and all(
+        if indexed_path is not None and indexed_path.resolve() == desired_path.resolve() and desired_path.exists() and all(
             path.is_file() for path in _source_output_paths(row, desired_path)
         ):
             if procedure:
                 _ensure_shared_procedure_aliases(desired_path.parent.parent, row, system_scope)
             return False
-    if workspace and workspace["sourceMode"] == "database" and existing and existing["local_path"]:
+    checkout = workspace and workspace.get("databaseCheckout")
+    if workspace and workspace["sourceMode"] == "database" and existing and existing["local_path"] and not checkout:
         from common.database_source_publish import capture_clean_workcopy
 
         capture_clean_workcopy(workspace, existing, ROOT / existing["local_path"])
-    local_path, status, scripts = write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, change_key, workspace)
+    local_path, status, scripts, indexed_hash = write_source(
+        row, layer, scope_id, project_id, layer_cfg, system_scope, change_key, workspace,
+        previous=existing, publication=publication,
+    )
     if procedure:
         _ensure_shared_procedure_aliases(local_path.parent.parent, row, system_scope)
     if existing and existing["local_path"]:
@@ -2281,7 +2286,7 @@ def upsert_source(conn, row, layer, scope_id, project_id, layer_cfg, system_scop
         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
-            existing["record_id"] if preserve_record_id and existing else None,
+            existing["record_id"] if (preserve_record_id or checkout) and existing else None,
             layer,
             scope_id,
             project_id,
@@ -2313,10 +2318,17 @@ def upsert_source(conn, row, layer, scope_id, project_id, layer_cfg, system_scop
     ).fetchone()
     if source_record is None:
         raise ValueError(f"Database source record was not inserted: {identity}")
+    if indexed_hash:
+        row = {**row, "source_hash": indexed_hash}
+    _index_database_details(conn, source_record["record_id"], row, local_path, scripts, layer, scope_id, project_id)
+    return True
+
+
+def _index_database_details(conn, record_id, row, local_path, scripts, layer, scope_id, project_id):
     detail_scripts, page_data = _database_index_payload(row, local_path, scripts)
     detail_index = source_facts.index_source_details(
         conn,
-        int(source_record["record_id"]),
+        int(record_id),
         row,
         detail_scripts,
         page_data=page_data,
@@ -2336,14 +2348,42 @@ def upsert_source(conn, row, layer, scope_id, project_id, layer_cfg, system_scop
             json_path=script.get("json_path"),
             source_fragment_id=detail_index["fragments"].get(script.get("json_path") or ""),
         )
-    return True
+
+
+def refresh_database_checkout_object(workspace, row, target, content):
+    """Rebuild the derived details from a saved canonical checkout object."""
+    index_uri = workspace["indexPath"].as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(index_uri, uri=True, timeout=INDEX_BUSY_TIMEOUT_MS / 1000)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA recursive_triggers=ON")
+        record_id = row["record_id"]
+        indexed = conn.execute("SELECT * FROM gusen_source_record WHERE record_id=?", (record_id,)).fetchone()
+        if indexed != row or target.read_bytes() != content:
+            raise ValueError("源码已保存，但索引刷新前版本已变化，请重新核对")
+        source_hash = hashlib.sha256(content).hexdigest()
+        procedure = row["source_table"] == PROCEDURE_SOURCE_TYPE
+        if procedure and conn.execute(
+            """SELECT 1 FROM source_body_content
+               WHERE source_record_id=? AND json_pointer='' AND source_hash=?""", (record_id, source_hash)
+        ).fetchone():
+            return source_hash
+        identity = tuple(row[key] for key in ("source_layer", "scope_id", "project_id", "source_table", "source_id", "fun_id"))
+        _delete_call_index(conn, identity)
+        scripts = []
+        if procedure:
+            scripts.append(("procedure_script", target, decode_source(content)[0]))
+        _index_database_details(conn, record_id, {**dict(row), "source_hash": source_hash}, target.parent, scripts, *identity[:3])
+        if target.read_bytes() != content:
+            raise ValueError("源码在索引刷新期间变化，请重新核对")
+        conn.commit()
+        return source_hash
 
 
 def remove_source_path(path: Path, workspace=None):
     root = (workspace or current_workspace())["readonlyDir"].resolve()
     target = path.resolve()
     if target == root or root not in target.parents:
-        raise ValueError(f"Refusing to remove path outside readonly source: {path}")
+        raise ValueError(f"Refusing to remove path outside the registered source root: {path}")
     prepare_path(target)
     if target.exists():
         shutil.rmtree(target)
@@ -2378,6 +2418,19 @@ def reconcile_deleted_pages(conn, layer, scope_id, project_id, current_page_ids,
 
 
 def _remove_indexed_database_source(conn, identity, target, workspace):
+    if target is not None and workspace and workspace.get("databaseCheckout"):
+        from common.database_checkout import read
+        from common.database_source_publish import same_workcopy_source
+
+        row = conn.execute(
+            """SELECT * FROM gusen_source_record WHERE source_layer=? AND scope_id=? AND project_id=?
+               AND source_table=? AND source_id=? AND fun_id=?""", identity,
+        ).fetchone()
+        file = target / ("raw.json" if identity[3] == PAGE_SOURCE_TYPE else "source.vm")
+        baseline = read(workspace, row)
+        if file.is_file() and (baseline is None or not same_workcopy_source(row, file.read_bytes(), baseline.content)):
+            conn.execute("UPDATE gusen_source_record SET status='OUT_OF_SCOPE' WHERE record_id=?", (row["record_id"],))
+            return
     if target is not None:
         remove_source_path(target, workspace)
     _delete_call_index(conn, identity)
@@ -2435,13 +2488,45 @@ def source_base(row, layer, scope_id, project_id, layer_cfg, system_scope, works
         return root / "procedure" / path_part(row["source_alias_id"]) / path_part(row["fun_id"])
 
 
-def write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, change_key, workspace=None):
+def write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, change_key, workspace=None, *,
+                 previous=None, publication=None):
+    from common.source_store import record_checkout_versions
+
     base = source_base(row, layer, scope_id, project_id, layer_cfg, system_scope, workspace)
+    content = _resolve_inherited_script(row.get("source_content") or "", row.get("product_source_content") or "")
+    incoming = content.encode("utf-8")
+    working = incoming
+    retained = None
+    canonical = None
+    if workspace and workspace.get("databaseCheckout"):
+        from common.database_checkout import reconcile
+        from common.database_sync_receipts import file_stamp, saved_version
+
+        filename = "raw.json" if row["source_table"] == PAGE_SOURCE_TYPE else "source.vm"
+        old_base = (ROOT / previous["local_path"]).resolve() if previous and previous["local_path"] else base
+        if (base.resolve() != base or not old_base.is_relative_to(workspace["checkoutPath"])
+                or old_base != base and base.exists()):
+            raise ValueError("DATABASE 同步目标路径与已登记对象冲突")
+        old_file = old_base / filename
+        canonical = base / filename
+        if old_file.resolve() != old_file:
+            raise ValueError("DATABASE 源码路径包含链接")
+        stamp = file_stamp(old_file.lstat()) if old_file.is_file() else None
+        local = old_file.read_bytes() if stamp else None
+        working = reconcile(workspace, {**row, "source_alias_id": _source_alias_id(row)}, previous,
+                            local, incoming, *(publication or ()))
+        if local is not None:
+            if old_file.read_bytes() != local or file_stamp(old_file.lstat()) != stamp:
+                raise ValueError("同步时本地源码已变化，请重新更新")
+            if working != incoming:
+                digest = hashlib.sha256(local).hexdigest()
+                if not saved_version(workspace, old_file, stamp, digest, row["source_id"]):
+                    retained = (str(old_file), stamp, digest)
+        content = decode_source(working)[0]
     prepare_path(base)
     if base.exists():
         shutil.rmtree(base)
     base.mkdir(parents=True, exist_ok=True)
-    content = _resolve_inherited_script(row.get("source_content") or "", row.get("product_source_content") or "")
     status = "OK" if content else "EMPTY_CONTENT"
     meta = {
         key: _str(value)
@@ -2449,6 +2534,8 @@ def write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, chan
         if key not in ("source_content", "product_source_content", "model_path")
     }
     meta.update({"change_key": change_key, "status": status})
+    if workspace and workspace.get("databaseCheckout"):
+        meta["workspaceKey"] = workspace["workspaceKey"]
     if row["source_table"] == PROCEDURE_SOURCE_TYPE:
         from common.inheritance import project as project_inheritance
 
@@ -2460,18 +2547,25 @@ def write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, chan
             script_path.parent.mkdir(exist_ok=True)
             script_path.write_text("", encoding="utf-8")
             (base / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-            record_generated_files([base / "meta.json", script_path])
-            return base, status, [("compScript", script_path, "")]
-        (base / "raw.json").write_text(content, encoding="utf-8")
+            outputs = [base / "meta.json", script_path]
+            record_generated_files(outputs)
+            record_checkout_versions(outputs)
+            return base, status, [("compScript", script_path, "")], ""
+        (base / "raw.json").write_bytes(working)
         scripts = parse_page_scripts(base, content, metadata=meta)
     else:
         script_path = base / "source.vm"
-        script_path.write_text(content, encoding="utf-8")
-        meta["source_content_hash"] = hashlib.sha256(script_path.read_bytes()).hexdigest()
+        script_path.write_bytes(working)
+        meta["source_content_hash"] = hashlib.sha256(incoming).hexdigest()
         scripts = [("procedure_script", script_path, content)]
     (base / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     record_generated_files([base / "meta.json", *_source_output_paths(row, base)])
-    return base, status, scripts
+    outputs = [base / "meta.json", *(path for _, path, _ in scripts)]
+    if row["source_table"] == PAGE_SOURCE_TYPE:
+        outputs.append(base / "raw.json")
+    record_checkout_versions(outputs, canonical=canonical, retained=retained)
+    indexed_hash = hashlib.sha256(working).hexdigest() if canonical is not None and row["source_table"] == PROCEDURE_SOURCE_TYPE else ""
+    return base, status, scripts, indexed_hash
 
 
 def _database_index_payload(row, local_path, scripts):
@@ -3038,6 +3132,7 @@ def pull_source_to_work_copy(payload: dict):
         raise SystemExit("pull force must be a boolean")
     if force and payload.get("confirmation") != workspace["workspaceKey"]:
         raise SystemExit("pull force requires confirmation equal to the exact workspaceKey")
+    checkout = workspace.get("databaseCheckout")
     pull_diff_check = rules.get("pull_diff_check", True) and not force
     with index_connection(workspace, action="workcopy-pull", readonly=False) as conn:
         sql, params = single_source_sql(cfg["source_tables"], payload["sourceType"], payload, rules)
@@ -3065,7 +3160,8 @@ def pull_source_to_work_copy(payload: dict):
                 return {
                     "ok": False, "errorCode": "SOURCE_NOT_FOUND", "workspaceKey": workspace["workspaceKey"],
                     "changed": False, "pulled": 0, "cacheAvailable": True,
-                    "message": "远程源码未找到；本地缓存存在，未修改 Workcopy。需要缓存时显式执行 create-workcopy。",
+                    "message": ("远程源码未找到；可在 checkout 中查看本地源码。" if checkout else
+                                "远程源码未找到；本地缓存存在，未修改 Workcopy。需要缓存时显式执行 create-workcopy。"),
                     "source": {key: _str(found[key]) if key in found.keys() else "" for key in ("source_table", "source_id", "source_alias_id", "fun_id", "source_name")},
                 }
             allowed = ", ".join(rules.get("allow_unchecked_check_out_user_ids") or []) or "none"
@@ -3099,7 +3195,24 @@ def pull_source_to_work_copy(payload: dict):
                     workspace=workspace,
                 ) or changed
         for candidate in rows:
-            work_results.append(create_work_copy_from_row(conn, cfg, candidate, workspace, diff_check=pull_diff_check))
+            if checkout:
+                from common.database_checkout import read
+                from common.database_source_publish import same_workcopy_source
+
+                folder = source_base(candidate, layer, scope_id, project_id, layer_cfg, system_scope, workspace)
+                filename = "raw.json" if candidate["source_table"] == PAGE_SOURCE_TYPE else "source.vm"
+                baseline = read(workspace, candidate)
+                local_changed = baseline is not None and not same_workcopy_source(
+                    {**candidate, "source_alias_id": _source_alias_id(candidate)},
+                    (folder / filename).read_bytes(), baseline.content,
+                )
+                state = "CONFLICT" if baseline and baseline.ancestor is not None else (
+                    "EDITED" if local_changed else "CLEAN"
+                )
+                work_results.append({"path": str(folder), "state": state, "action": "CHECKOUT",
+                                     "localChanged": local_changed})
+            else:
+                work_results.append(create_work_copy_from_row(conn, cfg, candidate, workspace, diff_check=pull_diff_check))
         conn.commit()
         try:
             work_copy_path = os.path.commonpath([result["path"] for result in work_results])
@@ -3110,7 +3223,10 @@ def pull_source_to_work_copy(payload: dict):
             "ok": True,
             "workspaceKey": workspace["workspaceKey"],
             "changed": changed,
-            "message": "拉取成功, 已覆盖 readonly/workcopy" if not pull_diff_check else "拉取成功, 已保留本地修改" if local_changed else "拉取成功" if changed else "拉取成功, 无变更",
+            "message": "checkout 源码已核对" if checkout else (
+                "拉取成功, 已覆盖 readonly/workcopy" if not pull_diff_check else "拉取成功, 已保留本地修改"
+                if local_changed else "拉取成功" if changed else "拉取成功, 无变更"
+            ),
             "workCopyPath": work_copy_path,
             "workCopyStatus": work_results[0]["state"] if len(work_results) == 1 else "MULTIPLE",
             "workCopyAction": work_results[0]["action"] if len(work_results) == 1 else "MULTIPLE",

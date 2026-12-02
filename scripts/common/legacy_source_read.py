@@ -146,7 +146,7 @@ def local_changes(workspace, *, include_records=False):
 
     readonly = workspace["readonlyDir"].resolve()
     workcopy = workspace["workcopyDir"].resolve()
-    if not workcopy.is_dir():
+    if not workcopy.is_dir() or not workspace["indexPath"].is_file():
         return {"items": []}
     items = []
     with hub.index_connection(workspace, action="workcopy-changes") as conn:
@@ -161,6 +161,24 @@ def local_changes(workspace, *, include_records=False):
             relative = source.relative_to(readonly).as_posix()
             target = workcopy / relative
             if not target.is_file() or target.resolve() != target or source.resolve() != source or not source.is_file():
+                continue
+            if workspace.get("databaseCheckout"):
+                from common.database_checkout import read
+
+                baseline = read(workspace, row)
+                current = target.read_bytes()
+                if baseline is not None and same_workcopy_source(row, baseline.content, current):
+                    continue
+                item = _record(workspace, row) if include_records else {
+                    "sourceType": row["source_table"], "sourcePath": relative,
+                }
+                if item:
+                    trusted = baseline is not None and baseline.version == row["version_mac"]
+                    item.update(trustedBaseline=trusted, needsMerge=trusted and baseline.ancestor is not None,
+                                needsReview=not trusted or row["status"] == "OUT_OF_SCOPE")
+                    if include_records:
+                        item["sourceHash"] = _digest(current)
+                    items.append(item)
                 continue
             try:
                 latest, current = _bytes(source), _bytes(target)
@@ -280,7 +298,7 @@ def read(workspace, record_id, *, limit=24000, pointer="", fragments=False, expo
         if type(record_id) is not int or record_id <= 0:
             raise ValueError("Invalid source record identity")
         row = conn.execute(
-            """SELECT source_table, source_id, fun_id, local_path FROM gusen_source_record
+            """SELECT * FROM gusen_source_record
                WHERE scope_id=? AND provider=? AND record_id=?""",
             (workspace["scopeId"], workspace["sourceMode"], record_id),
         ).fetchone()
@@ -310,10 +328,16 @@ def read(workspace, record_id, *, limit=24000, pointer="", fragments=False, expo
         if fragments:
             modified = set()
             diagnostic = ""
-            if baseline != target:
+            checkout = workspace.get("databaseCheckout")
+            if checkout or baseline != target:
                 try:
-                    with baseline.open("rb") as source:
-                        original = source.read(2 * 1024 * 1024 + 1)
+                    if checkout:
+                        from common.database_checkout import require
+
+                        original = require(workspace, row).content
+                    else:
+                        with baseline.open("rb") as source:
+                            original = source.read(2 * 1024 * 1024 + 1)
                     if len(original) > 2 * 1024 * 1024:
                         raise ValueError("超过本地源码预览上限")
                     if raw != original:
@@ -388,7 +412,7 @@ def search(workspace, keyword, *, limit=80, source_type=""):
             ORDER BY s.record_id LIMIT :limit)
             SELECT {RECORD_COLUMNS}, pointer, workcopy_path, workcopy_hash, {excerpt} FROM hits""",
             {**params, "project": workspace["projectId"]}).fetchall() if conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE name='database_direct_edit_body'").fetchone() else []
+            "SELECT 1 FROM sqlite_master WHERE name='database_direct_edit_body'").fetchone() and not workspace.get("databaseCheckout") else []
         derived = conn.execute(f"""WITH hits AS (
             SELECT {exports.OBJECT_COLUMNS}, body, instr(lower(body),lower(:keyword)) AS position
             FROM database_source_export WHERE (:source_type='' OR source_type=:source_type)

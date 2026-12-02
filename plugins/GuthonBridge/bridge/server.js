@@ -50,7 +50,8 @@ const bridgeCode = fs.readFileSync(__filename,"utf8")
   .replace(/^const TOOL_CLIENT_MODULE = .*;$/m, 'const TOOL_CLIENT_MODULE = "tool-process-client";');
 const toolClientFile = require.resolve(TOOL_CLIENT_MODULE);
 const libraryHashes = [require.resolve('./page-context'), require.resolve('./browser-updates'), require.resolve('./native-metadata'), require.resolve('./native-step-registry'), require.resolve('./native-source-plan'),
-  require.resolve('./database-publication'), require.resolve('./database-source-publish'), pageDefaultsFile, rootModule, toolClientFile, path.join(path.dirname(toolClientFile), 'workspace-scheduler.js'),
+  require.resolve('./database-publication'), require.resolve('./database-source-publish'), require.resolve('./database-page-comparison'),
+  pageDefaultsFile, rootModule, toolClientFile, path.join(path.dirname(toolClientFile), 'workspace-scheduler.js'),
   path.join(path.dirname(toolClientFile), '../data/tool-command-metadata.json')]
   .map(file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'));
 const runtimeFingerprint = crypto.createHash("sha256").update(JSON.stringify([
@@ -542,7 +543,7 @@ const server = http.createServer(async (req, res) => {
     } catch (error) { return sendJson(res, 400, {ok:false, message:error.message}); }
   }
 
-  if (req.method === 'POST' && ['/databaseProcedurePublish', '/databaseProcedureVerify', '/databaseProcedureOperations'].includes(req.url)) {
+  if (req.method === 'POST' && ['/databaseProcedurePublish', '/databaseProcedureVerify', '/databaseProcedureOperations', '/databaseProcedureDifferences'].includes(req.url)) {
     if (origin) return sendJson(res, 403, {ok:false, message:'DATABASE 上传操作仅接受本机 Nexus 请求'});
     try {
       const payload = await readBody(req);
@@ -553,6 +554,7 @@ const server = http.createServer(async (req, res) => {
           await assertDatabaseWorkspace(workspaceKey);
           return {operations:databasePublication.list(workspaceKey).map(publicationStatus)};
         }
+        if (req.url === '/databaseProcedureDifferences') return databasePublication.differences(workspaceKey, operationId, payload.includeBefore === true);
         if (req.url === '/databaseProcedurePublish') assertDatabaseUploadEnabled((await assertDatabaseWorkspace(workspaceKey)).workspace);
         const record = req.url === '/databaseProcedurePublish'
           ? await databasePublication.submit(payload)

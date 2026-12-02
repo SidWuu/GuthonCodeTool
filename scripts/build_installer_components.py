@@ -25,7 +25,7 @@ def archive_directory(source, destination, prefix):
 
 
 def write_manifest(output):
-    names = ["GuthonCodeTool-windows-x64.exe", "guthon-nexus-vscode.vsix", "GuthonCodeTool-chrome.zip", "guthon-testing.zip"]
+    names = ["GuthonCodeTool-windows-x64.exe", "guthon-nexus-vscode.vsix", "GuthonCodeTool-chrome.zip", "guthon-database-query-verify.zip"]
     version = json.loads(subprocess.check_output([str(output / names[0]), "version"], encoding="utf-8"))
     write_json(output / "installer-components.json", {
         "schemaVersion": 1, "version": version["version"], "buildId": version["buildId"],
@@ -62,7 +62,7 @@ def build(output):
         bridge = ROOT / "plugins/GuthonBridge"
         subprocess.run("npm test", cwd=bridge, shell=True, check=True)
         archive_directory(bridge / "extension", output / "GuthonCodeTool-chrome.zip", "extension")
-        archive_directory(ROOT / "skills/guthon-testing", output / "guthon-testing.zip", "guthon-testing")
+        archive_directory(ROOT / "skills/guthon-database-query-verify", output / "guthon-database-query-verify.zip", "guthon-database-query-verify")
         write_manifest(output)
 
 

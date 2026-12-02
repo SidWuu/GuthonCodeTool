@@ -77,7 +77,8 @@ def prepare(args, stage):
     version = catalog["version"] if components else catalog["releaseVersion"]
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("发行版本无效")
-    required = {"GuthonCodeTool-windows-x64.exe", "guthon-nexus-vscode.vsix", "GuthonCodeTool-chrome.zip", "guthon-testing.zip", "GuthonCodeTool-release.json"}
+    skill_archive = "guthon-database-query-verify.zip"
+    required = {"GuthonCodeTool-windows-x64.exe", "guthon-nexus-vscode.vsix", "GuthonCodeTool-chrome.zip", skill_archive, "GuthonCodeTool-release.json"}
     if components:
         if catalog.get("schemaVersion") != 1 or set(catalog.get("files", {})) != required - {"GuthonCodeTool-release.json"}:
             raise ValueError("当前构建组件清单不完整")
@@ -91,18 +92,25 @@ def prepare(args, stage):
             "--trust-file", str(ROOT / "plugins/GuthonNexus/gushen-vscode-completion/data/release-trust.json"),
             "--version", version,
         ], text=True))
-        if not required <= set(evidence["verifiedFiles"]):
+        verified_files = set(evidence["verifiedFiles"])
+        # Older signed releases still carry the Skill under its original name.
+        legacy_skill = "guthon-testing.zip"
+        if skill_archive not in verified_files and legacy_skill in verified_files:
+            required.remove(skill_archive)
+            skill_archive = legacy_skill
+            required.add(skill_archive)
+        if not required <= verified_files:
             raise ValueError("所需安装组件未全部被发行签名覆盖")
         for name in required - {"GuthonCodeTool-release.json"}:
-            if name != "guthon-testing.zip" and catalog["assets"][name]["sha256"] != digest(release / name):
+            if name != skill_archive and catalog["assets"][name]["sha256"] != digest(release / name):
                 raise ValueError("发行组件清单与实际附件不一致")
     (stage / "tool").mkdir()
     shutil.copy2(release / "GuthonCodeTool-windows-x64.exe", stage / "tool/GuthonCodeTool.exe")
     shutil.copy2(release / "guthon-nexus-vscode.vsix", stage / "nexus.vsix")
     unpack(release / "GuthonCodeTool-chrome.zip", stage / "chrome")
-    unpack(release / "guthon-testing.zip", stage / "skills")
-    if not (stage / "skills/guthon-testing/SKILL.md").is_file():
-        raise ValueError("Testing Skill 附件结构无效")
+    unpack(release / skill_archive, stage / "skills")
+    if not (stage / "skills" / Path(skill_archive).stem / "SKILL.md").is_file():
+        raise ValueError("数据库只读验证技能附件结构无效")
     if not re.fullmatch(r"[a-f0-9]{64}", args.python_sha256) or digest(args.python_zip) != args.python_sha256:
         raise ValueError("私有 Python ZIP 与维护者核定哈希不一致")
     unpack(args.python_zip, stage / "runtime")

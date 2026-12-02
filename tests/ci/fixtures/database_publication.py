@@ -13,7 +13,7 @@ from common.database_node_sync import sync_verified_source
 from common.runtime_paths import runtime_home_context
 
 
-def setup(home, ordinary_page_alias=None):
+def setup(home, ordinary_page_alias=None, empty_procedure=False):
     for args in (["setup", "--no-team-sync"], ["workspace-create"]):
         with patch("sys.stdin") as stdin:
             stdin.read.return_value = json.dumps({"id": "database-fixture", "name": "Fixture", "sourceMode": "database"})
@@ -40,7 +40,8 @@ def setup(home, ordinary_page_alias=None):
     scope = legacy_source.resolve_system_scope(None, config, "", workspace, allow_remote=False)
     row = {"source_table": "procedure", "source_id": "FN-ROW", "fun_id": "sample",
            "source_alias_id": "pkg.fixture", "source_name": "Sample", "data_source_id": "0001",
-           "source_content": "#return('old')", "version_mac": "db-v1"}
+           "source_content": None if empty_procedure else "#return('old')",
+           "version_mac": "native-v1" if empty_procedure else "db-v1"}
     with closing(legacy_source.connect_index_for_workspace(workspace)) as conn, conn:
         legacy_source.upsert_source(conn, row, workspace["layer"], workspace["scopeId"],
                                     workspace["projectId"], workspace["config"], scope, workspace=workspace)
@@ -79,10 +80,9 @@ def refresh(home):
     remote = MagicMock()
     cursor = remote.cursor.return_value.__enter__.return_value
     cursor.fetchall.return_value = [row]
-    # This explicit fixture association models the missing real-platform
-    # native-version to database-version evidence.
+    # The populated procedure fixture also exercises a differing database version.
     assert evidence["version"] == ("page-v2" if is_page else "native-v2")
-    version = evidence["version"] if is_page else "db-v2"
+    version = evidence["version"] if is_page else row["version_mac"]
     with (patch.object(legacy_source, "resolve_datasource", return_value=("", {})),
           patch.object(legacy_source, "db_connect", return_value=nullcontext(remote)),
           patch.object(legacy_source, "_included", return_value=True),
@@ -92,9 +92,12 @@ def refresh(home):
                                       content=evidence["content"], advance_workcopy=True,
                                       reviewed_workcopy_hash=evidence.get("reviewedWorkcopyHash"),
                                       merged_workcopy=evidence.get("mergedWorkcopy") is True,
-                                      platform_differs=evidence.get("platformDiffers") is True)
+                                      platform_differs=evidence.get("platformDiffers") is True,
+                                      reviewed_content=evidence.get("reviewedContent"),
+                                      submitted_content=evidence.get("submittedContent"),
+                                      operation_id=evidence.get("operationId", ""))
     expected = [version, identity["source_id"], identity["source_alias_id"], "SYS-1"] if is_page else [
-        "db-v2", "FN-ROW", "sample", "pkg.fixture", "0001"]
+        version, "FN-ROW", "sample", "pkg.fixture", "0001"]
     assert cursor.execute.call_args.args[1] == expected
     if is_page:
         assert "COALESCE(NULLIF(p.PAGE_ALIAS_ID, ''), p.PAGE_ID)" in cursor.execute.call_args.args[0]
@@ -109,5 +112,7 @@ if __name__ == "__main__":
     with runtime_home_context(home):
         if action == "setup-aliased":
             setup(home, ordinary_page_alias="fixture.form")
+        elif action == "setup-empty-procedure":
+            setup(home, empty_procedure=True)
         else:
             {"setup": setup, "refresh": refresh}[action](home)

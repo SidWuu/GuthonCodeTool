@@ -125,7 +125,7 @@ class GiteeQuotaRetryTest(unittest.TestCase):
 
     def test_quota_after_timeout_recovers_only_if_the_attachment_is_still_missing(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        file = root / "guthon-testing.zip"
+        file = root / "guthon-database-query-verify.zip"
         file.write_bytes(b"fixture")
         digest = sync.file_hash(file)
         self.enterContext(patch.object(sync.time, "sleep"))
@@ -167,7 +167,7 @@ class GiteeQuotaRetryTest(unittest.TestCase):
 class GiteeReadbackTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.file = self.root / "guthon-testing.zip"
+        self.file = self.root / "guthon-database-query-verify.zip"
         self.file.write_bytes(b"fixture")
         self.digest = sync.file_hash(self.file)
         self.asset = {"name": self.file.name}
@@ -231,7 +231,7 @@ class GiteeReadbackTest(unittest.TestCase):
 class GiteeQuotaCleanupTest(unittest.TestCase):
     def test_quota_cleanup_keeps_recent_releases_and_requires_github_backup_metadata(self):
         self.enterContext(redirect_stdout(StringIO()))
-        name = "guthon-testing.zip"
+        name = "guthon-database-query-verify.zip"
         oldest_tag, target_tag = "v1.2.0", "v1.2.4"
         base_url = f"https://gitee.com/{sync.GITEE_MIRROR_TARGET}/releases/download"
         releases = [
@@ -239,7 +239,7 @@ class GiteeQuotaCleanupTest(unittest.TestCase):
              "assets": [{"name": asset_name, "browser_download_url": f"{base_url}/{tag}/{asset_name}"}
                         for asset_name in names]}
             for index, (tag, names) in enumerate(((oldest_tag, [name]), ("v1.2.1", [name]),
-                                                  ("v1.2.2", sync.INSTALLER_ASSETS),
+                                                  ("v1.2.2", (sync.INSTALLER_ASSETS - {sync.SKILL_ARCHIVE}) | {sync.LEGACY_SKILL_ARCHIVE}),
                                                   ("v1.2.3", sync.INSTALLER_ASSETS), (target_tag, [name])))
         ]
         oldest = releases[0]

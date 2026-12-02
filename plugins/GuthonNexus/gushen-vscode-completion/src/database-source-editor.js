@@ -181,12 +181,13 @@ function databaseEditIdentity(workspace,item,home) {
   return {workspaceKey:workspace.workspaceKey,root:workspace.root,sourcePath:item.record.sourcePath,
     sourceId:item.record.sourceId,sourceType:item.record.sourceType,sourceName:item.record.name,pageAlias:item.record.alias,
     recordId:item.record.recordId,documentName:item.label || item.record.name || item.record.funId,
-    sourceMode:'database',home,workcopyDir:workspace.workcopyDir};
+    sourceMode:'database',databaseCheckout:workspace.databaseCheckout,home,
+    workcopyDir:workspace.databaseCheckout ? workspace.checkoutPath : workspace.workcopyDir};
 }
 
 function ownsWorkcopyDocument(workspace,identity,document) {
   return document.uri.scheme==='file'
-    && path.resolve(document.uri.fsPath)===path.resolve(workspace.workcopyDir,identity.sourcePath);
+    && path.resolve(document.uri.fsPath)===path.resolve(workspace.databaseCheckout ? workspace.checkoutPath : workspace.workcopyDir,identity.sourcePath);
 }
 
 module.exports={DatabaseSourceEditor,SCHEME,databaseEditIdentity,ownsWorkcopyDocument};

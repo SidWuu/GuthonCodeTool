@@ -4,7 +4,7 @@
 
 新目录生成 `schemaVersion: 3` 的 `guthon.json`，包含 `workspaces`、`sync`、`datasource`、`databaseTesting`、`apiWorkspaces` 和 `sourceTables`。已有 API schema 2 保持版本与原文，不在加载时升级。完整的旧分类 YAML 可只读接入公共解析，包括 `source-tables.yaml` 字段映射；`setup` 核验已有旧配置后直接返回，不初始化 Git 或重写目录。旧 JSON schema 1、不支持的版本及统一 JSON 与活动 YAML 同时存在会报错，不自动回退或转换。凭据仍使用原引用。
 
-公开配置样例见 [guthon.example.json](example/guthon.example.json)。新数据目录初始化使用样例中 PAGE、过程函数和系统脚本的默认字段映射。以下名称是统一配置中的分区，不代表独立活动配置文件。
+新数据目录初始化从 [guthon.example.json](example/guthon.example.json) 读取 PAGE、过程函数和系统脚本的默认字段映射，从 [sync.example.yaml](example/sync.example.yaml) 读取方言 API 参考配置。需要手工配置时，在私有数据目录的 `config/guthon.json` 中编辑对应分区。
 
 项目总览展示已登记的 API、SVN 与 DATABASE。各模式使用既有的授权和路径规则。SVN 优先读项目的 `svn.username`，缺省时沿用共享 `sync.svn.username`，并使用工作副本设置和授权清单。DATABASE 项目的主数据连接通过 `workspaces[workspaceKey].datasource` 绑定，系统凭据库通过 `credentialRef` 引用。DATABASE 从 `sourceTables` 或旧 `source-tables.yaml` 读取字段映射，从 `sync.sync` 和 `sync.rules` 读取增量与 Workcopy 保护设置。统一配置省略增量策略时，沿用 10 分钟回看窗口。完整更新在建立数据库连接和打开索引前检查 PAGE、过程函数与系统脚本的字段映射。配置格式升级和项目同步方式切换各有独立的验收条件。
 
@@ -20,7 +20,7 @@
 ### 公共解析字段
 
 - `configuration` 返回格式、版本和权威路径；`workspaceBinding` 是来源绑定摘要，随 provider、源码路径、平台或范围变化而改变。它供受控入口重新核验，不表示所有旧会话停用流程已完成。
-- `sourceRoots` 区分 API checkout、SVN 已授权 working copy、DATABASE readonly/workcopy。schema 3 可通过绝对 `root` 和 `paths` 保留旧位置；`paths` 支持 `contextDir`、`runtimeDir`、`docsDir` 和适用的 `checkoutPath`。旧 YAML 的默认路径和 source-mode 优先级不变。
+- `sourceRoots` 区分 API checkout、SVN 已授权 working copy、DATABASE checkout。schema 3 可通过绝对 `root` 和 `paths` 保留旧位置；`paths` 支持 `contextDir`、`runtimeDir`、`docsDir` 和适用的 `checkoutPath`。旧 YAML 保留现有 source-mode 解析优先级，DATABASE 首次更新从平台建立 checkout。
 - `providerCapabilities` 是目标配置声明；`capabilities` 是当前后端可用入口，`executionReady` 表示当前后端提供该模式的执行入口。索引就绪情况另看 `index.ready`；SVN/DATABASE 继续读取旧索引格式。
 - `workspaces` 与 `workspace-resolve` 返回局部 `configErrors`，异常项目不影响无冲突的其他项目；无法解析的整份配置仍报全局错误。源码绑定变化的核验使用当前权威配置，不把同一个 key 视为旧租约仍有效。
 
@@ -57,32 +57,13 @@ python scripts/guthon_tool.py configuration-upgrade --home "<toolHome>" -- recov
 
 ## datasource
 
-配置产品库、项目库和独立测试库。数据源键名统一使用“对象 ID-环境”，`name` 统一使用“项目名_环境”。Nexus 会从连接地址自动填写 `type`、`host`、`port`、`database`，当前支持 MySQL、MariaDB 和 PostgreSQL：
+在统一配置的 `datasource.datasource` 中登记产品库、项目库和独立测试库。数据源键名使用“对象 ID-环境”，例如 `demo-product-dev`，`name` 使用“项目名_环境”。工作区通过 `workspaces[workspaceKey].datasource` 引用数据源，数据源的 `object` 填对应的 workspaceKey。Nexus 会从连接地址填写 `type`、`host`、`port`、`database`，支持 MySQL、MariaDB 和 PostgreSQL。连接还需提供 `username` 和凭据引用，例如系统凭据库的 `credentialRef` 或密码环境变量名 `passwordEnv`。
 
-```text
-demo-product-dev   -> 示例产品_开发
-demo-product-test  -> 示例产品_测试
-demo-project-dev   -> 示例项目_开发
-```
-
-测试数据源必须额外配置：
-
-```yaml
-object: ws_demo
-environment: test
-diagnosis:
-  enabled: true
-  query_only: true
-databases:
-  - demo_basic
-  - demo_trade
-```
-
-源码排查脚本只连接同时满足 `environment: test`、`diagnosis.enabled: true` 和 `diagnosis.query_only: true` 的数据源。`databases` 是该测试服务器允许查询的数据库白名单，开发库不配置 `diagnosis`。
+固定源码案例要求测试数据源的 `environment` 为 `test`，且 `diagnosis.enabled` 与 `diagnosis.query_only` 均为 `true`。`databases` 列出允许查询的数据库。使用 `diagnosis-template --case-out` 生成案例时，还需将数据源的 `database` 设为名单中的默认库。
 
 ## 源码逻辑排查
 
-复制排查定义模板到私有 `<toolHome>/var/` 目录后，按已拉取源码填写参数、逻辑步骤和查询 SQL：
+统一 CLI 的 `diagnose` 接受 API 工作区的固定测试案例。复制案例模板到私有目录，按已拉取源码填写参数、逻辑步骤和查询 SQL。`source_files[].path` 使用相对 `toolHome` 的源码路径。
 
 ```bash
 cp config/example/source-diagnosis.example.json "$GUTHON_HOME/var/diagnosis/cases/<排查名称>.json"
@@ -96,7 +77,9 @@ cp config/example/source-diagnosis.example.json "$GUTHON_HOME/var/diagnosis/case
 
 ## 目标维护与凭据来源
 
-新目录的 `setup` 创建空 `databaseTesting` 分区，不绑定任何真实数据库。`database-target-list` 不读取密码，列出全部目标及选中依据；支持全局 `--workspace` 显式选择，未传时按 `--path` 解析。`database-target-configure` 的 JSON 可仅给已有 `targetId` 和新 `password`，其余连接字段沿用；目标顺序、引用及默认选择保持稳定。新增正式目标使用 `validationScope: full`，必须给出 `systemId/dataSourceId/tenantScope/evidenceRef`，`allowedTables` 为可选提示；已有正式目标更换连接身份也要提供新证据，不能复用旧探测结果。
+新目录的 `setup` 创建空 `databaseTesting` 分区。手工配置时，`connections` 保存连接，`expectedIdentities` 保存端点与环境证据，`databaseTests[workspaceKey]` 保存目标和默认选择。字段定义见 [数据库测试配置 Schema](schema/database-testing.schema.json)。
+
+`database-target-list` 不读取密码，列出全部目标及选中依据；支持全局 `--workspace` 显式选择，未传时按 `--path` 解析。`database-target-configure` 的 JSON 可仅给已有 `targetId` 和新 `password`，其余连接字段沿用；目标顺序、引用及默认选择保持稳定。新增正式目标使用 `validationScope: full`，必须给出 `systemId/dataSourceId/tenantScope/evidenceRef`，`allowedTables` 为可选提示；已有正式目标更换连接身份也要提供新证据，不能复用旧探测结果。
 
 连接可声明 `credentialRef`、`passwordEnv`、`passwordFile`，后两项为显式本机来源，文件路径须为绝对路径。keyring 引用存在时优先使用；仅在配置了 fallback 时才允许回退。独立数据库诊断和只读单据类型导出按目标配置解析连接。不要把密码输入 shell 参数；configure JSON 从 stdin 输入。配置保存串行加锁且原子替换；无 PyYAML 的依赖最小运行模式保存 JSON（合法 YAML 子集），加载器明确支持该格式，不会误送迷你 YAML 解析器。
 

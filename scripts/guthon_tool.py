@@ -191,7 +191,7 @@ STDIN_JSON_COMMANDS = {
 def build_direct_edit_parser():
     parser = argparse.ArgumentParser(prog="guthon_tool.py source-direct-edit",
                                      description="按已登记工作区核验本地纯源码直改，从 stdin 读取 JSON")
-    parser.add_argument("action", choices=("inspect", "refresh", "snapshot"))
+    parser.add_argument("action", choices=("inspect", "refresh", "snapshot", "verify-database-sync"))
     return parser
 
 

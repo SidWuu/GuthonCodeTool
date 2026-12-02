@@ -10,7 +10,7 @@ on:
       - "config/example/**"
       - "plugins/GuthonBridge/**"
       - "plugins/GuthonNexus/**"
-      - "skills/guthon-testing/**"
+      - "skills/guthon-database-query-verify/**"
       - "installer/**"
       - "GuthonCodeTool.spec"
       - ".github/scripts/**"
@@ -215,10 +215,10 @@ jobs:
           RELEASE_VERSION="$release_version" node -e 'const fs=require("fs"); const p=require("./extension/manifest.json"); p.version=process.env.RELEASE_VERSION; fs.writeFileSync("extension/manifest.json", JSON.stringify(p, null, 2) + "\n")'
           zip -r ../../GuthonCodeTool-chrome.zip extension -x "*.DS_Store" "*.test.js"
 
-      - name: Package Guthon Testing Skill
+      - name: Package 谷神数据库只读验证
         if: needs.plan.outputs.skill == 'true'
         working-directory: skills
-        run: zip -r ../guthon-testing.zip guthon-testing -x "*.DS_Store"
+        run: zip -r ../guthon-database-query-verify.zip guthon-database-query-verify -x "*.DS_Store"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -226,7 +226,7 @@ jobs:
           path: |
             guthon-nexus-vscode.vsix
             GuthonCodeTool-chrome.zip
-            guthon-testing.zip
+            guthon-database-query-verify.zip
           if-no-files-found: error
 
   build-installer:
@@ -316,7 +316,7 @@ jobs:
             GuthonCodeTool-python-requirements.txt
             GuthonCodeTool-chrome.zip
             guthon-nexus-vscode.vsix
-            guthon-testing.zip
+            guthon-database-query-verify.zip
             GuthonCodeSetup.exe
             GuthonCodeSetup.sha256
           )
@@ -344,7 +344,7 @@ jobs:
             GuthonCodeTool-python-requirements.txt \
             GuthonCodeTool-chrome.zip \
             guthon-nexus-vscode.vsix \
-            guthon-testing.zip \
+            guthon-database-query-verify.zip \
             GuthonCodeTool-release.json \
             GuthonCodeSetup.exe \
             GuthonCodeSetup.sha256 \
@@ -408,7 +408,7 @@ jobs:
             echo "- Python 调试模式：将 pyz、依赖清单、校验文件及签名放在同一目录。在 Nexus 选择 pyz，由本机 Python 3.12+ 自动准备隔离环境。"
             echo "- Guthon Nexus（API/SVN/DATABASE 三种同步方式）：\`guthon-nexus-vscode.vsix\`"
             echo "- Guthon Bridge：\`GuthonCodeTool-chrome.zip\`"
-            echo "- Guthon Testing Skill：\`guthon-testing.zip\`（解压到 Codex Skills 目录）"
+            echo "- 谷神数据库只读验证：\`guthon-database-query-verify.zip\`（解压到 Codex Skills 目录）"
             echo "- 应用自动更新校验：\`GuthonCodeTool-checksums.txt\`"
             echo
             echo "## 本次变更"
@@ -480,7 +480,7 @@ jobs:
           python - <<'PY'
           import os, shutil
           from pathlib import Path
-          assets = {'BRIDGE': 'GuthonCodeTool-chrome.zip', 'NEXUS': 'guthon-nexus-vscode.vsix', 'SKILL': 'guthon-testing.zip'}
+          assets = {'BRIDGE': 'GuthonCodeTool-chrome.zip', 'NEXUS': 'guthon-nexus-vscode.vsix', 'SKILL': 'guthon-database-query-verify.zip'}
           selected = [name for key, name in assets.items() if os.environ['UPDATE_' + key] == 'true']
           actual = sorted(p.name for p in Path('replacements').iterdir())
           if sorted(selected) != actual:

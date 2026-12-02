@@ -777,9 +777,13 @@ def apply_operations(text, operations):
             if len(matches) != 1:
                 raise ValueError("Copy/move source is ambiguous")
             origins[target + "/" + str(next_index)] = matches[0]
-    changed = _render(raw, root, after, "", origins)
+    return _render_model(raw, root, after, origins)
+
+
+def _render_model(raw, root, model, origins):
+    changed = _render(raw, root, model, "", origins)
     result = (raw[: root.node.start] + changed + raw[root.node.end :]).decode("utf-8")
-    if not _same(decode(result), after):
+    if not _same(decode(result), model):
         raise ValueError(
             "Native XML round-trip did not preserve the requested PAGE model"
         )

@@ -1,0 +1,4 @@
+interface:
+  display_name: "谷神调试平台浏览器验证"
+  short_description: "在谷神调试平台执行浏览器用例并核对需求、运行版本与业务结果"
+  default_prompt: "用 $guthon-browser-verify 在谷神调试平台验证刚才提交的改动，逐项给出预期、实际结果和证据。"

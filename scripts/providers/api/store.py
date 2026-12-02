@@ -13,7 +13,7 @@ import sys
 import uuid
 from common.persistence import atomic_bytes, atomic_text, file_lock
 from common.source_merge import merge_text as merge
-from . import baseline, publication
+from . import baseline, page_source, publication
 from .client import ApiError
 from .content import source_name
 from .workspace import in_scope, settings, active_scope
@@ -345,7 +345,7 @@ class ApiStore:
                             info = os.stat(target)
                     except (FileNotFoundError, NotADirectoryError):
                         info = None
-                current_hash = None
+                current_hash = body = None
                 if info is not None and stat.S_ISREG(info.st_mode):
                     marker = fingerprint(info)
                     entry = cached.get(path)
@@ -374,7 +374,7 @@ class ApiStore:
                                 f"Python {sys.version.split()[0]}"
                             )
                             raise ApiError("API_SOURCE_STALE", "状态扫描期间源码已变化，请重试")
-                        raw.decode("utf-8")
+                        body = raw.decode("utf-8")
                         current_hash = hashlib.sha256(raw).hexdigest()
                         updates.append((path, *marker, current_hash))
                 base_hash = meta.get("remoteHash") or digest(self.baseline(path))
@@ -383,6 +383,16 @@ class ApiStore:
                          "REMOTE_DELETED" if meta.get("remoteDeleted") else
                          "MISSING" if current_hash is None else
                          "CLEAN" if current_hash == base_hash else "MODIFIED")
+                if state == "MODIFIED" and active and not readonly and page_source.has_editable_baseline(meta):
+                    if body is None:
+                        body, observed_hash = self._read_source(path)
+                        if current_hash != observed_hash:
+                            raise ApiError("API_SOURCE_STALE", "状态扫描期间源码已变化，请重试")
+                    original = self.baseline(path)
+                    if digest(original) != base_hash:
+                        raise ApiError("API_SOURCE_STALE", "状态扫描期间源码基线已变化，请重试")
+                    if page_source.checkout_matches(original, body, meta["pageId"]):
+                        state = "CLEAN"
                 result.append({"path": path, "metadata": meta, "readonly": bool(readonly),
                                "sourceType": meta["sourceType"], "state": state, "status": state,
                                "inScope": active, "sourceHash": current_hash, "baseHash": base_hash})
@@ -662,15 +672,15 @@ class ApiStore:
                         if uploaded_content and item.path in uploaded_content
                         else row[0] if row else None
                     )
-                    candidate = (
-                        item.content
-                        if local is None
-                        else merge(ancestor, local, item.content)
-                        if row
-                        else item.content
-                        if local == item.content
-                        else None
-                    )
+                    if local is None or local == item.content:
+                        candidate = item.content
+                    elif not row:
+                        candidate = None
+                    elif (not item.readonly and page_source.has_editable_baseline(previous_meta)
+                          and page_source.has_editable_baseline(meta)):
+                        candidate = page_source.merge_checkout(ancestor, local, item.content, item.path, meta)
+                    else:
+                        candidate = merge(ancestor, local, item.content)
                     unknown_ancestor = previous_meta.get("untrackedConflict")
                     if (
                         candidate is None

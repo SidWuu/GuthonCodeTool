@@ -11,10 +11,10 @@ from common import database_source_exports, legacy_source, legacy_source_read
 from common.database_source_publish import reviewable_workcopies
 from providers.database.direct_edit import inspect_file
 from providers.database import export_system_script_sql as system_export
-from test_provider_regressions import WorkspaceCase
+from test_provider_regressions import LegacyDatabaseWorkspaceCase
 
 
-class DatabaseDirectEditTest(WorkspaceCase):
+class DatabaseDirectEditTest(LegacyDatabaseWorkspaceCase):
     def setUp(self):
         super().setUp()
         self.workspace = self.register("database")

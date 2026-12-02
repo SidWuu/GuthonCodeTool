@@ -30,23 +30,25 @@ test('uncertain local save keeps the editor guarded instead of resending',async(
  await assert.rejects(f.fs.writeFile(f.uri,Buffer.from('{"limit":2}')),/未知/);assert.equal(f.calls.filter(x=>x.input.action==='save').length,1);
 });
 function uploadFixture(...answers){
- const calls=[],reports=[],plan={planId:'id',planHash:'hash',items:[{path:'p',systemId:'A',configId:'C',name:'参数',diff:'-1\n+2',checkoutRequired:true}]};
+ const calls=[],reports=[],summaries=[],plan={planId:'id',planHash:'hash',items:[{path:'p',systemId:'A',configId:'C',name:'参数',diff:'-1\n+2',checkoutRequired:true}]};
  const vscode={window:{showWarningMessage:async(...args)=>{calls.push(['confirm',...args]);return answers.shift();},showInformationMessage:async()=>{}}};
- const ui={status:async()=>({files:[{path:'p',sourceType:'module-parameter',state:'MODIFIED'}]}),openReadonly:async(...args)=>reports.push(args),setIndexResult(){},updateScm:async()=>calls.push(['scm'])};
+ const ui={status:async()=>({files:[{path:'p',sourceType:'module-parameter',state:'MODIFIED'}]}),openReadonly:async(...args)=>reports.push(args),
+  showResult:(_key,title,lines)=>summaries.push([title,...lines].join('\n')),setIndexResult(){},updateScm:async()=>calls.push(['scm'])};
  const run=async(key,action,input)=>{calls.push([action,input]);if(input.action==='preview')return plan;return {operationId:'id',stage:'REMOTE_READBACK_VERIFIED',results:[{path:'p',stage:'REMOTE_READBACK_VERIFIED'}],index:{complete:true}};};
  const controller=new ModuleParameterEditor({vscode,ui,run,editorState:{flush:async()=>calls.push(['flush'])}});
- return {controller,calls,reports};
+ return {controller,calls,reports,summaries};
 }
 test('upload cancellation opens no difference and causes no upload call',async()=>{
  const f=uploadFixture(undefined);await f.controller.upload('projects.A');
  assert.equal(f.reports.length,0);
+ assert.equal(f.summaries.length,0);
  assert.equal(f.calls.filter(x=>x[0]==='module-upload'&&x[1].action==='upload').length,0);
 });
 test('confirmed upload passes the exact preview binding and reports no check-in',async()=>{
  const f=uploadFixture('确认上传');await f.controller.upload('projects.A');
  const call=f.calls.find(x=>x[0]==='module-upload'&&x[1].action==='upload');assert.deepEqual(call[1],{action:'upload',planId:'id',planHash:'hash',confirm:true});
- assert.equal(f.reports.length,1);
- assert.match(f.reports.at(-1)[2],/平台最终签入：未执行/);
+ assert.equal(f.reports.length,0);
+ assert.match(f.summaries[0],/模块参数上传结果[\s\S]*操作编号：id[\s\S]*平台最终提交：未执行/);
 });
 test('viewing a requested upload difference returns to confirmation for the same plan',async()=>{
  const f=uploadFixture('查看差异','确认上传');await f.controller.upload('projects.A');
@@ -55,7 +57,8 @@ test('viewing a requested upload difference returns to confirmation for the same
  assert.match(f.reports[0][2],/-1\n\+2/);
  assert.deepEqual(f.calls.filter(([action])=>action==='module-upload').map(([,input])=>input.action),['preview','upload']);
  assert.equal(f.calls.filter(([action])=>action==='confirm').length,2);
- assert.equal(f.reports.length,2);
+ assert.equal(f.reports.length,1);
+ assert.equal(f.summaries.length,1);
 });
 
 test('readonly original snapshots retain reviewed bytes when the module changes',()=>{
@@ -72,6 +75,18 @@ test('a rejected stale plan keeps its cause rather than claiming an unknown uplo
  };
  await assert.rejects(f.controller.upload('projects.A'),/preview stale/);
  assert.equal(f.reports.length,0);
+ assert.equal(f.summaries.length,0);
+});
+
+test('unknown module upload writes the original operation number to output without opening an editor',async()=>{
+ const f=uploadFixture('确认上传'),run=f.controller.run;
+ f.controller.run=async(key,action,input)=>{
+  if(input.action==='upload')throw Error('connection lost');
+  return run(key,action,input);
+ };
+ await assert.rejects(f.controller.upload('projects.A'),/connection lost/);
+ assert.equal(f.reports.length,0);
+ assert.match(f.summaries[0],/操作编号：id[\s\S]*待核对[\s\S]*connection lost/);
 });
 
 function lazyFixture(){

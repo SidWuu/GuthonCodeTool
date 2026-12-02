@@ -146,6 +146,16 @@ test('DATABASE comparison copies only a reviewed, saved and editable code fragme
   host.dispose();
 });
 
+test('PAGE source difference uses its provider comparison when supplied', async () => {
+  const f = hostFixture(), comparisons = [];
+  f.vscode.commands.executeCommand = assert.fail;
+  const host = new PageEditorController({...f, showSourceDiff:async identity=>comparisons.push(identity)});
+  const session = await host.open({...f.identity,sourceMode:'database',databaseCheckout:true});
+  await host.message(session,{type:'diff',key:session.draft.model.nodes[0].key,version:session.draft.version});
+  assert.deepEqual(comparisons,[session.identity]);
+  host.dispose();
+});
+
 test('DATABASE field batch copy forwards both reviewed revisions and the reviewed collection',async()=>{
   const f=hostFixture(), copies=[];
   const host=new PageEditorController({...f,copySavedFieldBatch:async(...args)=>copies.push(args)});

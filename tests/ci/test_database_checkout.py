@@ -1,0 +1,247 @@
+"""Single DATABASE checkout through synchronization, editing, and verified readback."""
+
+from contextlib import closing, nullcontext
+import hashlib
+import json
+from unittest.mock import Mock, patch
+
+from common import database_checkout, database_workcopy_edit, gusen_hub, legacy_source, legacy_source_read
+from common.database_node_sync import sync_verified_source
+from common.database_source_publish import source_identity
+from test_provider_regressions import WorkspaceCase
+
+
+class DatabaseCheckoutTest(WorkspaceCase):
+    def setUp(self):
+        super().setUp()
+        self.workspace = self.register("database")
+        self.key = self.workspace["workspaceKey"]
+        self.config = gusen_hub.load_config()
+        self.config["datasource"]["datasource"]["fixture"] = {}
+        self.layer_config = {"datasource": "fixture", "include": {"all": True}}
+        self.scope = {"system_ids": ["SYS"], "data_source_ids": ["DS"]}
+        self.procedure = {
+            "source_table": "procedure", "source_id": "PROC", "source_alias_id": "fixture.proc",
+            "fun_id": "sample", "source_name": "Fixture function", "data_source_id": "DS",
+        }
+        self.page = {
+            "source_table": "page", "source_id": "PG", "source_alias_id": "fixture.page", "fun_id": "",
+            "source_name": "Fixture page", "system_id": "SYS",
+        }
+        self.conn = self.enterContext(closing(legacy_source.connect_index_for_workspace(self.workspace)))
+
+    def sync(self, pages=(), procedures=()):
+        cursor = Mock()
+        cursor.fetchall.side_effect = [list(pages), list(procedures), list(pages)]
+        remote = Mock()
+        remote.cursor.return_value = nullcontext(cursor)
+        with (patch.object(legacy_source, "db_connect", return_value=nullcontext(remote)),
+              patch.object(legacy_source, "resolve_system_scope", return_value=self.scope),
+              patch.object(legacy_source, "load_model_paths", return_value={})):
+            return legacy_source._sync_layer(
+                self.conn, self.config, self.layer_config, self.workspace["layer"], self.workspace["scopeId"],
+                self.workspace["projectId"], "2026-11-01 00:00:00", {"changed": 0, "candidates": 0}, self.workspace,
+            )
+
+    def identity(self, category):
+        record, = self.tool("legacy-source", key=self.key, args=["catalog", "--type", category])["items"]
+        return {field: record[field] for field in ("recordId", "sourceId", "sourcePath")}
+
+    def local(self, action, identity, **payload):
+        return self.tool("legacy-source", key=self.key, args=[action], payload={**identity, **payload})
+
+    def changes(self):
+        return self.tool("legacy-source", key=self.key, args=["review-workcopies"])["items"]
+
+    def record_page_readback(self, submitted, actual, paths):
+        row, = self.conn.execute("SELECT * FROM gusen_source_record WHERE source_table='page'").fetchall()
+        operation_id = "a" * 64
+        key = hashlib.sha256(f"{self.key}\n{operation_id}".encode()).hexdigest()
+        journal = self.workspace["spaceRoot"] / "nexus" / "bridge" / "database-publication"
+        journal.mkdir(parents=True, exist_ok=True)
+        version = row["version_mac"]
+        record = {
+            "workspaceKey": self.key, "operationId": operation_id,
+            "databaseIdentity": {**source_identity(self.workspace, row), "workspaceBinding": self.workspace["workspaceBinding"]},
+            "state": "SAVED_WITH_DIFFERENCES", "platformVersion": version, "submittedContent": submitted,
+            "pageDifferences": {"total": len(paths), "changes": [{"pointer": path, "kind": "modified"} for path in paths]},
+        }
+        for suffix, evidence in (
+            ("verified", record),
+            ("evidence", {"version": version, "content": actual, "contentHash": hashlib.sha256(actual.encode()).hexdigest()}),
+            ("accepted", {"version": version}),
+        ):
+            (journal / f"{key}.json.{suffix}").write_text(json.dumps(evidence), encoding="utf-8")
+        return operation_id
+
+    def test_first_sync_ignores_legacy_layout_then_merges_or_retains_overlapping_edits(self):
+        root = self.workspace["root"]
+        old = root / "source/workcopy" / "draft.vm"
+        old.parent.mkdir(parents=True)
+        old.write_text("archive", encoding="utf-8")
+        (self.workspace["contextDir"] / "index.db").write_bytes(b"old layout")
+        row = {**self.procedure, "source_content": "one();\ntwo();\nthree();\n", "version_mac": "v1"}
+        self.assertEqual("1970-01-01 00:00:00", self.sync(procedures=[row])["sync_from"])
+        identity = self.identity("procedure")
+        path = root / "checkout" / identity["sourcePath"]
+        self.assertTrue(path.is_file())
+        self.assertEqual("archive", old.read_text(encoding="utf-8"))
+        self.assertEqual([], self.changes())
+
+        path.write_text("local();\ntwo();\nthree();\n", encoding="utf-8")
+        before = self.tool("source-direct-edit", key=self.key, args=["snapshot"], payload={})["changes"][str(path)]
+        self.sync(procedures=[{**row, "source_content": "one();\ntwo();\nremote();\n", "version_mac": "v2"}])
+        self.assertEqual("local();\ntwo();\nremote();\n", path.read_text(encoding="utf-8"))
+        self.assertFalse(self.changes()[0]["needsMerge"])
+        receipt = {"path": str(path), "sourceHash": hashlib.sha256(path.read_bytes()).hexdigest(), "before": before}
+        for inspected, expected in ((receipt, [str(path)]), ({**receipt, "before": None}, [])):
+            verified = self.tool("source-direct-edit", key=self.key, args=["verify-database-sync"],
+                                 payload={"files": [inspected], "controlled": {}})
+            self.assertEqual(expected, verified["verified"])
+
+        self.sync(procedures=[{**row, "source_content": "conflict();\ntwo();\nremote();\n", "version_mac": "v3"}])
+        self.assertTrue(self.changes()[0]["needsMerge"])
+        preview = self.local("merge-preview", identity, resolution="auto")
+        self.assertEqual("CONFLICT", preview["state"])
+        revert = self.local("revert-preview", identity)
+        self.local("revert-confirm", identity, reviewId=revert["reviewId"])
+        self.assertEqual("conflict();\ntwo();\nremote();\n", path.read_text(encoding="utf-8"))
+        self.assertEqual([], self.changes())
+
+    def test_changed_page_readback_accepts_actual_source_and_keeps_edits_since_review(self):
+        base = json.dumps({"pageId": "PG", "pageType": 1, "first": 0, "second": 0, "third": 0})
+        row = {**self.page, "source_content": base, "version_mac": "v1"}
+        self.sync(pages=[row])
+        identity = self.identity("page")
+        original = self.local("edit-read", identity)
+        submitted = json.dumps({**json.loads(base), "first": 1, "second": 2})
+        self.local("edit-save", identity, sourceHash=original["sourceHash"], content=submitted)
+        candidate = self.local("publish-preview", identity, compareMirror=True)
+        self.local("edit-save", identity, sourceHash=candidate["sourceHash"],
+                   content=json.dumps({**json.loads(submitted), "third": 3}))
+        actual = json.dumps({**json.loads(base), "first": 1})
+        upstream = {**row, "source_content": actual, "version_mac": "v2"}
+        cursor = Mock()
+        cursor.fetchall.return_value = [upstream]
+        remote = Mock()
+        remote.cursor.return_value = nullcontext(cursor)
+        with (patch.object(legacy_source, "db_connect", return_value=nullcontext(remote)),
+              patch.object(legacy_source, "resolve_system_scope", return_value=self.scope),
+              patch.object(legacy_source, "load_model_paths", return_value={})):
+            for _ in range(2):
+                result = sync_verified_source(
+                    self.workspace, self.config, candidate["databaseIdentity"], base_version="v1",
+                    database_version="v2", content=actual, readback_datasource=("fixture", {}),
+                    reviewed_content=candidate["content"], submitted_content=submitted, operation_id="original-operation",
+                )
+                self.assertEqual({"verified": True, "workcopyState": "EDITED"}, result)
+        self.sync(pages=[upstream])
+        current = self.local("edit-comparison", identity, publicationDiff=True, pageSnapshots=True)
+        self.assertEqual(json.loads(actual), json.loads(current["baseContent"]))
+        self.assertEqual({**json.loads(actual), "third": 3}, json.loads(current["content"]))
+        self.assertFalse(self.changes()[0]["needsMerge"])
+
+        native_readback = json.dumps({"isProduct": 0, "pageAliasId": "fixture.page", **json.loads(actual)})
+        # Historical receipt summaries may omit a valid path beyond their row limit.
+        operation = self.record_page_readback(submitted, native_readback, ["/first"])
+        with self.assertRaisesRegex(ValueError, "所选路径不属于该次已核验的上传差异"):
+            database_workcopy_edit.run(self.workspace, self.config, "reapply-preview",
+                                       {**identity, "operationId": operation, "paths": ["/first"]})
+        selected = {"operationId": operation, "paths": ["/second"]}
+        review = self.local("reapply-preview", identity, **selected)
+        self.assertEqual("READY", review["state"])
+        self.assertEqual({**json.loads(submitted), "third": 3}, json.loads(review["content"]))
+        self.assertEqual("APPLIED", self.local("reapply-confirm", identity, **selected, reviewId=review["reviewId"])["state"])
+        changed = self.local("edit-comparison", identity, publicationDiff=True, pageSnapshots=True)
+        self.assertEqual(json.loads(actual), json.loads(changed["baseContent"]))
+        self.assertEqual({**json.loads(submitted), "third": 3}, json.loads(changed["content"]))
+        upload = self.local("publish-preview", identity, compareMirror=True)
+        self.assertEqual(json.loads(changed["content"]), json.loads(upload["content"]))
+        self.assertEqual("CLEAN", self.local("reapply-preview", identity, **selected)["state"])
+
+    def test_direct_edit_replaces_old_search_hits_and_static_calls(self):
+        before = "$vs.proc.invoke('old.call','run');"
+        self.sync(procedures=[{**self.procedure, "source_content": before, "version_mac": "v1"}])
+        workspace = self.workspace
+        identity = self.identity("procedure")
+        target = workspace["checkoutPath"] / identity["sourcePath"]
+        inspect_files = {"files": [{"path": str(target)}]}
+        initial, = self.tool("source-direct-edit", key=self.key, args=["inspect"], payload=inspect_files)["files"]
+        self.assertEqual(initial["sourceHash"], initial["indexedHash"])
+        content = "// new body\n$vs.proc.invoke('new.call','run');"
+        target.write_text(content, encoding="utf-8")
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        edited, = self.tool("source-direct-edit", key=self.key, args=["inspect"], payload=inspect_files)["files"]
+        self.assertEqual(digest, edited["sourceHash"])
+        self.assertEqual(initial["sourceHash"], edited["indexedHash"])
+        files = {"files": [{"path": str(target), "sourceHash": digest}]}
+        result, = self.tool("source-direct-edit", key=self.key, args=["refresh"], payload=files)["files"]
+        self.assertEqual(digest, result["indexedHash"])
+        indexed_bytes = workspace["indexPath"].read_bytes()
+        repeated, = self.tool("source-direct-edit", key=self.key, args=["refresh"], payload=files)["files"]
+        self.assertEqual(digest, repeated["indexedHash"])
+        self.assertEqual(indexed_bytes, workspace["indexPath"].read_bytes())
+        self.assertEqual([], legacy_source_read.search(workspace, "old.call")["items"])
+        self.assertEqual([], legacy_source_read.callers(workspace, "old.call", "run", locations=True)["callers"])
+        hit, = legacy_source_read.search(workspace, "new.call")["items"]
+        caller, = legacy_source_read.callers(workspace, "new.call", "run", locations=True)["callers"]
+        self.assertEqual((identity["recordId"], 2), (hit["recordId"], hit["line"]))
+        self.assertEqual((identity["recordId"], 2), (caller["recordId"], caller["line"]))
+        self.assertEqual(before, self.local("edit-comparison", identity)["baseContent"])
+
+    def test_inherited_procedure_is_readonly_even_with_an_expanded_body(self):
+        self.sync(procedures=[{**self.procedure, "source_content": "inherit();", "version_mac": "v1",
+                               "product_source_content": "product_body();"}])
+        identity = self.identity("procedure")
+        target = self.workspace["checkoutPath"] / identity["sourcePath"]
+        source = self.local("edit-read", identity)
+        self.assertEqual("product_body();", source["content"])
+        self.assertFalse(source["editable"])
+        candidate = {**identity, "sourceHash": source["sourceHash"], "content": "edited_body();"}
+        for action in ("edit-preview", "edit-save"):
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "继承过程函数.*只读"):
+                database_workcopy_edit.run(self.workspace, self.config, action, candidate)
+        self.assertEqual(source["content"], target.read_text(encoding="utf-8"))
+        target.write_text("edited_body();", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "继承过程函数.*不能上传"):
+            database_workcopy_edit.run(self.workspace, self.config, "publish-preview", {**identity, "compareMirror": True})
+        revert = self.local("revert-preview", identity)
+        self.local("revert-confirm", identity, reviewId=revert["reviewId"])
+        self.assertEqual(source["content"], target.read_text(encoding="utf-8"))
+
+    def test_reapply_matches_reordered_page_members_and_protects_their_ids(self):
+        a, b = {"id": "A", "name": "A saved"}, {"id": "B", "name": "B saved"}
+        actual = {"pageId": "PG", "pageType": 1, "buttons": [b, a], "anonymous": [{"name": "old"}]}
+        submitted = {**actual, "buttons": [{**a, "name": "A submitted"}, {**b, "name": "B submitted"}],
+                     "anonymous": [{"name": "new"}]}
+        self.sync(pages=[{**self.page, "source_content": json.dumps(actual), "version_mac": "v1"}])
+        identity = self.identity("page")
+        target = self.workspace["checkoutPath"] / identity["sourcePath"]
+        current = {**actual, "buttons": [{**a, "locked": True}, b]}
+        target.write_text(json.dumps(current), encoding="utf-8")
+        operation_id = self.record_page_readback(json.dumps(submitted), json.dumps(actual),
+                                               ["/buttons/0/name", "/buttons/0/id", "/anonymous/0/name"])
+        selected = {"operationId": operation_id, "paths": ["/buttons/0/name"]}
+        review = self.local("reapply-preview", identity, **selected)
+        expected = [{**a, "locked": True}, {**b, "name": "B submitted"}]
+        self.assertEqual(expected, json.loads(review["content"])["buttons"])
+        self.local("reapply-confirm", identity, **selected, reviewId=review["reviewId"])
+        with self.assertRaisesRegex(ValueError, "身份差异"):
+            database_workcopy_edit.run(self.workspace, self.config, "reapply-preview",
+                                       {**identity, "operationId": operation_id, "paths": ["/buttons/0/id"]})
+        self.assertEqual("CONFLICT", self.local("reapply-preview", identity, operationId=operation_id,
+                                                paths=["/anonymous/0/name"])["state"])
+        self.assertEqual(expected, json.loads(target.read_text(encoding="utf-8"))["buttons"])
+
+    def test_sync_failure_restores_checkout_and_baseline_together(self):
+        row = {**self.procedure, "source_content": "old();", "version_mac": "v1"}
+        self.sync(procedures=[row])
+        identity = self.identity("procedure")
+        path = self.workspace["checkoutPath"] / identity["sourcePath"]
+        with patch.object(legacy_source, "_database_index_payload", side_effect=RuntimeError("index failure")):
+            with self.assertRaisesRegex(RuntimeError, "index failure"):
+                self.sync(procedures=[{**row, "source_content": "updated();", "version_mac": "v2"}])
+        indexed, = self.conn.execute("SELECT * FROM gusen_source_record").fetchall()
+        self.assertEqual("v1", indexed["version_mac"])
+        self.assertEqual(b"old();", path.read_bytes())
+        self.assertEqual(b"old();", database_checkout.require(self.workspace, indexed).content)

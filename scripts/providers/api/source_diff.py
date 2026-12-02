@@ -1,69 +1,21 @@
 """Bounded, source-hash-bound raw and semantic PAGE comparisons."""
-from decimal import Decimal, DecimalException
 from pathlib import PurePosixPath
-import json
-import math
 
 from common.page_comparison import render_page_diff
+from . import native_page
 from .client import ApiError
 from .content import source_name
-from .index import _page_data, page_format
+from .index import page_format
+from .page_source import comparison_model, normalize_saved_model
 from .store import ApiStore, digest
 
 
-def _page_views(before, after, metadata, *, conflict=False):
-    def check_float(token):
-        value = float(token)
-        try:
-            exact = Decimal(token)
-        except DecimalException as error:
-            raise ValueError('PAGE 浮点数无法准确比较') from error
-        if not math.isfinite(value) or not exact.is_finite() or exact != Decimal(str(value)):
-            raise ValueError('PAGE 浮点数无法准确比较')
-        return value
-
-    def check_source(text):
-        if text.lstrip('\ufeff \t\r\n').startswith('<'):
-            # Inspect exactly the scalar values the native XML decoder turns
-            # into floats, including numbers inside native attribute maps.
-            from .native_page import _snapshot
-            pending = [_snapshot(text)[1]]
-            while pending:
-                item = pending.pop()
-                if item.kind == 'scalar' and isinstance(item.value, float):
-                    check_float(''.join(item.node.text))
-                if item.inner is not None:
-                    pending.append(item.inner)
-                if isinstance(item.children, dict):
-                    pending.extend(item.children.values())
-                elif isinstance(item.children, list):
-                    pending.extend(item.children)
-            return
-        def unique(pairs):
-            result = {}
-            for key, value in pairs:
-                if key in result:
-                    raise ValueError('PAGE JSON 存在重复属性，身份或内容不明确')
-                result[key] = value
-            return result
-        def reject_constant(value):
-            raise ValueError('PAGE JSON 数值无效：' + value)
-        options = {'object_pairs_hook': unique, 'parse_constant': reject_constant, 'parse_float': check_float}
-        data = json.loads(text, **options)
-        if isinstance(data, str):
-            json.loads(data, **options)
-
-    check_source(before)
-    check_source(after)
-    original = _page_data(before, metadata['pageId'])
-    current = _page_data(after, metadata['pageId'])
-    if conflict:
-        from .page_source import normalize_saved_model
-        original = normalize_saved_model(original)
-        current = normalize_saved_model(current)
-    if conflict:
-        return render_page_diff(original, current, note='可读内容一致。原文格式、键顺序或平台默认值写法可能不同，可选择原始源码对比。')
-    return render_page_diff(original, current)
+def _page_views(before, after, metadata):
+    models = [normalize_saved_model(comparison_model(value, metadata["pageId"])) for value in (before, after)]
+    return render_page_diff(
+        *models, equal=native_page._same,
+        note="可读内容一致。原文格式、键顺序或平台默认值写法可能不同，可选择原始源码对比。",
+    )
 
 
 def read_diff(workspace, path, *, view='auto', offset=0, max_chars=50000, conflict=False):
@@ -89,7 +41,7 @@ def read_diff(workspace, path, *, view='auto', offset=0, max_chars=50000, confli
         try:
             page_kind = page_format(item)
             if page_kind in {'json', 'native-xml'}:
-                before, after, total_changes = _page_views(before, after, item['metadata'], conflict=conflict)
+                before, after, total_changes = _page_views(before, after, item['metadata'])
                 readable = True
             elif page_kind == 'unsupported-xml':
                 message = 'PAGE 格式不支持可读投影，显示原始源码'

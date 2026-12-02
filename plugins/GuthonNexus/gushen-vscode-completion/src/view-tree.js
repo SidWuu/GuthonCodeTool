@@ -53,6 +53,8 @@ class ViewTree {
     this.label=title;
     this.expanded=new Set();
     this.nodes=new Map();
+    // The Webview may still send a click from a tree it has not replaced yet.
+    this.renderedNodes=new Map();
     this.version=0;
     this.disposables=[vscode.window.registerWebviewViewProvider(id,this,{webviewOptions:{retainContextWhenHidden:true}})];
     if(provider.onDidChangeTreeData) this.disposables.push(provider.onDidChangeTreeData(()=>this.refresh()));
@@ -79,16 +81,22 @@ class ViewTree {
     this.selected=undefined;
     this.pendingReveal=undefined;
     this.nodes.clear();
+    this.renderedNodes.clear();
   }
   resolveWebviewView(view) {
     this.view=view;
+    this.renderedNodes.clear();
     view.description=this.projectDescription;
     this.ready=false;
     view.webview.options={enableScripts:true,localResourceRoots:[]};
     const listener=view.webview.onDidReceiveMessage(message=>{
+      if(this.view!==view)return;
       void this.receive(message).catch(error=>this.vscode.window.showErrorMessage(error.message));
     });
-    view.onDidDispose(()=>{listener.dispose();if(this.view===view){this.view=undefined;this.ready=false;this.version++;}});
+    view.onDidDispose(()=>{
+      listener.dispose();
+      if(this.view===view){this.view=undefined;this.ready=false;this.version++;this.renderedNodes.clear();}
+    });
     view.webview.html=treeHtml(this.extensionPath);
   }
   refresh() {
@@ -109,12 +117,13 @@ class ViewTree {
         const key=identity(element,item), duplicate=copies.get(key)||0;
         copies.set(key,duplicate+1);
         const id=parentId+'/'+key+':'+duplicate;
+        if(duplicate===1)nodes.get(parentId+'/'+key+':0').ambiguous=true;
         const capable=!!item.collapsibleState;
         const follows=target===key;
         if(follows && route.length>1)this.expanded.add(id);
         if(follows && route.length===1)revealed=id;
         const open=capable && this.expanded.has(id);
-        nodes.set(id,{element,item,parentId});
+        nodes.set(id,{element,item,parentId,ambiguous:duplicate>0});
         rows.push({id,parentId,depth,label:labels(item.label),code:item.guthonCode,description:typeof item.description==='string'?item.description:'',
           tooltip:typeof item.tooltip==='string'?item.tooltip:labels(item.label), icon:item.iconPath?.id,
           color:item.iconPath?.color?.id,capable,open,action:!!item.command,
@@ -129,10 +138,12 @@ class ViewTree {
     if(generation!==this.version || view!==this.view)return false;
     this.nodes=nodes;
     this.publishedGeneration=generation;
+    this.renderedNodes.set(generation,nodes);
     if(revealed)this.selected=revealed;
     if(!nodes.has(this.selected))this.selected=undefined;
-    await view.webview.postMessage({type:'tree',generation,rows,title:this.title,
+    const delivered=await view.webview.postMessage({type:'tree',generation,rows,title:this.title,
       selected:this.selected,reveal:revealed,focus,notice:this.notice,error});
+    if(delivered===false)this.renderedNodes.delete(generation);
     return !!revealed;
   }
   async receive(message) {
@@ -143,9 +154,21 @@ class ViewTree {
       await this.render(pending?.route,pending?.focus);
       return;
     }
-    if(message?.generation!==this.publishedGeneration)return;
+    const rendered=this.renderedNodes.get(message?.generation);
+    if(!rendered)return;
     const {type,id,command}=message;
+    if(type==='presented'){
+      for(const generation of this.renderedNodes.keys()) {
+        if(generation<message.generation)this.renderedNodes.delete(generation);
+      }
+      return;
+    }
     const node=this.nodes.get(id);
+    if(message.generation!==this.publishedGeneration){
+      const original=rendered.get(id);
+      if(!['select','toggle','open'].includes(type) || !original || !node || original.ambiguous || node.ambiguous
+        || (type==='open' && original.item.command?.command!==node.item.command?.command))return;
+    }
     if(node) {
       this.selected=id;
       if(type==='toggle' && node.item.collapsibleState) {
@@ -186,6 +209,7 @@ class ViewTree {
   dispose() {
     this.version++;
     this.ready=false;
+    this.renderedNodes.clear();
     for(const disposable of this.disposables)disposable.dispose();
     this.view=undefined;
   }

@@ -114,6 +114,7 @@ function render(message) {
   const selectedId=message.reveal || message.selected;
   if(rows.length)select(selectedId || rows[0].id,
     {focus:restoreFocus || !!message.focus,scroll:!!message.reveal,notify:false,mark:!!selectedId});
+  send('presented');
 }
 function activate(row,toggle=false) {
   if(row.capable && (toggle || !row.action))send('toggle',{id:row.id});
@@ -161,7 +162,7 @@ menu.addEventListener('keydown',event=>{
 });
 document.addEventListener('pointerdown',event=>{if(!menu.contains(event.target))closeMenu();});
 window.addEventListener('message',({data})=>{
-  if(data.type==='tree')render(data);
+  if(data.type==='tree' && (generation===undefined || data.generation>generation))render(data);
   if(data.type==='menu' && data.generation===generation && pendingMenu?.id===data.id)
     showMenu(data.items,pendingMenu.x,pendingMenu.y,data.id);
 });

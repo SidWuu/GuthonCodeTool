@@ -58,15 +58,14 @@ class DatabaseProcedureLinksTest(WorkspaceCase):
         self.assertTrue(os.path.isjunction(link) if os.name == "nt" else link.is_symlink())
         self.assertEqual(link.resolve(), target.resolve())
 
-    def test_sync_creates_and_repairs_alias_and_keeps_existing_workcopy(self):
+    def test_sync_creates_and_repairs_alias_and_keeps_checkout_conflict(self):
         with patch("os.symlink", side_effect=OSError(1314, "symlink denied")) if os.name == "nt" else nullcontext():
             self.assertEqual(self.sync(["one", "two"], 1)["changed"], 1)
             self.assert_link(self.alias, self.primary)
 
-            workcopy = legacy_source.create_work_copy_from_row(self.conn, self.config, self.row(1), self.workspace)
-            workcopy_file = Path(workcopy["path"]) / "source.vm"
-            self.assertEqual(workcopy_file.read_text(encoding="utf-8"), "return 1;")
-            workcopy_file.write_text("return 42;", encoding="utf-8")
+            checkout = self.primary / self.relative_script
+            self.assertEqual(checkout.read_text(encoding="utf-8"), "return 1;")
+            checkout.write_text("return 42;", encoding="utf-8")
 
             if os.name == "nt":
                 self.alias.rmdir()
@@ -76,12 +75,13 @@ class DatabaseProcedureLinksTest(WorkspaceCase):
             self.assert_link(self.alias, self.primary)
             self.sync(["one", "two"], 2)
 
-        self.assertEqual(self.read(self.alias), "return 2;")
-        self.assertEqual(workcopy_file.read_text(encoding="utf-8"), "return 42;")
-        self.assertEqual(
-            legacy_source._work_copy_source_relative_path((self.alias / self.relative_script).parent, self.workspace),
-            Path(workcopy["path"]).relative_to(self.workspace["workcopyDir"]),
-        )
+        from common.database_checkout import require
+
+        row, = self.conn.execute("SELECT * FROM gusen_source_record").fetchall()
+        baseline = require(self.workspace, row)
+        self.assertEqual(baseline.content, b"return 2;")
+        self.assertEqual(baseline.ancestor, b"return 1;")
+        self.assertEqual(self.read(self.alias), "return 42;")
 
     def test_existing_relative_symlink_is_reused(self):
         self.sync(["one"], 1)

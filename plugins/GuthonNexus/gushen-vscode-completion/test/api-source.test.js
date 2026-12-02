@@ -1,6 +1,7 @@
+const {sourceSyncLines,uploadResultLines} = require('../src/api/source-results');
 const test=require('node:test');
 const assert=require('node:assert/strict');
-const {ApiSourceUI,buildCatalogTree,identity,sourceSyncLines}=require('../src/api/source-ui');
+const {ApiSourceUI,buildCatalogTree,identity}=require('../src/api/source-ui');
 const {designerHtml,openDesigner}=require('../src/api/designer');
 function fixture() {
   const calls=[],warnings=[],events={},changes=[];
@@ -253,29 +254,44 @@ test('reopened source tree shows persisted diagnostics without rebuilding the in
   assert.deepEqual(calls,['catalog']);
 });
 test('partial upload reports unknown and unattempted files without claiming success',async()=>{
-  const f=fixture(),reports=[];f.vscode.workspace.openTextDocument=async data=>(reports.push(data.content),data);
+  const f=fixture(),reports=[];f.vscode.workspace.openTextDocument=async()=>assert.fail('unexpected result editor');
+  f.ui.getOutput=()=>({showResult:(title,lines)=>reports.push([title,...lines].join('\n'))});
   f.ui.run=async(_key,action,input)=>{
     if(action==='status')return {checkoutPath:'/checkout',files:[]};
     if(action==='read')return {path:input.path,sourceHash:'hash',readonly:false};
-    if(action==='upload')return {operationId:'op',stage:'PARTIAL',complete:false,results:[{path:'a',stage:'UNKNOWN',message:'未确认'}]};throw Error(action);};
-  await f.ui.upload('projects.a',['a','b']);assert.match(reports[0],/UNKNOWN/);assert.match(reports[0],/未执行/);assert.match(reports[0],/完成：否/);
+    if(action==='upload')return {operationId:'op',stage:'PARTIAL',complete:false,results:[{path:'a',stage:'UNKNOWN',code:'READBACK_MISMATCH',message:'未确认'}]};throw Error(action);};
+  await f.ui.upload('projects.a',['a','b']);assert.match(reports[0],/操作编号：op/);assert.match(reports[0],/待核对 1 项 · 未执行 1 项/);
+  assert.match(reports[0],/a · 待核对 · READBACK_MISMATCH · 未确认/);
+  assert.match(reports[0],/b · 未执行/);assert.match(reports[0],/总体结果：未完成（PARTIAL）/);
 });
 test('upload reports platform normalization only for confirmed readback',async()=>{
-  const f=fixture(),reports=[];f.vscode.workspace.openTextDocument=async data=>(reports.push(data.content),data);
+  const f=fixture(),reports=[];f.vscode.workspace.openTextDocument=async()=>assert.fail('unexpected result editor');
+  f.ui.getOutput=()=>({showResult:(title,lines)=>reports.push([title,...lines].join('\n'))});
   f.ui.run=async(_key,action,input)=>{
     if(action==='status')return {checkoutPath:'/checkout',files:[]};
     if(action==='read')return {path:input.path,sourceHash:'hash',readonly:false};
     if(action==='upload')return {stage:'PARTIAL',complete:false,results:[{path:'a',stage:'REMOTE_READBACK_VERIFIED',sourceNormalized:true},{path:'b',stage:'UNKNOWN',sourceNormalized:true}]};throw Error(action);};
-  await f.ui.upload('projects.a',['a','b']);assert.match(reports[0],/"a"：REMOTE_READBACK_VERIFIED；平台已格式化或补全源码/);assert.doesNotMatch(reports[0],/"b"：UNKNOWN；平台已格式化/);
+  await f.ui.upload('projects.a',['a','b']);assert.match(reports[0],/已回读 1 项 · 待核对 1 项/);assert.match(reports[0],/平台规范化并同步到本地 1 项/);
+  assert.doesNotMatch(reports[0],/a · 已回读/);assert.match(reports[0],/b · 待核对/);
+});
+test('upload summaries count all files and bound the list of problems',()=>{
+  const results=Array.from({length:40},(_,index)=>({path:`success-${index}.xml`,stage:'REMOTE_READBACK_VERIFIED'}));
+  const paths=[...results.map(item=>item.path), ...Array.from({length:15},(_,index)=>`remaining-${index}.xml`)];
+  const summary=uploadResultLines({paths,results,complete:false}).join('\n');
+  assert.match(summary,/已回读 40 项 · 未执行 15 项/);
+  assert.match(summary,/remaining-9\.xml · 未执行/);
+  assert.match(summary,/另有 5 项/);
+  assert.doesNotMatch(summary,/success-0|remaining-10/);
 });
 test('upload recovery selects a receipt and only calls verify-upload',async()=>{
-  const f=fixture(),calls=[],reports=[];f.vscode.workspace.openTextDocument=async data=>(reports.push(data.content),data);
+  const f=fixture(),calls=[],reports=[];f.vscode.workspace.openTextDocument=async()=>assert.fail('unexpected result editor');
+  f.ui.getOutput=()=>({showResult:(title,lines)=>reports.push([title,...lines].join('\n'))});
   f.vscode.window.showQuickPick=async items=>items[0];f.ui.run=async(_key,action,input)=>{calls.push({action,input});
     if(action==='history')return {operations:[{kind:'upload',operationId:'op',stage:'PARTIAL',paths:['a'],results:[{stage:'UNKNOWN'}]}]};
-    if(action==='verify-upload')return {operationId:'op',stage:'PARTIAL',complete:false,mutationRetried:false,results:[{stage:'UNKNOWN'}]};
+    if(action==='verify-upload')return {operationId:'op',stage:'PARTIAL',complete:false,mutationRetried:false,results:[{path:'a',stage:'UNKNOWN'}]};
     if(action==='status')return {checkoutPath:'/checkout',files:[]};throw Error(action);};
   await f.ui.verifyUpload('projects.a');assert.deepEqual(calls.find(x=>x.action==='verify-upload').input,{operationId:'op'});
-  assert.equal(calls.some(x=>x.action==='upload'),false);assert.match(reports[0],/重放上传：否/);
+  assert.equal(calls.some(x=>x.action==='upload'),false);assert.match(reports[0],/本次仅核对原上传/);
 });
 function conflictResponse(input,local,remote,{remoteHash='rh',pageSource,readable}={}) {
   const revision={path:input.path,sourceHash:'lh',remoteHash,metadata:{pageSource}};
@@ -372,7 +388,8 @@ test('auto refresh reports a resolved PAGE even when a companion still conflicts
   assert.equal(notice.mock.callCount(),1);
 });
 test('database structure sync requires explicit confirmation and reports verification boundary',async()=>{
-  const f=fixture(),calls=[],reports=[];f.vscode.workspace.openTextDocument=async data=>(reports.push(data.content),data);
+  const f=fixture(),calls=[],reports=[];f.vscode.workspace.openTextDocument=async()=>assert.fail('unexpected result editor');
+  f.ui.getOutput=()=>({showResult:(title,lines)=>reports.push([title,...lines].join('\n'))});
   f.vscode.window.showWarningMessage=async()=> '执行结构同步';
   f.ui.run=async(_key,action,input)=>{calls.push({action,input});if(action==='status')return {checkoutPath:'/checkout',files:[]};
     if(action==='read')return {metadata:{sourceType:'table'}};if(action==='sync-database')return {stage:'PLATFORM_ACKNOWLEDGED',databaseVerification:'NOT_PERFORMED'};throw Error(action);};
@@ -419,10 +436,10 @@ test('native XML designer refuses a backend identity or inherited-content mismat
   assert.equal(calls.includes('write'),false);assert.match(f.warnings.at(-1),/未确认/);
 });
 
-test('pull report distinguishes successful downloads from incomplete indexes and lists diagnostics',()=>{
-  const lines=sourceSyncLines('projects.a',{complete:false,downloadComplete:true,updated:['a'],preserved:[],conflicts:[],index:{complete:false,diagnosticCount:273,diagnostics:[{path:'a.xml',code:'PARSE',message:'无法解析'}],truncated:true}}).join('\n');
+test('pull summary distinguishes successful downloads from incomplete indexes',()=>{
+  const lines=sourceSyncLines({operationId:'pull-1',complete:false,downloadComplete:true,updated:['a'],preserved:[],conflicts:[],index:{complete:false,diagnosticCount:273,diagnostics:[{path:'a.xml',code:'PARSE',message:'无法解析'}],truncated:true}}).join('\n');
   assert.match(lines,/总体结果：未完成/);assert.match(lines,/文件拉取与合并：完成/);assert.match(lines,/索引结果：未完成/);
-  assert.match(lines,/索引诊断数量：273/);assert.match(lines,/a\.xml/);assert.match(lines,/诊断列表已截断/);
+  assert.match(lines,/操作编号：pull-1/);assert.match(lines,/索引诊断数量：273/);assert.doesNotMatch(lines,/a\.xml/);
 });
 test('source view retains last partial-index diagnostic count after refresh',async()=>{
   const f=fixture();f.ui.run=async()=>({objects:[{path:'a.gss'}],indexGeneration:'g',partialSourceCount:2});
@@ -432,12 +449,14 @@ test('source view retains last partial-index diagnostic count after refresh',asy
   f.ui.setIndexResult('projects.a',{complete:true,diagnosticCount:0});assert.equal(f.ui.indexDiagnostics.has('projects.a'),false);
 });
 test('local change bundle import previews and confirms the same plan without uploading',async()=>{
-  const f=fixture(),calls=[],reports=[];f.vscode.workspace.openTextDocument=async data=>(reports.push(data.content),data);
+  const f=fixture(),calls=[],reports=[],summaries=[];f.vscode.workspace.openTextDocument=async data=>(reports.push(data.content),data);
+  f.ui.getOutput=()=>({showResult:(title,lines)=>summaries.push([title,...lines].join('\n'))});
   f.vscode.window.showOpenDialog=async()=>[{fsPath:'/tmp/change.json'}];f.vscode.window.showWarningMessage=async()=> '确认导入';
   f.ui.run=async(_key,action,input)=>{calls.push({action,input});if(action==='status')return {checkoutPath:'/checkout',files:[]};
     if(action==='import-changes')return input.apply?{stage:'LOCAL_WRITE_VERIFIED',operationId:'op',applied:[{path:'a'}]}:{complete:true,planHash:'plan',changes:[{path:'a'}],conflicts:[]};throw Error(action);};
   await f.ui.importChanges('projects.a');assert.deepEqual(calls.filter(x=>x.action==='import-changes').map(x=>x.input),[{input:'/tmp/change.json'},{input:'/tmp/change.json',apply:true,planHash:'plan'}]);
-  assert.equal(calls.some(x=>x.action==='upload'),false);assert.match(reports.at(-1),/未上传/);
+  assert.equal(calls.some(x=>x.action==='upload'),false);assert.equal(reports.length,1);assert.match(reports[0],/API 修改包预览/);
+  assert.match(summaries[0],/操作编号：op/);assert.match(summaries[0],/本地写入：1 个/);
 });
 test('conflicted change bundle is displayed but never applied',async()=>{
   const f=fixture(),calls=[];f.vscode.workspace.openTextDocument=async data=>data;f.vscode.window.showOpenDialog=async()=>[{fsPath:'/tmp/change.json'}];
@@ -445,7 +464,8 @@ test('conflicted change bundle is displayed but never applied',async()=>{
   await f.ui.importChanges('projects.a');assert.equal(calls.filter(x=>x.action==='import-changes').length,1);
 });
 test('bulk revert binds every path to its observed hash and reports partial failure',async()=>{
-  const f=fixture(),calls=[],reports=[];f.vscode.workspace.openTextDocument=async data=>(reports.push(data.content),data);
+  const f=fixture(),calls=[],reports=[];f.vscode.workspace.openTextDocument=async()=>assert.fail('unexpected result editor');
+  f.ui.getOutput=()=>({showResult:(title,lines)=>reports.push([title,...lines].join('\n'))});
   f.vscode.window.showWarningMessage=async()=> '还原';f.ui.run=async(_key,action,input)=>{calls.push({action,input});
     if(action==='status')return {checkoutPath:'/checkout',files:[]};if(action==='read')return {sourceHash:`hash-${input.path}`,readonly:false};
     if(action==='revert'){if(input.path==='b')throw Error('未知');return {operationId:'op'};}throw Error(action);};

@@ -112,9 +112,15 @@ async function handleBridgeEvent(event, command, simulateDatabaseProcedure) {
       else {
         await chrome.scripting.executeScript({target:{tabId:tab.id},world:'MAIN',files:['database-procedure.js']});
         const results = await chrome.scripting.executeScript({target:{tabId:tab.id},world:'MAIN',
-          func:input=>runDatabaseProcedure(input),args:[{action,target,evidence:evidence ?? null,
+          func:async input=>{
+            try { return {ok:true, data:await runDatabaseProcedure(input)}; }
+            catch (error) { return {ok:false, message:typeof error?.message === 'string' ? error.message : String(error)}; }
+          },args:[{action,target,evidence:evidence ?? null,
             systemId:target.systemId,dataSourceId:target.dataSourceId}]});
-        data = results?.[0]?.result;
+        const result = results?.[0]?.result;
+        if (!result) throw new Error('DATABASE 原生回执不可用');
+        if (!result.ok) throw new Error(result.message || 'DATABASE 原生调用失败');
+        data = result.data;
         if (!data) throw new Error('DATABASE 原生回执不可用');
       }
       await bridgeRequest(databasePage ? '/databasePageResult' : '/navigationResult', {...binding, ok:true, data});

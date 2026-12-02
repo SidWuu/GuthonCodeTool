@@ -7,15 +7,19 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+from decimal import Decimal, DecimalException
 import hashlib
 import json
+import math
 from urllib.parse import quote
 
 from common import page_editor
+from common.page_merge import merge_page_models
 from common.persistence import atomic_text
 from .client import ApiError
 from .download import BASE, SourceFile, page_source_path, required
 from . import native_page
+from .progress import emit
 
 READ = "/develop/dev/pages/getPageModuleXml.htm"
 INFO = "/develop/dev/pages/getPageBaseInfo.htm"
@@ -34,10 +38,61 @@ def structured(metadata, path=""):
     return metadata.get("sourceType", "page") == "page" and str(metadata.get("pageType", "")) != "0" and not path.lower().endswith(".gss")
 
 
+def has_editable_baseline(metadata):
+    return metadata.get("pageSource") == ORIGIN and metadata.get("nativeState") not in {"ABSENT", "METADATA_ONLY"}
+
+
 def model(text):
     value = native_page.decode(text) if text.lstrip("\ufeff \t\r\n").startswith("<") else page_editor._data(text)[0]
     if not isinstance(value, dict) or not isinstance(value.get("pageId"), str) or not value["pageId"]:
         raise ApiError("API_PAGE_NATIVE_INVALID", "PAGE 原生模型缺少页面编码")
+    return value
+
+
+def comparison_model(text, page_id):
+    """Decode a PAGE without treating ambiguous values as equivalent."""
+    def check_float(token):
+        value = float(token)
+        try:
+            exact = Decimal(token)
+        except DecimalException as error:
+            raise ValueError("PAGE 浮点数无法准确比较") from error
+        if not math.isfinite(value) or exact != Decimal(str(value)):
+            raise ValueError("PAGE 浮点数无法准确比较")
+        return value
+
+    if text.lstrip("\ufeff \t\r\n").startswith("<"):
+        root = native_page._snapshot(text)[1]
+        pending = [root]
+        while pending:
+            item = pending.pop()
+            if item.kind == "scalar" and isinstance(item.value, float):
+                check_float("".join(item.node.text))
+            if item.inner is not None:
+                pending.append(item.inner)
+            if isinstance(item.children, dict):
+                pending.extend(item.children.values())
+            elif isinstance(item.children, list):
+                pending.extend(item.children)
+        value = root.value
+    else:
+        def unique(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("PAGE JSON 存在重复属性，身份或内容不明确")
+                result[key] = value
+            return result
+
+        def reject_constant(token):
+            raise ValueError("PAGE JSON 数值无效：" + token)
+
+        options = {"object_pairs_hook": unique, "parse_constant": reject_constant, "parse_float": check_float}
+        value = json.loads(text, **options)
+        if isinstance(value, str):
+            value = json.loads(value, **options)
+    if not isinstance(value, dict) or value.get("pageId") != str(page_id):
+        raise ValueError("PAGE 正文编码与元数据不一致")
     return value
 
 
@@ -64,7 +119,6 @@ def read(client, metadata, *, check_info=False, require_checkout_owner=True):
     identity = f"子系统 {metadata['systemId']} / PAGE {metadata['pageId']}"
 
     def invalid(reason):
-        from .progress import emit
         emit(f"原生 PAGE 校验失败 · {json.dumps(identity, ensure_ascii=False)} · {reason}")
         return ApiError("API_PAGE_NATIVE_INVALID", f"{identity} 的原生应答{reason}")
 
@@ -143,13 +197,29 @@ def cached_snapshot(source, cached):
     return None
 
 
-def from_bulk(source, store):
+def from_bulk(client, source, store):
     if source.kind != "page" or not structured(source.metadata, source.path):
         return source
     cached = baseline(store, source.path)
     snapshot = cached_snapshot(source, cached)
     if snapshot is not None and snapshot.model is not None:
         return as_file(snapshot, source, template=cached["baseContent"])
+    if cached and not cached["readonly"] and has_editable_baseline(cached["metadata"]):
+        try:
+            edited = store._path(source.path).read_bytes() != cached["baseContent"].encode("utf-8")
+        except FileNotFoundError:
+            edited = False
+        if edited:
+            # Compare edited PAGEs against native source when the catalog version changes.
+            # Keep the bulk export as a read-only fallback if the target cannot be verified.
+            try:
+                snapshot = read(client, source.metadata)
+                if snapshot.version:
+                    return as_file(snapshot, source, template=cached["baseContent"])
+            except ApiError as error:
+                if error.code in {"API_LOGIN_REQUIRED", "API_IDENTITY_MISMATCH"}:
+                    raise
+                emit(f"批量更新未取得编辑中的 PAGE 原生源码 · {json.dumps(source.path, ensure_ascii=False)} · {error.code}")
     return SourceFile(source.path, source.content, source.kind,
                       {**source.metadata, "pageSource": BATCH_EXPORT}, readonly=True)
 
@@ -199,6 +269,8 @@ _SEARCH_TEXT_FIELD_ZERO_DEFAULTS = {
     "isRowSpanning", "isTrimValue", "isUseMaxEdit", "pcAndH5",
 }
 _MAIN_TABLE_CHILD_ZERO_DEFAULTS = {"datasource": {"isProduct"}, "params": {"isNeedSum"}}
+_MAIN_TABLE_BUTTON_ZERO_DEFAULTS = {"isInGlobalTran", "isMoreBnt", "isProduct", "pcAndH5"}
+_MODAL_SAVE_BUTTON_ZERO_DEFAULTS = {"isDisDbClick", "isDisabled", "isHide", "isMoreBnt", "pcAndH5"}
 
 
 def normalize_saved_model(model):
@@ -214,17 +286,24 @@ def normalize_saved_model(model):
         member_type = value.get("type") if len(location) >= 2 and location[-2] == "fields" else None
         table_column = owner_component == "table-main" and member_type in ("text", "datetime")
         search_text = owner_component == "search-box" and member_type == "text"
+        table_button = owner_component == "table-main" and location[-2:-1] == ("buttons",)
         if table_column:
             zero_defaults = _MAIN_TABLE_COLUMN_ZERO_DEFAULTS
         elif search_text:
             zero_defaults = _SEARCH_TEXT_FIELD_ZERO_DEFAULTS
+        elif table_button:
+            zero_defaults = _MAIN_TABLE_BUTTON_ZERO_DEFAULTS
+        elif location == ("modalSaveBnt",):
+            zero_defaults = _MODAL_SAVE_BUTTON_ZERO_DEFAULTS
         elif owner_component == "table-main":
             zero_defaults = _MAIN_TABLE_CHILD_ZERO_DEFAULTS.get(location[-1], ())
         else:
             zero_defaults = ()
         result = {}
         for key, item in value.items():
-            child_owner = component if key in {"fields", "datasource", "params"} else None
+            if table_button and key == "authHide" and native_page._same(item, {"hideType": 0, "isUse": 0}):
+                continue
+            child_owner = component if key in {"fields", "buttons", "datasource", "params"} else None
             item = clean(item, location + (key,), owner_component=child_owner)
             if item is None or item == "" or item == {} or item == []:continue
             if key in zero_defaults and type(item) in (int, float) and item == 0:
@@ -250,6 +329,41 @@ def saved_model_matches(candidate, received):
     return native_page._same(normalize_saved_model(candidate), normalize_saved_model(received))
 
 
+def checkout_matches(base, local, page_id):
+    """Recognize formatting-only checkout changes when both originals can be compared."""
+    try:
+        return saved_model_matches(comparison_model(base, page_id), comparison_model(local, page_id))
+    except (ValueError, TypeError, RecursionError):
+        return False
+
+
+def merge_checkout(base, local, remote, path, metadata):
+    """Apply local PAGE changes to the actual incoming model, retaining its XML representation."""
+    if local in (base, remote):
+        return remote
+    try:
+        models = [comparison_model(text, metadata["pageId"]) for text in (base, local, remote)]
+        projected = [normalize_saved_model(value) for value in models]
+        if native_page._same(projected[1], projected[0]) or native_page._same(projected[1], projected[2]):
+            return remote
+        if remote == base:
+            return local
+        merged, conflicts = merge_page_models(models, projected, equal=native_page._same, native_only=True)
+        if conflicts:
+            return None
+        if remote.lstrip("\ufeff \t\r\n").startswith("<"):
+            raw, root = native_page._snapshot(remote)
+            candidate = native_page._render_model(raw, root, merged, {})
+        else:
+            candidate = json.dumps(merged, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        from .content import validate_candidate
+
+        validate_candidate(path, metadata, remote, candidate)
+        return candidate
+    except (ValueError, TypeError, RecursionError, ApiError):
+        return local if remote == base else None
+
+
 def save(client, snapshot, metadata, candidate):
     if snapshot.version is None:
         raise ApiError("API_PAGE_NATIVE_VERSION_REQUIRED", "原生保存必须绑定当前源码版本")
@@ -270,8 +384,9 @@ def _verified_upload_file(client, source, result, candidate):
     # Acknowledged saves are checked by exact version and model. Checkout ownership
     # still applies before any save and when no accepted version was recorded.
     verified = read(client, source.metadata, check_info=True, require_checkout_owner=not accepted_version)
-    if ((accepted_version and verified.version != accepted_version)
-            or not saved_model_matches(candidate, verified.model)):
+    if accepted_version and verified.version != accepted_version:
+        raise ApiError("API_PAGE_NATIVE_READBACK_MISMATCH", "原生 PAGE 回读版本与保存回执不一致，结果待核对；未重复上传")
+    if not saved_model_matches(candidate, verified.model):
         raise ApiError("API_PAGE_NATIVE_READBACK_MISMATCH", "原生 PAGE 回读与提交模型不一致，结果待核对；未重复上传")
     accepted = as_file(verified, source, template=source.content)
     proof = {
