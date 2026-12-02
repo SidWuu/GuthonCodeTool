@@ -299,7 +299,7 @@ test('explicit SVN comparison opens both snapshots with PAGE projection, raw ove
 test('SVN submission lists selected paths without opening differences and retains scoped review', async () => {
   const { registerLegacyProjects } = require('../src/legacy-project');
   class EventEmitter { constructor() { this.event = () => ({ dispose() {} }); } fire() {} dispose() {} }
-  const subscriptions = [], requests = [], picks = [], confirmations = [], diffTabs = [];
+  const subscriptions = [], requests = [], picks = [], confirmations = [], diffTabs = [], output = [];
   const workspace = { workspaceKey: 'projects.demo', displayName: 'Demo', checkoutLayout: 'manifest-working-copies' };
   const candidates = [
     { id: 'target', path: 'pages/target.json', workingCopyId: 'trade' },
@@ -311,13 +311,13 @@ test('SVN submission lists selected paths without opening differences and retain
   const legacy = registerLegacyProjects({
     vscode: { EventEmitter, Uri: { from: value => value },
       workspace: { textDocuments: [], registerTextDocumentContentProvider: () => ({ dispose() {} }),
-        openTextDocument: async document => document },
+        openTextDocument: async () => assert.fail('unexpected result editor') },
       commands: { async executeCommand(command, _before, _after, title) {
         assert.equal(command, 'vscode.diff');
         diffTabs.push(title);
       } },
       window: {
-        showInformationMessage: () => {}, showTextDocument: async () => {},
+        showInformationMessage: () => {}, showTextDocument: async () => assert.fail('unexpected result editor'),
         showQuickPick: async (items, options) => { picks.push({ items, options }); return selectGroup ? items : items.slice(-1); },
         showInputBox: async () => 'fixture message',
         showWarningMessage: async (title, options, action) => { confirmations.push({ title, options }); return accept ? action : undefined; },
@@ -325,6 +325,7 @@ test('SVN submission lists selected paths without opening differences and retain
     },
     context: { subscriptions }, getTool: () => ({ toolHome: '/fixture' }), sourceTree: { refresh() {} },
     refreshProjects: async () => {},
+    getOutput: () => ({showResult:(title, lines) => output.push([title,...lines].join('\n'))}),
     processClient: { async request(_tool, command, args, key, input) {
       assert.equal(command, 'svn');
       assert.equal(key, workspace.workspaceKey);
@@ -332,6 +333,7 @@ test('SVN submission lists selected paths without opening differences and retain
       if (args[0] === 'scm-session') return { ok: true, sessionId: 'session' };
       if (args[0].endsWith('-preview')) return { ok: true, sessionId: 'session', selectionToken: 'token', candidates };
       if (args[0] === 'diff') return { ok: true, workspaceKey: key, path: args[2], baseContent: 'old', workingContent: 'new' };
+      if (args[0] === 'platform-save') return {ok:true,deliveryId:'delivery',revisions:['9','10']};
       return { ok: true };
     } },
   });
@@ -345,6 +347,8 @@ test('SVN submission lists selected paths without opening differences and retain
       assert.equal(diffTabs.length, previousDiffs + Number(action === 'revert'));
     }
     assert.deepEqual(writes()[1].input, { message: 'fixture message' });
+    assert.match(output[0], /SVN 撤回结果[\s\S]*已撤回 1 个文件/);
+    assert.match(output[1], /SVN 提交结果[\s\S]*回执编号：delivery[\s\S]*r9、r10/);
     assert.equal(picks.length, 0);
     accept = false;
     await legacy.review(workspace, 'revert', { sourcePath: candidates[0].path });
@@ -634,6 +638,7 @@ test('DATABASE SCM opens readonly diffs and restores only confirmed, current sel
     let approve = false;
     let selected = workspace;
     const legacy = registerLegacyProjects({
+        getOutput:() => ({showResult:(title,lines) => reports.push([title,...lines].join('\n'))}),
         context: { subscriptions }, sourceTree: { refresh() {} }, getSelected: async () => selected,
         getTool: () => ({ toolHome: '/fixture' }), getWorkspaces: async () => [workspace],
         vscode: { scm, Uri: { from: value => value },
@@ -651,7 +656,7 @@ test('DATABASE SCM opens readonly diffs and restores only confirmed, current sel
                     assert.doesNotMatch(options.detail, /other\/raw\.json/);
                     if (approve) return action;
                 },
-                async showTextDocument(document) { reports.push(document.content); },
+                showTextDocument:async()=>assert.fail('unexpected result editor'),
             },
         },
         processClient: { async request(_tool, command, [action], key, input) {
@@ -696,7 +701,7 @@ test('DATABASE SCM opens readonly diffs and restores only confirmed, current sel
     approve = true;
     await legacy.databaseScmAction('revert', rows);
     assert.deepEqual(sent, [page.sourceId, procedure.sourceId]);
-    assert.match(reports[0], /page\/raw\.json · 已恢复到同步镜像/);
+    assert.match(reports[0], /已退回 1 项 · 待核对或保留 2 项/);
     assert.match(reports[0], /proc\/source\.vm · 退回未确认/);
     assert.equal(control.count, 3);
     selected = undefined;
@@ -873,6 +878,7 @@ test('DATABASE SCM batches selected PAGE and procedure uploads with one confirma
         dataSourceId:'DS-1', origin, version:'proc-v1', contentHash:createHash('sha256').update('before').digest('hex')};
     const subscriptions = [], confirmations = [], sends = [], errors = [], reports = [];
     const legacy = registerLegacyProjects({
+        getOutput:() => ({appendLine(){},showResult:(title,lines) => reports.push([title,...lines].join('\n'))}),
         context:{subscriptions}, getTool:() => ({toolHome:'/fixture'}), getWorkspaces:async () => [workspace],
         sourceTree:{refresh() {}}, getSelected:async () => workspace, databasePublicationMode:async () => 'manual',
         async reviewDatabaseUpload() { assert.fail('SCM already supplied the selected files'); },
@@ -895,7 +901,8 @@ test('DATABASE SCM batches selected PAGE and procedure uploads with one confirma
         async databasePublicationRequest(_home, route, input) {
             assert.equal(route, '/databaseProcedurePublish');
             sends.push(input.sourceId);
-            return input.sourceId === page.sourceId ? {target:nativePage, state:'VERIFIED'}
+            return input.sourceId === page.sourceId ? {target:nativePage, state:'VERIFIED',
+                pageDifferences:{total:341, reviewCount:2, formatCount:339, changes:[]}}
                 : {target:nativeProcedure, state:'NOT_WRITTEN', reason:'CHECKED_OUT_BY_OTHER'};
         },
         vscode:{scm, EventEmitter:class {event = () => ({dispose() {}}); fire() {} dispose() {}},
@@ -913,7 +920,7 @@ test('DATABASE SCM batches selected PAGE and procedure uploads with one confirma
                     confirmations.push({message, detail:options.detail});
                     return action;
                 },
-                async showTextDocument(doc) {reports.push(doc.content);},
+                showTextDocument:async()=>assert.fail('unexpected result editor'),
                 showErrorMessage:message => errors.push(message),
             }},
         processClient:{async request(_tool, command, [action], key, input) {
@@ -940,8 +947,156 @@ test('DATABASE SCM batches selected PAGE and procedure uploads with one confirma
     assert.match(confirmations[0].detail, /blocked\/raw\.json · 未进入本次上传/);
     assert.match(confirmations[0].detail, /conflict\/raw\.json · 未进入本次上传/);
     assert.match(reports[0], /\/views\/rows\/0\/component\/fields\/1\/width/);
-    assert.match(reports[0], /谷神与本地只读源码均已更新/);
-    assert.match(reports[0], /这个函数已被其他账号签出/);
+    const result = reports.find(report => report.startsWith('DATABASE 上传结果'));
+    assert.match(result, /谷神与本地只读源码均已更新/);
+    assert.match(result, /回读需核对 2 项，平台格式整理 339 项/);
+    assert.match(result, /这个函数已被其他账号签出/);
+});
+
+test('DATABASE checkout previews and confirms selected upload readback differences', async t => {
+    const {registerLegacyProjects} = require('../src/legacy-project');
+    const workspace = {workspaceKey:'projects.db', sourceMode:'database', root:'/fixture/db', displayName:'Fixture',
+        databaseCheckout:true, checkoutPath:'/fixture/db/checkout'};
+    const sourceIdentity = {recordId:4, sourceId:'PG-FORM', sourcePath:'page/raw.json'};
+    const target = {pageId:'PG-FORM', pageAlias:'PG-FORM'};
+    const operation = {operationId:'a'.repeat(64), state:'SAVED_WITH_DIFFERENCES', canCompareReadback:true, target};
+    const archived = {operationId:'b'.repeat(64), state:'SAVED_WITH_DIFFERENCES', target};
+    const submittedContent = JSON.stringify({pageType:1, title:'local'});
+    const actualContent = JSON.stringify({pageType:1, title:'saved'});
+    const calls = [], diffs = [], subscriptions = [], notices = [];
+    const legacy = registerLegacyProjects({
+        context:{subscriptions}, getTool:() => ({toolHome:'/fixture'}), getSelected:async () => workspace,
+        getWorkspaces:async () => [workspace], sourceTree:{refresh() {}}, databasePublicationMode:async () => 'manual',
+        databasePublicationRequest:async (_home, route) => route === '/databaseProcedureOperations' ? {operations:[archived, operation]}
+            : {sourceIdentity, target, submittedContent, actualContent,
+                pageDifferences:{total:1, changes:[{pointer:'/title',kind:'modified'}]}},
+        processClient:{async request(_tool, _command, [action], _key, input) {
+            if (action === 'review-workcopies') return {ok:true, items:[]};
+            calls.push({action,input});
+            if (action === 'reapply-preview') return {ok:true, state:'READY', reviewId:'review',
+                baseContent:actualContent, content:submittedContent};
+            return {ok:true, sourceHash:'saved'};
+        }},
+        vscode:{EventEmitter:class {event = () => ({dispose() {}}); fire() {} dispose() {}},
+            Uri:{from:value=>value}, commands:{async executeCommand(_command, _left, _right, title) {diffs.push(title);}},
+            workspace:{textDocuments:[], registerTextDocumentContentProvider:() => ({dispose() {}})},
+            window:{
+                async showQuickPick(items, options) {
+                    if (options?.canPickMany) return [items[0]];
+                    return items.find(item => item.differences) || items[0];
+                },
+                async showInformationMessage(message, action) {notices.push(message); return action;},
+                async showWarningMessage(_message, _options, action) {return action;},
+                showErrorMessage:assert.fail,
+            }},
+    });
+    t.after(() => subscriptions.forEach(subscription => subscription.dispose()));
+    await legacy.action(workspace, 'changes');
+    assert.deepEqual(calls.map(call => call.action), ['reapply-preview', 'reapply-confirm']);
+    assert.deepEqual(calls[0].input, {...sourceIdentity, operationId:operation.operationId, paths:['/title']});
+    assert.deepEqual(calls[1].input, {...sourceIdentity, operationId:operation.operationId, paths:['/title'], reviewId:'review'});
+    assert.equal(diffs.length, 2);
+    assert.match(notices.at(-1), /已重新应用/);
+});
+
+test('DATABASE PAGE readback shows both comparisons and only reapplies explicitly safe readback changes', async t => {
+    const {registerLegacyProjects} = require('../src/legacy-project');
+    const workspace = {workspaceKey:'projects.db', sourceMode:'database', root:'/fixture/db', displayName:'Fixture',
+        databaseCheckout:true, checkoutPath:'/fixture/db/checkout'};
+    const sourceIdentity = {recordId:4, sourceId:'PG-FORM', sourcePath:'page/raw.json'};
+    const target = {pageId:'PG-FORM', pageAlias:'Form'};
+    const operation = {operationId:'a'.repeat(64), state:'VERIFIED', canCompareReadback:true, target};
+    const calls = [], diffs = [], reports = [], subscriptions = [], choices = [];
+    const legacy = registerLegacyProjects({
+        context:{subscriptions}, getTool:() => ({toolHome:'/fixture'}), getSelected:async () => workspace,
+        getWorkspaces:async () => [workspace], sourceTree:{refresh() {}}, databasePublicationMode:async () => 'manual',
+        databasePublicationRequest:async (_home, route, input) => route === '/databaseProcedureOperations' ? {operations:[operation]}
+            : input.includeBefore ? {baseContent:'{"title":"old"}'} : {
+            sourceIdentity, target, submittedContent:'{"title":"local"}', actualContent:'{"title":"saved"}',
+            pageDifferences:{total:1, changes:[{pointer:'/wrong',kind:'modified',canReapply:true}]},
+            pageComparison:{
+                submitted:{total:1, formatCount:0, changes:[{pointer:'/title',kind:'modified',label:'标题',before:'"old"',after:'"local"',canReapply:false}]},
+                readback:{total:3, formatCount:2, changes:[
+                    {pointer:'/title',kind:'modified',label:'标题',before:'"local"',after:'"saved"',canReapply:true},
+                    {pointer:'/identity',kind:'modified',label:'身份',before:'"A"',after:'"B"',canReapply:false},
+                ], formatChanges:[{pointer:'/empty',kind:'removed',label:'空配置',before:'{}',after:'（缺省）',canReapply:false}]},
+            },
+        },
+        processClient:{async request(_tool, _command, [action], _key, input) {
+            if (action === 'review-workcopies') return {ok:true, items:[]};
+            calls.push({action,input});
+            if (action === 'reapply-preview') return {ok:true, state:'READY', reviewId:'review', baseContent:'{}', content:'{"title":"local"}'};
+            return {ok:true, sourceHash:'saved'};
+        }},
+        vscode:{EventEmitter:class {event = () => ({dispose() {}}); fire() {} dispose() {}},
+            Uri:{from:value=>value}, commands:{async executeCommand(_command, _left, _right, title) {diffs.push(title);}},
+            workspace:{textDocuments:[], registerTextDocumentContentProvider:() => ({dispose() {}}),
+                async openTextDocument(document) {return document;}},
+            window:{
+                async showTextDocument(document) {reports.push(document.content);},
+                async showQuickPick(items, options) {
+                    if (options?.canPickMany) {
+                        assert.deepEqual(items.map(item => item.change.pointer), ['/title']);
+                        return items;
+                    }
+                    if (options?.title === '上传回读差异') {
+                        choices.push(items.map(item => item.action));
+                        return items.find(item => item.action === ['submitted', 'readback', 'format', 'reapply'][choices.length - 1]);
+                    }
+                    return items.find(item => item.differences) || items[0];
+                },
+                async showInformationMessage() {}, async showWarningMessage(_message, _options, action) {return action;},
+                showErrorMessage:assert.fail,
+            }},
+    });
+    t.after(() => subscriptions.forEach(subscription => subscription.dispose()));
+    await legacy.action(workspace, 'changes');
+    assert.match(reports[0], /本次提交 · 上传前平台版本 → 上传候选/);
+    assert.match(reports[0], /实际保存 · 上传候选 → 谷神实际保存/);
+    assert.match(reports[0], /标题 · \/title · 变更[\s\S]*之前："local"[\s\S]*之后："saved"/);
+    assert.match(reports[0], /需核对 3 项，平台格式整理 2 项/);
+    assert.match(reports[0], /另有 1 项差异未列出/);
+    assert.doesNotMatch(reports[0], /空配置/);
+    assert.match(reports[1], /空配置 · \/empty/);
+    assert.match(reports[1], /另有 1 项未列出/);
+    assert.deepEqual(choices[0], ['readback', 'submitted', 'format', 'reapply']);
+    assert.match(diffs[0], /上传前平台版本 ↔ 上传候选/);
+    assert.match(diffs[1], /上传候选 ↔ 谷神实际保存/);
+    assert.deepEqual(calls[0].input.paths, ['/title']);
+    assert.deepEqual(calls.map(call => call.action), ['reapply-preview', 'reapply-confirm']);
+});
+
+test('DATABASE historical PAGE comparison explains missing upload base and does not offer unsafe reapply', async t => {
+    const {registerLegacyProjects} = require('../src/legacy-project');
+    const workspace = {workspaceKey:'projects.db', sourceMode:'database', root:'/fixture/db', displayName:'Fixture',
+        databaseCheckout:true, checkoutPath:'/fixture/db/checkout'};
+    const target = {pageId:'PG-FORM', pageAlias:'Form'};
+    const operation = {operationId:'a'.repeat(64), canCompareReadback:true, target};
+    const subscriptions = [], reports = [];
+    const legacy = registerLegacyProjects({
+        context:{subscriptions}, getTool:() => ({toolHome:'/fixture'}), getSelected:async () => workspace,
+        getWorkspaces:async () => [workspace], sourceTree:{refresh() {}}, databasePublicationMode:async () => 'manual',
+        databasePublicationRequest:async (_home, route) => route === '/databaseProcedureOperations' ? {operations:[operation]} : {
+            target, sourceIdentity:{sourcePath:'page/raw.json'}, submittedContent:'{}', actualContent:'{}',
+            pageComparison:{submitted:null, readback:{total:1,formatCount:0,changes:[{pointer:'/id',kind:'modified',canReapply:false}]}},
+        },
+        processClient:{async request() {return {ok:true,items:[]};}},
+        vscode:{EventEmitter:class {event = () => ({dispose() {}}); fire() {} dispose() {}},
+            workspace:{textDocuments:[], registerTextDocumentContentProvider:() => ({dispose() {}}),
+                async openTextDocument(document) {return document;}},
+            window:{async showTextDocument(document) {reports.push(document.content);},
+                async showQuickPick(items, options) {
+                    if (options?.title === '上传回读差异') {
+                        assert.deepEqual(items.map(item => item.action), ['readback']);
+                        return undefined;
+                    }
+                    return items.find(item => item.differences) || items[0];
+                }, showErrorMessage:assert.fail},
+        },
+    });
+    t.after(() => subscriptions.forEach(subscription => subscription.dispose()));
+    await legacy.action(workspace, 'changes');
+    assert.match(reports[0], /上传前平台正文未记录/);
 });
 
 test('DATABASE can close an unchanged upload only after the user confirms the verified original version', async t => {
@@ -999,6 +1154,7 @@ test('DATABASE verifies selected upload records and confirms closure only for un
     }));
     const subscriptions = [], checks = [], reports = [], confirmations = [];
     const legacy = registerLegacyProjects({
+        getOutput:() => ({showResult:(title,lines) => reports.push([title,...lines].join('\n'))}),
         context:{subscriptions}, getTool:() => ({toolHome:'/fixture'}), sourceTree:{refresh() {}},
         databasePublicationMode:async () => 'manual',
         async databaseBridgeRequest() {
@@ -1018,7 +1174,7 @@ test('DATABASE verifies selected upload records and confirms closure only for un
             workspace:{textDocuments:[], openTextDocument:async doc => doc}, window:{
                 showQuickPick:async (items, options) => options.canPickMany ? items.slice(0, 4) : items[0],
                 showWarningMessage:async (_message, {detail}, action) => { confirmations.push(detail); return action; },
-                showTextDocument:async doc => reports.push(doc.content),
+                showTextDocument:async()=>assert.fail('unexpected result editor'),
                 showErrorMessage:assert.fail,
             }},
     });

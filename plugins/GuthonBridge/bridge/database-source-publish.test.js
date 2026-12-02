@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { createDatabasePublishJournal, sourceHash } = require('./database-source-publish');
+const { comparePageModels } = require('./database-page-comparison');
 
 const request = {
   workspaceKey: 'ws_fixture_database', operationId: 'a'.repeat(64),
@@ -48,6 +49,35 @@ test('PAGE comparison ignores only scoped defaults and a verified hydrated alias
         makeChange(changed);
         assert.notEqual(hash(base), hash(changed));
     }
+});
+
+test('PAGE readback folds scoped formatting and prioritizes configured selection boxes over defaults', () => {
+    const fields = Array.from({length:28}, (_, index) => ({fieldId:`F${index}`, type:'text', label:`字段 ${index}`}));
+    fields.push({fieldId:'CURRENCY', type:'select', label:'币种', selectBox:{ownerSystemId:'OLD'}});
+    const candidate = {views:{rows:[{component:{id:'QUERY', type:'search-box', fields}}]}};
+    const saved = structuredClone(candidate);
+    const after = saved.views.rows[0].component.fields;
+    for (const field of after.slice(0,28)) Object.assign(field, {isHide:0, isMust:1});
+    after[0].dataType = 'VARCHAR';
+    after[0].pageEvents = {onChange:'run()'};
+    after[1].params = {};
+    after.at(-1).selectBox.ownerSystemId = 'NEW';
+    const comparison = comparePageModels(candidate, saved, true);
+    assert.equal(comparison.total, 31);
+    assert.equal(comparison.formatCount, 29);
+    const [first] = comparison.changes;
+    assert.equal(first.label, '币种 · 选择框归属系统');
+    assert.equal(first.before, '"OLD"');
+    assert.equal(first.after, '"NEW"');
+    assert.equal(first.canReapply, true);
+    assert.ok(comparison.changes.some(row => row.pointer.endsWith('/dataType')));
+    assert.ok(comparison.changes.some(row => row.pointer.endsWith('/pageEvents') && !row.canReapply));
+    assert.ok(comparison.changes.some(row => row.pointer.endsWith('/isMust')));
+    assert.ok(comparison.formatChanges.every(row => !row.canReapply && /\/(isHide|params)$/.test(row.pointer)));
+    assert.ok(comparison.formatChanges.some(row => row.pointer.endsWith('/params')));
+    const submitted = comparePageModels(candidate, saved, false);
+    assert.equal(submitted.formatCount, 0);
+    assert.equal(submitted.total, comparison.total + comparison.formatCount);
 });
 
 test('competing confirms use the latest equivalent version for a single write', async t => {
@@ -100,6 +130,29 @@ test('lost response is unknown; restarting only reconciles, never resends', asyn
   actual.appliedOperationId = request.operationId;
   assert.equal((await restarted.verify(request.workspaceKey, request.operationId)).state, 'VERIFIED');
   assert.equal(writes, 1);
+});
+
+test('the synchronized empty version remains available when checking an interrupted first save', async t => {
+    const directory = fixture(t);
+    const input = {...request, databaseBaseVersion:'v1', expectedContent:'', emptyBaseVersion:'v1'};
+    let saves = 0;
+    const transport = {
+        async readPlatform(target, evidence) {
+            assert.equal(evidence.emptyBaseVersion, 'v1');
+            return {...target, version:'v1', content:'', canSave:true};
+        },
+        async savePlatform(_target, evidence) {
+            assert.equal(evidence.emptyBaseVersion, 'v1');
+            assert.equal(evidence.expectedContent, '');
+            saves++;
+            throw new Error('first save response lost');
+        },
+        refreshMirror:async () => assert.fail('the unchanged version must not advance the local baseline'),
+    };
+    assert.equal((await createDatabasePublishJournal(directory, transport).publish(input)).state, 'PLATFORM_UNKNOWN');
+    const restarted = createDatabasePublishJournal(directory, transport);
+    assert.equal((await restarted.verify(input.workspaceKey, input.operationId, true)).state, 'CLOSED_UNCHANGED');
+    assert.equal(saves, 1);
 });
 
 test('a new request based on the latest version cannot resend a rebased operation', async t => {
@@ -304,6 +357,95 @@ test('a PAGE with a durable save receipt reconciles the exact saved version with
     assert.deepEqual(await verify(), result);
     assert.equal(mirrorChecks, 2);
     assert.equal(saves, 1);
+});
+
+test('checkout retains reviewed and submitted content across recovery and scopes the saved comparison', async t => {
+    const directory = fixture(t);
+    const target = {origin:request.target.origin, systemId:'SYS-1', pageId:'PG-FORM', pageAlias:'PG-FORM',
+        pageType:'1', sourceId:'PG-FORM'};
+    const model = title => JSON.stringify({pageId:target.pageId, pageType:1, title});
+    const input = {...request, target, expectedContent:model('upstream'), reviewedContent:model('local'), content:model('merged')};
+    const saved = model('platform');
+    let calls = 0;
+    const transport = {
+        readPlatform:async () => {
+            if (++calls === 1) return {...target, version:'v1', content:input.expectedContent, canSave:true};
+            if (calls === 2) throw new Error('readback unavailable');
+            return {...target, version:'v2', content:saved};
+        },
+        savePlatform:async () => ({operationId:input.operationId, version:'v2'}),
+        refreshMirror:async (_target, evidence) => {
+            assert.equal(evidence.reviewedContent, input.reviewedContent);
+            assert.equal(evidence.submittedContent, input.content);
+            return {verified:true};
+        },
+    };
+    assert.equal((await createDatabasePublishJournal(directory, transport).publish(input)).state, 'PLATFORM_UNKNOWN');
+    const resumed = createDatabasePublishJournal(directory, transport);
+    const result = await resumed.verify(input.workspaceKey, input.operationId);
+    assert.equal(result.state, 'SAVED_WITH_DIFFERENCES');
+    assert.deepEqual(result.pageDifferences, {total:1, changes:[{pointer:'/title', kind:'modified'}]});
+    const section = (before, after, canReapply) => ({total:1, formatCount:0, formatChanges:[],
+        changes:[{pointer:'/title', kind:'modified', label:'标题', before:JSON.stringify(before), after:JSON.stringify(after), canReapply}]});
+    assert.deepEqual(resumed.differences(input.workspaceKey, input.operationId), {
+        submittedContent:input.content, actualContent:saved, target,
+        pageDifferences:{total:1, changes:[{pointer:'/title', kind:'modified'}]},
+        pageComparison:{submitted:section('upstream','merged',false),readback:section('merged','platform',true)},
+    });
+    assert.deepEqual(resumed.differences(input.workspaceKey, input.operationId, true), {baseContent:input.expectedContent});
+    assert.throws(() => resumed.differences('projects.other', input.operationId), /ENOENT/);
+    const file = path.join(directory, createHash('sha256').update(`${input.workspaceKey}\n${input.operationId}`).digest('hex') + '.json');
+    fs.writeFileSync(`${file}.before`, JSON.stringify({version:'v1',content:model('tampered')}));
+    assert.throws(() => resumed.differences(input.workspaceKey, input.operationId), /上传前平台正文与原审阅证据不一致/);
+    // Older receipts carry the candidate and saved body, without the upload-before snapshot.
+    delete result.hasBeforeContent;
+    fs.writeFileSync(`${file}.verified`, JSON.stringify(result));
+    assert.deepEqual(resumed.differences(input.workspaceKey, input.operationId).pageComparison,
+        {submitted:null,readback:section('merged','platform',true)});
+    assert.throws(() => resumed.differences(input.workspaceKey, input.operationId, true), /未保存上传前平台正文/);
+});
+
+test('an acknowledged PAGE save with exact canonical readback also supports the upload comparisons', async t => {
+    const target = {origin:request.target.origin, systemId:'SYS-1', pageId:'PG-FORM', pageAlias:'PG-FORM',
+        pageType:'1', sourceId:'PG-FORM'};
+    const model = title => JSON.stringify({pageId:target.pageId, pageType:1, title});
+    const input = {...request, target, expectedContent:model('old'), reviewedContent:model('new'), content:model('new')};
+    let reads = 0;
+    const journal = createDatabasePublishJournal(fixture(t), {
+        readPlatform:async () => reads++ === 0
+            ? {...target, version:'v1', content:input.expectedContent, canSave:true}
+            : {...target, version:'v2', content:input.content},
+        savePlatform:async () => ({operationId:input.operationId, acknowledged:true}),
+        refreshMirror:async () => ({verified:true}),
+    });
+    assert.equal((await journal.publish(input)).state, 'VERIFIED');
+    const {pageComparison} = journal.differences(input.workspaceKey, input.operationId);
+    assert.equal(pageComparison.submitted.total, 1);
+    assert.equal(pageComparison.readback.total, 0);
+});
+
+test('PAGE readback reports reordered collections and compares attributes by native member ID', async t => {
+    const target = {origin:request.target.origin, systemId:'SYS-1', pageId:'PG-FORM', pageAlias:'PG-FORM',
+        pageType:'1', sourceId:'PG-FORM'};
+    const model = buttons => JSON.stringify({pageId:target.pageId, pageType:1, buttons});
+    const submitted = model([{id:'A', name:'first'}, {id:'B', name:'second'}]);
+    const saved = model([{id:'B', name:'first'}, {id:'A', name:'second'}]);
+    const input = {...request, target, expectedContent:model([]), reviewedContent:submitted, content:submitted};
+    let reads = 0;
+    const journal = createDatabasePublishJournal(fixture(t), {
+        readPlatform:async () => reads++ === 0
+            ? {...target, version:'v1', content:input.expectedContent, canSave:true}
+            : {...target, version:'v2', content:saved},
+        savePlatform:async () => ({operationId:input.operationId, version:'v2'}),
+        refreshMirror:async () => ({verified:true}),
+    });
+    const result = await journal.publish(input);
+    assert.equal(result.state, 'SAVED_WITH_DIFFERENCES');
+    assert.deepEqual(result.pageDifferences, {total:3, changes:[
+        {pointer:'/buttons', kind:'collection'},
+        {pointer:'/buttons/0/name', kind:'modified'},
+        {pointer:'/buttons/1/name', kind:'modified'},
+    ]});
 });
 
 test('an unresolved request with the original platform source can only be closed after a fresh exact reread', async t => {

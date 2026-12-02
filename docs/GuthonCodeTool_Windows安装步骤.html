@@ -18,7 +18,7 @@
 <div class="table-scroll"><table><thead><tr><th>文件</th><th>是否需要</th><th>用途</th></tr></thead><tbody>
 <tr><td><code>GuthonCodeSetup.exe</code></td><td>必需</td><td>统一 Windows x64 安装与首次配置入口。</td></tr>
 <tr><td><code>GuthonCodeSetup.sha256</code></td><td>必需</td><td>同一发行版安装器的 SHA-256 校验文件。</td></tr>
-<tr><td><code>guthon-testing.zip</code></td><td>按需</td><td>仅在需要独立安装数据库排查 Skill 的 Agent 中使用；按对应 Agent 的 Skill 安装方式配置。</td></tr>
+<tr><td><code>guthon-database-query-verify.zip</code></td><td>按需</td><td>需要在 AI 客户端独立安装谷神数据库只读验证时下载。</td></tr>
 </tbody></table></div>
 <p>使用统一安装器时，GuthonCodeTool-windows-x64.exe、guthon-nexus-vscode.vsix 和 GuthonCodeTool-chrome.zip 已包含在套件中。有团队 Git 地址时，可在安装助手中授权并同步。</p>
 <details><summary>安装前核对下载文件</summary><p>将安装器和同版校验文件放在同一目录，在 PowerShell 执行：</p><pre><code>$expected = ((Get-Content .\GuthonCodeSetup.sha256 -Raw).Trim() -split '\s+')[0]
@@ -29,7 +29,7 @@ if ($actual.ToLower() -ne $expected.ToLower()) { throw '安装器校验不匹配
 <li><code>guthon-nexus-vscode.vsix</code>：GuthonNexus 扩展。</li>
 <li><code>GuthonCodeTool-chrome.zip</code>：Chrome 的 Bridge 扩展。</li>
 <li><code>GuthonCodeTool-checksums.txt</code>、<code>GuthonCodeTool-checksums.signature.json</code>、<code>GuthonCodeTool-release.json</code>：同版摘要、签名和组件清单，供离线核验和更新流程使用。</li>
-</ul><p>需要独立数据库排查 Skill 时再取 guthon-testing.zip。CodeBuddy、Git 从各自官网安装；团队插件仍从内网市场安装。</p></details>
+</ul><p>独立技能的安装和升级见 <a href="GuthonCodeTool_使用手册.html#1-1-准备与下载">准备与下载</a>。CodeBuddy、Git 从各自官网安装；团队插件仍从内网市场安装。</p></details>
 <h3 id="one-click-install">1.2 运行安装器并打开安装助手</h3><ol>
 <li>双击 <code>GuthonCodeSetup.exe</code>，在“选择 IDE”勾选要安装 GuthonNexus 的编辑器。可多选已检测到的 VS Code、CodeBuddy 国内版或国际版、Trae、Qoder。若提示未检测到 IDE，点击“打开 CodeBuddy 国内版官网”，安装 Windows 版后重新运行 GuthonCodeSetup。</li>
 <li>选择工作数据目录，通常使用默认值。公开包的“团队插件市场”地址可留空。团队提供地址时可填写，或由团队通过 <code>GUTHON_TEAM_MARKETPLACE_URL</code> 预置。</li>

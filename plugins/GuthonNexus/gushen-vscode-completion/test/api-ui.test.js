@@ -132,7 +132,7 @@ function scopeFixture(t,{cancelAt,scopeFailure,scopeResult,statusFailure=false,p
   const pendingScope={allSystems:false,systemIds:['NEW'],dataSourceIds:[]};
   mockStateClient(t,({input})=>events.push({action:'editor-state',payload:input}),async(_tool,_command,_args,_key,input)=>{
     events.push({action:input.summaryOnly?'summary':'status'});if(statusFailure && !input.summaryOnly && events.some(entry=>entry.action==='pull'))return {ok:false,error:{code:'STATUS_FAILED',message:'状态暂不可用'}};
-    return {ok:true,checkoutPath:'/checkout',settings,pendingScope,files:[],index:noIndex?{ready:false}:{ready:true,indexGeneration:'current'}};
+    return {ok:true,checkoutPath:'/checkout',settings,pendingScope:scopeResult?.kind==='refresh'?undefined:pendingScope,files:[],index:noIndex?{ready:false}:{ready:true,indexGeneration:'current'}};
   },async(_tool,_command,args,_key,input)=>{
     events.push({action:args[0],input});
     if(args[0]==='systems')return {ok:true,systems:[{systemId:'NEW',systemName:'新系统',dataSourceId:'D'}]};
@@ -145,14 +145,14 @@ function scopeFixture(t,{cancelAt,scopeFailure,scopeResult,statusFailure=false,p
     }
     throw Error(args[0]);
   });
-  const vscode={ProgressLocation:{Notification:1},workspace:{textDocuments:documents,openTextDocument:async value=>(reports.push(value.content),value)},
+  const vscode={ProgressLocation:{Notification:1},workspace:{textDocuments:documents,openTextDocument:async()=>assert.fail('unexpected result editor')},
     commands:{registerCommand:(name,handler)=>(handlers.set(name,handler),{dispose(){}}),executeCommand:async command=>events.push({action:command})},
     window:{showQuickPick:async items=>{picks++;if(cancelAt===picks)return undefined;return picks===1?items.filter(x=>x.systemId==='NEW'):[];},
       withProgress:async(_options,fn)=>{events.push({action:'progress'});return fn();},showTextDocument:async()=>{},showErrorMessage:async message=>errors.push(message),showWarningMessage:async(message,options)=>(warnings.push({message,options}),viewScm?'查看本地修改':undefined)}};
   if(watchEvents) {vscode.RelativePattern=class{};vscode.workspace.createFileSystemWatcher=()=>({onDidChange:fn=>{changeHandler=fn;},onDidCreate(){},onDidDelete(){},dispose(){}});}
   const primary={request:async(_tool,_command,args,_key,input)=>{events.push({action:args[0],input});if(watchEvents && args[0]==='index')return {ok:true,updatedPaths:input.paths.filter(p=>p.endsWith('changed.xml')),indexGeneration:'pulled',unchanged:false,complete:true};throw Error(args[0]);}};
   const api=activateApi({vscode,context:{subscriptions:[]},getTool:async()=>({toolPath:'/fake',toolHome:'/data'}),processClient:primary,onUpdated:()=>events.push({action:'card'}),
-    getOutput:()=>({show(){},appendLine:line=>logs.push(line)})});
+    getOutput:()=>({show(){},appendLine:line=>logs.push(line),showResult:(title,lines)=>reports.push([title,...lines].join('\n'))})});
   api.sourceTree.syncWorkspaces([{workspaceKey:'projects.A',checkoutPath:'/checkout'}]);
   return {api,events,errors,warnings,reports,logs,handlers,pickCount:()=>picks,releaseScope:()=>releaseScope(),change:path=>changeHandler({fsPath:'/checkout/'+path})};
 }
@@ -164,6 +164,16 @@ test('manual update applies the saved scope once and registers dirty buffers for
   assert.equal(f.pickCount(),0);assert(!f.events.some(item=>item.action==='data-sources'));
   assert.ok(f.events.slice(0,apply).some(x=>x.action==='editor-state' && x.payload.documents.some(d=>d.dirty && d.path.includes('/OLD/'))));
   assert.ok(actions.lastIndexOf('status')>apply);assert.ok(actions.lastIndexOf('card')>apply);assert.equal(result.complete,true);assert.match(f.reports[0],/总体结果：完成/);assert.deepEqual(f.errors,[]);await f.api.dispose();
+});
+test('ordinary API pull writes the result and operation number to output',async t=>{
+  const f=scopeFixture(t,{scopeResult:{
+    ok:true,kind:'refresh',operationId:'pull-op',complete:true,downloadComplete:true,
+    updated:['a.xml'],preserved:[],conflicts:[],index:{complete:true},
+  }});
+  await f.handlers.get('gushenCompletion.pullApiSource')('projects.A');
+  assert.equal(f.reports.length,1);
+  assert.match(f.reports[0],/^API 源码拉取结果[\s\S]*操作编号：pull-op[\s\S]*更新 1 个/);
+  await f.api.dispose();
 });
 test('cancelling the subsystem picker never applies the scope',async t=>{
   for(const cancelAt of [1]) {
@@ -244,7 +254,7 @@ test('partial pull output identifies the failed stage and bounds index diagnosti
   assert.match(log, /诊断 12 项/);
   assert.equal(f.logs.filter(line => line.includes(' · 索引诊断 · ')).length, 10);
   assert.match(log, /API_PAGE_FORMAT_INVALID · "systems\/A\/page-0\.xml"/);
-  assert.match(log, /完整索引诊断见操作结果/);
+  assert.match(log, /索引诊断详情见项目源码/);
   assert.doesNotMatch(log, /private|page-10\.xml/);
   await f.api.dispose();
 });
@@ -253,7 +263,7 @@ test('scope report displays confirmed cleanup count and backup without fabricati
     publicationState:'COMPLETE',publication:{operationId:'publish-1',updated:['a'],preserved:[],conflicts:[]},index:{complete:true,diagnosticCount:0,indexGeneration:'new'},
     cleanup:{removedCount:101,removedPaths:['old/a.xml'],backupPath:'/fixture/backup',blocked:[],truncated:true}}});
   await f.handlers.get('gushenCompletion.pullApiSource')('projects.A');assert.match(f.reports[0],/已清理文件：101 个/);
-  assert.match(f.reports[0],/备份位置：\/fixture\/backup/);assert.match(f.reports[0],/old\/a\.xml/);assert.match(f.reports[0],/文件列表已截断/);await f.api.dispose();
+  assert.match(f.reports[0],/备份位置：\/fixture\/backup/);assert.doesNotMatch(f.reports[0],/old\/a\.xml/);await f.api.dispose();
 });
 test('scope cleanup failure reports saved settings, confirmed removals, backup and blocked reason',async t=>{
   const f=scopeFixture(t,{scopeResult:{ok:true,operationId:'scope-partial',stage:'PARTIAL',failedStage:'CLEANUP',settingsSaved:true,complete:false,remoteDownloadComplete:true,downloadComplete:true,

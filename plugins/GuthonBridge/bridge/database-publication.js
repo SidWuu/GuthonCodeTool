@@ -5,7 +5,7 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
   const journalFor = (context, recheckCandidate) => createDatabasePublishJournal(directory, {
     async readPlatform(target, evidence) {
       const actual = await browserRequest(context, 'read', target, evidence);
-      if (!evidence) await recheckCandidate();
+      if (!evidence?.operationId) await recheckCandidate();
       return actual;
     },
     savePlatform: (target, evidence) => browserRequest(context, 'save', target, evidence),
@@ -45,8 +45,8 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
       target = {origin:context.pageOrigin, dataSourceId, procedureAlias:alias, funId,
         ...(readOnly ? {} : {procedureId:native.procedureId}), sourceId};
     }
-    await authorizeTarget(workspaceKey, target, identity.workspaceBinding);
-    return {approval, candidate, identity, context, target};
+    const route = await authorizeTarget(workspaceKey, target, identity.workspaceBinding);
+    return {approval, candidate, identity, context, target, databaseCheckout:route?.workspace?.databaseCheckout === true};
   }
 
   function checkReadback(target, actual) {
@@ -85,8 +85,10 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
   return {
     async inspectSource(input) {
       const {approval, candidate, context, target} = await reviewedTarget(input, true);
-      const actual = await browserRequest(context, 'read', target);
+      const evidence = candidate.emptyBaseVersion ? {emptyBaseVersion:candidate.emptyBaseVersion} : undefined;
+      const actual = await browserRequest(context, 'read', target, evidence);
       checkReadback(target, actual);
+      if (actual.blockedReason === 'PROCEDURE_INHERITED') throw new Error('谷神当前的过程函数为继承源码，只能查看');
       const native = {...target, ...(target.pageId ? {} : {procedureId:actual.procedureId}), version:actual.version};
       const merge = input.threeWay === true && candidate.compareMirror
         ? await mergeReview(approval, candidate, native, actual) : undefined;
@@ -103,7 +105,7 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
           || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(confirmationId))) {
           throw new Error('DATABASE 上传需要有效的确认标识');
       }
-      const {approval, candidate, identity, context, target} = await reviewedTarget(input);
+      const {approval, candidate, identity, context, target, databaseCheckout} = await reviewedTarget(input);
       const operationId = createHash('sha256').update(JSON.stringify(
         [workspaceKey, reviewId, target, native.version, ...(confirmationId ? [confirmationId] : []),
           ...(mergeReviewId === undefined ? [] : [mergeReviewId])])).digest('hex');
@@ -119,7 +121,8 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
         }
         const recorded = journal.find(workspaceKey, operationId);
         if (recorded) return recorded;
-        const actual = await browserRequest(context, 'read', target);
+        const evidence = candidate.emptyBaseVersion ? {emptyBaseVersion:candidate.emptyBaseVersion} : undefined;
+        const actual = await browserRequest(context, 'read', target, evidence);
         checkReadback(target, actual);
         const merge = await mergeReview(approval, candidate, target, actual);
         if (merge?.state !== 'READY' || merge.reviewId !== mergeReviewId) {
@@ -130,11 +133,20 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
       }
       return journal.publish({workspaceKey, operationId, target, databaseIdentity:identity,
         databaseBaseVersion:candidate.databaseBaseVersion, expectedVersion:native.version,
-        expectedContent:baseContent, content, mergedWorkcopy:mergeReviewId !== undefined,
+        expectedContent:baseContent, content, emptyBaseVersion:candidate.emptyBaseVersion, mergedWorkcopy:mergeReviewId !== undefined,
+        ...(databaseCheckout ? {reviewedContent:candidate.content,
+          sourceIdentity:{recordId:input.recordId, sourceId:input.sourceId, sourcePath:input.sourcePath}} : {}),
         reviewedWorkcopyHash:candidate.compareMirror ? candidate.sourceHash : undefined});
     },
     list(workspaceKey) {
       return journalFor().list(workspaceKey);
+    },
+    async differences(workspaceKey, operationId, includeBefore) {
+      const journal = journalFor();
+      const record = journal.status(workspaceKey, operationId);
+      if (!record.databaseIdentity?.workspaceBinding) throw new Error('原上传记录缺少项目来源绑定');
+      await assertDatabaseWorkspace(workspaceKey, undefined, record.databaseIdentity.workspaceBinding);
+      return journal.differences(workspaceKey, operationId, includeBefore);
     },
     async verify(workspaceKey, contextId, operationId, closeUnchanged = false) {
       const journal = journalFor();
@@ -158,6 +170,8 @@ function publicationStatus(record) {
   return {workspaceKey, operationId, state, reason, originalOperationId, platformVersion, platformCode, workcopyState, platformDiffers,
     ...(record.reviewedVersion ? {saveBaseVersion:record.expectedVersion} : {}),
     ...(pageDifferences ? {pageDifferences} : {}),
+    ...((state === 'SAVED_WITH_DIFFERENCES' || state === 'VERIFIED' && record.hasBeforeContent)
+        && typeof record.submittedContent === 'string' ? {canCompareReadback:true} : {}),
     target: {origin:target.origin, systemId:target.systemId, dataSourceId:target.dataSourceId,
       procedureId:target.procedureId, procedureAlias:target.procedureAlias, funId:target.funId,
       pageId:target.pageId, pageAlias:target.pageAlias, pageType:target.pageType}};

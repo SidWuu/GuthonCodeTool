@@ -128,17 +128,17 @@ body.guthon-bridge-popup {
     font-size: 12px;
 }
 
-:is(.guthon-bridge-popup, .guthon-bridge-inline) .field-action-row > span {
+.guthon-bridge-popup .field-action-row > span {
     align-self: start;
     padding-top: 5px;
 }
 
-:is(.guthon-bridge-popup, .guthon-bridge-inline) .field-action-row:not([hidden]) + .field-action-row {
+.guthon-bridge-popup .field-action-row:not([hidden]) + .field-action-row {
     padding-top: 6px;
     border-top: 1px solid #e2e8f0;
 }
 
-:is(.guthon-bridge-popup, .guthon-bridge-inline) .field-action-buttons {
+.guthon-bridge-popup .field-action-buttons {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 6px;
@@ -193,10 +193,16 @@ body.guthon-bridge-popup {
 /* Floating actions and overlays */
 .guthon-bridge-inline {
     position: fixed;
-    bottom: 12px;
-    left: 12px;
+    top: 0;
+    left: 0;
     z-index: 2147483646;
-    width: min(260px, calc(100vw - 24px));
+    display: grid;
+    justify-items: start;
+    gap: 6px;
+    transform: translate(
+        clamp(8px, var(--guthon-toolbar-x, 8px), calc(100vw - 100% - 8px)),
+        clamp(8px, var(--guthon-toolbar-y, 100vh), calc(100vh - 100% - 8px))
+    );
     font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 
@@ -207,7 +213,6 @@ body.guthon-bridge-popup {
 
 .guthon-bridge-inline .guthon-bridge-tools {
     box-sizing: border-box;
-    width: 100%;
     border: 1px solid #cbd5e1;
     border-radius: 9px;
     color: #172640;
@@ -215,15 +220,33 @@ body.guthon-bridge-popup {
     box-shadow: 0 4px 16px rgba(15, 23, 42, 0.24);
 }
 
-.guthon-bridge-inline .guthon-bridge-tools:not([open]) {
-    width: fit-content;
-    max-width: 100%;
+.guthon-bridge-inline .guthon-bridge-tools[open] {
+    width: min(220px, calc(100vw - 16px));
 }
 
 .guthon-bridge-inline summary {
-    padding: 6px 9px;
-    cursor: pointer;
+    position: relative;
+    padding: 6px 26px 6px 9px;
+    cursor: grab;
+    user-select: none;
+    touch-action: none;
+    font-size: 13px;
     font-weight: 650;
+}
+
+.guthon-bridge-inline summary:active {
+    cursor: grabbing;
+}
+
+.guthon-bridge-inline summary::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    right: 9px;
+    width: 8px;
+    height: 12px;
+    transform: translateY(-50%);
+    background: radial-gradient(circle, #94a3b8 1px, transparent 1.2px) 0 0 / 4px 4px;
 }
 
 .guthon-bridge-inline summary [data-mode-label] {
@@ -241,21 +264,35 @@ body.guthon-bridge-popup {
     gap: 6px;
     max-height: calc(100vh - 68px);
     overflow: auto;
-    padding: 7px 8px 8px;
+    padding: 8px;
     border-top: 1px solid #e2e8f0;
 }
 
+.guthon-bridge-inline .field-action-row {
+    grid-template-columns: 4em minmax(0, 1fr);
+    align-items: center;
+    gap: 8px;
+}
+
+.guthon-bridge-inline .field-action-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
 .guthon-bridge-inline button {
+    flex: 1 1 auto;
     min-height: 28px;
     margin: 0;
-    padding: 4px;
+    padding: 3px 5px;
     border: 1px solid #c6d7ec;
     border-radius: 5px;
     color: #194b81;
     background: #edf4fc;
     cursor: pointer;
     font: inherit;
-    font-weight: 550;
+    font-size: 13px;
+    font-weight: 500;
     overflow-wrap: anywhere;
 }
 
@@ -274,21 +311,14 @@ body.guthon-bridge-popup {
     cursor: wait;
 }
 
-.guthon-bridge-inline [data-action="copy-mode"],
-.guthon-bridge-inline .field-action-buttons:not(:has(> button:not([hidden]) ~ button:not([hidden]))) > button:not([hidden]) {
-    grid-column: span 2;
-}
-
 tr[data-guthon-bridge-system-script-selected="true"] > td.el-table__cell {
     background: #ecf5ff !important;
 }
 
 .guthon-bridge-message {
-    position: absolute;
-    bottom: calc(100% + 6px);
-    left: 0;
+    grid-row: 1;
     box-sizing: border-box;
-    width: 100%;
+    width: min(220px, calc(100vw - 16px));
     max-height: 32vh;
     overflow: auto;
     padding: 6px 8px;

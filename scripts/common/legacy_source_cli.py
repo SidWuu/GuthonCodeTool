@@ -264,7 +264,7 @@ def _run(command, args, config, workspace):
             return 0
         if args and args[0] in {"edit-read", "edit-preview", "edit-save", "edit-comparison",
                                  "publish-preview", "publish-confirm", "revert-preview", "revert-confirm",
-                                 "merge-preview", "merge-confirm"}:
+                                 "merge-preview", "merge-confirm", "reapply-preview", "reapply-confirm"}:
             from common.database_workcopy_edit import run as workcopy_edit
 
             if len(args) != 1 or mode != "database" or not workspace["capabilities"].get("workcopy.open"):
@@ -286,7 +286,10 @@ def _run(command, args, config, workspace):
                                              content=evidence["content"], advance_workcopy=True,
                                              reviewed_workcopy_hash=evidence.get("reviewedWorkcopyHash"),
                                              merged_workcopy=evidence.get("mergedWorkcopy") is True,
-                                             platform_differs=evidence.get("platformDiffers") is True)
+                                             platform_differs=evidence.get("platformDiffers") is True,
+                                             reviewed_content=evidence.get("reviewedContent"),
+                                             submitted_content=evidence.get("submittedContent"),
+                                             operation_id=evidence.get("operationId", ""))
             print(json.dumps({"ok": True, "workspaceKey": workspace["workspaceKey"], **result}, ensure_ascii=False))
             return 0
         if args == ["review-workcopies"]:
@@ -369,6 +372,8 @@ def _run(command, args, config, workspace):
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result.get("ok") else 1
     if command in {"workcopy", "create-workcopy"}:
+        if workspace.get("databaseCheckout"):
+            raise SystemExit("DATABASE 源码已直接存放在 checkout，请从项目源码树打开")
         if not workspace["capabilities"].get("workcopy.open" if mode == "database" else "svn.workcopy"):
             raise SystemExit("The selected workspace has no Workcopy capability")
         result = (hub.work_copy_cli if command == "workcopy" else hub.create_work_copy)(args)

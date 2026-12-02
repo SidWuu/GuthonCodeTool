@@ -317,7 +317,7 @@
     },
     "legacy-source": {
       "kind": "read",
-      "writeArguments": ["edit-save","sync-node","publish-refresh","revert-confirm","merge-confirm"],
+      "writeArguments": ["edit-save","sync-node","publish-refresh","revert-confirm","merge-confirm","reapply-confirm"],
       "timeoutMs": 120000
     }
   },

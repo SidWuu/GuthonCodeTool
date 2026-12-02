@@ -165,8 +165,12 @@ def _workspace(config, key, item, legacy):
     if mode == 'svn' and result['svn']['checkoutLayout'] == 'legacy-sparse':
         result['workcopyDir'] = root / 'source/workcopy'
         result['readonlyDir'] = root / 'source/readonly'
-    if mode == 'database' and not layer:
-        result['layer'] = 'PRODUCT'
+    if mode == 'database':
+        if not layer:
+            result['layer'] = 'PRODUCT'
+    if result.get('databaseCheckout'):
+        result['indexPath'] = context / 'database-checkout' / 'index.db'
+        result['statePath'] = context / 'database-checkout' / 'state.json'
     if result.get('svn') and result['svn']['scopeConfigPath'] is None:
         result['svn']['scopeConfigPath'] = Path(CONFIG_DIR) / (legacy[0] + '.yaml' if legacy else 'guthon.json')
     result['workspaceBinding'] = workspace_binding(config, result)
@@ -371,6 +375,8 @@ def workspace_agent_context(config, workspace):
         },
     }
     if workspace['sourceMode'] == 'database':
+        result['databaseCheckout'] = bool(workspace.get('databaseCheckout'))
+        result['databaseSyncReceipts'] = result['databaseCheckout']
         result['workcopySaveReceiptDirs'] = [str(path) for path in workspace['workcopySaveReceiptDirs']]
     if workspace['sourceMode'] != 'api':
         command = 'svn' if workspace['sourceMode'] == 'svn' else 'query'
@@ -444,6 +450,7 @@ def workspace_summary(config, workspace):
             from common.legacy_workspace_state import _svn_source_control_groups
             result['sourceControlGroups'] = _svn_source_control_groups(workspace, result['workingCopies'])
     elif workspace['sourceMode'] == 'database':
+        result['databaseCheckout'] = bool(workspace.get('databaseCheckout'))
         result['workcopyDir'] = str(workspace['workcopyDir'])
         result['readonlyDir'] = str(workspace['readonlyDir'])
         result['databaseScopeReady'] = bool(workspace['systemMappings'] or workspace['kind'])

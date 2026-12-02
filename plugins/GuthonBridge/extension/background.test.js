@@ -126,6 +126,39 @@ test('native metadata loads only its fixed extension adapter after authenticatin
   assert.deepEqual(Array.from(injected[1].args[0].systemIds),['SYS-1']);
 });
 
+test('DATABASE procedure MAIN results preserve errors and successful receipts', async () => {
+  const f = fixture();
+  const tab = {id:1, url:'https://gusen.steel56.com.cn/guthon/'};
+  f.context.chrome.tabs.get = async () => tab;
+  f.context.fetch = async (url, options) => {
+    f.calls.push({url, options});
+    return {ok:true, json:async () => ({ok:true, workspaceKey:'products.demo',
+      workspace:{sourceMode:'database', capabilities:{'database.sourceSync':true}}})};
+  };
+  f.context.chrome.scripting = {executeScript:async options => {
+    if (options.files) return [];
+    return [{result:await options.func(...options.args)}];
+  }};
+  await f.send({type:'publish-page-context', payload:{workspaceKey:'products.demo', metadata:{}}}, {id:f.id, tab});
+  const command = {requestId:'procedure-1', clientId:'a'.repeat(32), contextId:`${'a'.repeat(32)}:1`,
+    tabId:1, workspaceKey:'products.demo', pageOrigin:'https://gusen.steel56.com.cn',
+    target:{type:'database-procedure', action:'read', target:{origin:'https://gusen.steel56.com.cn',
+      systemId:'SYS-1', dataSourceId:'0001'}}};
+  for (const message of ['谷神未返回过程函数正文（funScript），无法核对源码', 'DATABASE 原生接口返回 HTTP 503']) {
+    f.context.runDatabaseProcedure = async () => {throw new Error(message);};
+    await f.context.handleBridgeEvent('database-procedure', command);
+    const receipt = JSON.parse(f.calls.filter(call => call.url.endsWith('/navigationResult')).at(-1).options.body);
+    assert.equal(receipt.ok, false);
+    assert.equal(receipt.message, message);
+  }
+  f.context.runDatabaseProcedure = async () => ({version:'v1', content:'body'});
+  await f.context.handleBridgeEvent('database-procedure', command);
+  const receipt = JSON.parse(f.calls.filter(call => call.url.endsWith('/navigationResult')).at(-1).options.body);
+  assert.equal(receipt.ok, true);
+  assert.equal(receipt.data.version, 'v1');
+  assert.equal(receipt.data.content, 'body');
+});
+
 test('PAGE lifecycle rejects ambiguous platform systems before injection', async () => {
   const f = fixture(); const tab = {id: 1, url: 'https://gusen.steel56.com.cn/guthon/'};
   f.context.chrome.tabs.get = async () => tab;

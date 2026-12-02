@@ -173,15 +173,13 @@ test('ToolHost resets legacy SVN and DATABASE source while preserving project id
   try {
     const created=await client.request(tool,'workspace-create',[],'',{id:'db',name:'数据库',sourceMode:'database'});
     const dbRoot=created.workspace.root;
-    write(path.join(dbRoot,'source','readonly','page.xml'),'source');
-    write(path.join(dbRoot,'source','workcopy','page.xml'),'workcopy');
+    write(path.join(dbRoot,'checkout','page.xml'),'source');
     write(path.join(dbRoot,'database','schema','table.json'),'export');
     write(path.join(dbRoot,'context','index.db'),'index');
     write(path.join(dbRoot,'docs','notes.md'),'keep db');
     for (const [key,expectedMode,projectRoot,oldPaths] of [
       ['projects.old','svn',root,[checkout,path.join(root,'context'),path.join(root,'runtime')]],
-      ['db','database',dbRoot,[path.join(dbRoot,'source','readonly'),path.join(dbRoot,'source','workcopy'),
-        path.join(dbRoot,'database'),path.join(dbRoot,'context')]],
+      ['db','database',dbRoot,[path.join(dbRoot,'checkout'), path.join(dbRoot,'database'),path.join(dbRoot,'context')]],
     ]) {
       const request={workspaceKey:key,expectedMode,sourceMode:'api'};
       const preview=await modeRequest({...request,checkOnly:true});

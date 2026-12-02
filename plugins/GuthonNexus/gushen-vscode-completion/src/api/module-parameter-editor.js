@@ -1,5 +1,6 @@
 const crypto=require('node:crypto');
 const {decodeIdentity,SCHEME}=require('../source/virtual-fs');
+const {uploadResultLines,resultError}=require('./source-results');
 
 function moduleParameterSelector(value) {
   const fields=value?.moduleParameter || value?.object?.referenceFields;
@@ -74,19 +75,15 @@ class ModuleParameterEditor {
     catch(error) {
       const rejectedBeforeUpload=['API_SOURCE_STALE','API_EDITOR_DIRTY','API_MODULE_REMOTE_CHANGED','API_MODULE_UPLOAD_PLAN_MISMATCH','API_MODULE_UPLOAD_PENDING','API_LOGIN_REQUIRED'];
       if(rejectedBeforeUpload.includes(error.code))throw error;
-      await this.ui.openReadonly(key,`module-upload/${plan.planId}/待核对.md`,
-        `# 模块参数上传待核对\n\n操作编号：${plan.planId}\n\n请求未取得完整回执，请从操作记录核对实际结果，不直接重试。\n\n${error.message}`);
+      this.ui.showResult(key,'模块参数上传结果',[
+        `操作编号：${plan.planId}`, '待核对 · 请查看操作历史，避免重复上传', resultError(error),
+      ]);
       throw error;
     }
-    await this.report(key,result);return result;
-  }
-  async report(key,result){
-    const lines=['# 模块参数上传结果','',`操作编号：${result.operationId}`,`状态：${result.stage}`,
-      ...result.results.map(item=>`- ${item.path}：${item.stage}${item.message?' · '+item.message:''}`),'',
-      '保存结果未知时，只核对原操作，不重新发送。平台最终签入：未执行。'];
-    await this.ui.openReadonly(key,`module-upload/${result.operationId}/结果.md`,lines.join('\n'));
+    this.ui.showResult(key,'模块参数上传结果',uploadResultLines(result,chosen));
     if(result.index)this.ui.setIndexResult(key,result.index);
     await this.ui.updateScm(key);this.onUpdated?.();
+    return result;
   }
 }
 module.exports={ModuleParameterEditor,moduleParameterSelector};

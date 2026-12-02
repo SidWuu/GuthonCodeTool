@@ -20,9 +20,26 @@ function timedOutput(channel) {
   return {
     append: write,
     appendLine: value => write(`${value ?? ''}\n`),
+    showResult(title, lines) {
+        if (pending) write('\n');
+        channel.appendLine([
+            '',
+            `──────── ${title} · ${timestamp()} ────────`,
+            ...lines.filter(Boolean).map(line => line.replace(/[\r\n]+/g, ' ')),
+            '────────────────────────────────────────',
+            '',
+        ].join('\n'));
+        channel.show(true);
+    },
     show: (...args) => channel.show(...args),
     dispose: () => channel.dispose(),
   };
+}
+
+function limitedResultLines(items, format) {
+    const lines = items.slice(0, 10).map(item => `  ${format(item)}`);
+    if (items.length > lines.length) lines.push(`  … 另有 ${items.length - lines.length} 项`);
+    return lines;
 }
 
 function operationTimer() {
@@ -50,4 +67,4 @@ function indexResultSummary(command, result) {
       diagnostics:diagnostics.slice(0,10),truncated:!!index.truncated || diagnostics.length>10}},null,2);
 }
 
-module.exports = { timestamp, timedOutput, operationTimer, indexResultSummary };
+module.exports = { timestamp, timedOutput, operationTimer, indexResultSummary, limitedResultLines };

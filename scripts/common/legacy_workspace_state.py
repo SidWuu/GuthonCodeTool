@@ -302,4 +302,8 @@ def update_workspace_state(config, workspace, step=None, status=None, error="", 
             state["lastFailure"] = None
         state_path = workspace["statePath"]
         hub.svn_checkout.atomic_json(state_path, state)
+        if workspace.get("databaseCheckout"):
+            from common.database_sync_receipts import file_version, record_versions
+
+            record_versions(workspace, {state_path: file_version(state_path)})
         return load_workspace_state(config, workspace)

@@ -9,10 +9,10 @@ from unittest.mock import patch
 
 from common import legacy_source
 from providers.source_helper import SourceHelperMcpServer
-from test_provider_regressions import WorkspaceCase
+from test_provider_regressions import LegacyDatabaseWorkspaceCase
 
 
-class DatabaseWorkcopyReceiptTest(WorkspaceCase):
+class DatabaseWorkcopyReceiptTest(LegacyDatabaseWorkspaceCase):
     def setUp(self):
         super().setUp()
         self.workspace = self.register("database")

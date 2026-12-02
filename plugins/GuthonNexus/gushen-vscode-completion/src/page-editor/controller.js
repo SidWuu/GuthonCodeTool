@@ -15,9 +15,10 @@ const RAW_SOURCE_STATES = new Set(['METADATA_ONLY','IDENTITY_MISMATCH','BATCH_EX
 class PageEditorController {
   constructor({vscode, context, backend, virtualFs, openReadonly, openOnline, preparePage, requestPage,
     baselineLabel = 'API 基线', platformReference = true, copySavedFragment, copySavedFieldBatch,
+    showSourceDiff = identity => vscode.commands.executeCommand('gushenCompletion.showApiDiff', identity.workspaceKey, identity.sourcePath),
     recoveryStore = new PageRecoveryStore(context), maxClosedPages = 4, maxClosedBytes = 16 * 1024 * 1024,
     onSaved = async () => {}, ownsDocument = () => false, onDraftChanged = async () => {}, editorToken = async () => undefined, assertCanSave = () => {}}) {
-    Object.assign(this, {vscode, context, backend, virtualFs, openReadonly, openOnline, preparePage, onSaved, ownsDocument, onDraftChanged, editorToken, assertCanSave, copySavedFragment, copySavedFieldBatch});
+    Object.assign(this, {vscode, context, backend, virtualFs, openReadonly, openOnline, preparePage, onSaved, ownsDocument, onDraftChanged, editorToken, assertCanSave, copySavedFragment, copySavedFieldBatch, showSourceDiff});
     this.requestPage=requestPage || ((identity,payload)=>backend.run(identity.workspaceKey,'page',payload));
     this.baselineLabel=baselineLabel;
     this.platformReference=platformReference;
@@ -355,7 +356,7 @@ class PageEditorController {
     session.sourceStale=false;
     session.sourceMerge=null;
     await this.refreshComparison(session);
-    session.status = session.identity.sourceMode==='database' ? '已保存到工作副本并回读' : '本地已保存并回读 · 尚未上传谷神';
+    session.status = '本地已保存并回读 · 尚未上传谷神';
     await this.persist(session);
     try { await this.onSaved(session.identity.workspaceKey, session.snapshot.sourcePath); }
     catch (error) { session.status += ' · SCM 界面刷新失败：' + error.message; }
@@ -449,8 +450,7 @@ class PageEditorController {
       if (session.sourceStale) throw new Error('本地文件已外部更新，请保留草稿后重新载入再打开代码');
       const node = session.draft.model.nodes.find(item => item.key === message.key);
       if (!node) throw new Error('节点已变化');
-      if (message.type === 'diff') await this.vscode.commands.executeCommand('gushenCompletion.showApiDiff',
-        session.identity.workspaceKey, session.snapshot.sourcePath);
+      if (message.type === 'diff') await this.showSourceDiff(session.identity);
       else await this.openCode(session, node);
       this.publish(session);
       return;

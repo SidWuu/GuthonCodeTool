@@ -1,3 +1,5 @@
+const fs=require('node:fs/promises');
+const path=require('node:path');
 const {MODULE_STYLES,SOURCE_CATEGORIES,sourceTreeIcon,sourceTreeIdentity,datasourceTreeName,sourceGroupDatasourceId,compareDatasourceIds}=require('./source/tree-styles');
 const {filterChildren}=require('./api/tree-filter');
 const {showWorkspaceSearch}=require('./workspace-search');
@@ -60,6 +62,7 @@ function buildTree(records, category, byName, changes) {
 function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelected,getTool,edit,openCopy,compareSource,resolveConflict}) {
   const catalog=new Map();
   const changes=new Map();
+  const fragments=new Map();
   const query=(workspace,...args)=>run(workspace,'legacy-source',args);
   function loadChanges(workspace) {
     const key=JSON.stringify([getTool()?.toolHome,workspace.workspaceKey,workspace.root]);
@@ -69,6 +72,26 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
   }
   const identityArgs=record=>record.exportKey ? ['--export-key',record.exportKey]
     : ['--record-id',String(record.recordId),'--source-id='+record.sourceId];
+  async function loadFragments(workspace,record) {
+    const read=()=>query(workspace,'fragments',...identityArgs(record));
+    if(!workspace.databaseCheckout || !workspace.checkoutPath)return read();
+    const root=path.resolve(workspace.checkoutPath);
+    const file=path.resolve(root,record.sourcePath);
+    const relative=path.relative(root,file);
+    if(!relative || relative==='..' || relative.startsWith('..'+path.sep) || path.isAbsolute(relative))return read();
+    const stat=await fs.stat(file,{bigint:true}).catch(()=>undefined);
+    if(!stat?.isFile())return read();
+    const version=[stat.dev,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join(':');
+    const key=JSON.stringify([getTool()?.toolHome,workspace.workspaceKey,workspace.root,root,
+      workspace.workspaceBinding?.digest,workspace.index?.generation,record.recordId,record.sourceId,record.sourcePath]);
+    const previous=fragments.get(key);
+    if(previous?.version===version)return previous.result;
+    const entry={version,workspaceKey:workspace.workspaceKey,sourcePath:record.sourcePath,result:read()};
+    fragments.set(key,entry);
+    const forget=()=>{if(fragments.get(key)===entry)fragments.delete(key);};
+    entry.result.then(result=>{if(result.diagnostic)forget();},forget);
+    return entry.result;
+  }
   async function children(workspace,item,filter='') {
     if (!workspace.index?.ready) return [{kind:'message',label:'本地索引尚未建立，请先更新源码'}];
     if(!item) {
@@ -89,7 +112,7 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
     if(item.kind==='legacy-database-category') return filterChildren(await load(workspace,item),filter,item);
     if(item.children) return filterChildren(item.children,filter,item);
     if(item.kind!=='legacy-database-object' || item.record.sourceType!=='page') return [];
-    const result=await query(workspace,'fragments',...identityArgs(item.record));
+    const result=await loadFragments(workspace,item.record);
     const modified=new Set(result.modifiedPointers);
     const raw={...item,kind:'legacy-database-preview',label:'查看原始 JSON',parent:item,modified:false,conflict:false,needsReview:false};
     return [raw,...result.fragments.map(fragment=>({...raw,...fragment,kind:'legacy-database-fragment',modified:modified.has(fragment.pointer)})),
@@ -140,7 +163,8 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
     node.description=[item.conflict?'C · 本地和谷神均有改动':item.needsReview?'待核对 · 基线未知':item.modified?'M · 本地修改':'',
       item.inherited?'继承 · 只读':''].filter(Boolean).join(' · ') || undefined;
     const record=item.record;
-    node.id=JSON.stringify([item.kind,item.id,item.workspace.workspaceKey,sourceType,record?.sourcePath,item.pointer,record?.exportKey]);
+    node.id=JSON.stringify([item.kind,item.id,item.workspace.workspaceKey,sourceType,record?.sourceId,record?.funId,
+      record?.sourcePath,item.pointer,record?.exportKey]);
     if(record) {
       node.contextValue=item.kind==='legacy-database-fragment' && item.inherited
         ? 'guthonDatabaseInheritedFragment' : 'guthonDatabaseSource';
@@ -192,7 +216,7 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
         if(sourceType) args.push('--type',sourceType);
         const result=await query(workspace,...args);
         return {...result,items:result.items.map(record=>({kind:'source',label:label(record),
-          description:[record.sourceLayer==='workcopy'?'Workcopy':'',record.pointer || record.sourcePath].filter(Boolean).join(' · '),detail:record.excerpt,record}))};
+          description:[record.sourceLayer==='workcopy'?(workspace.databaseCheckout?'本地源码':'Workcopy'):'',record.pointer || record.sourcePath].filter(Boolean).join(' · '),detail:record.excerpt,record}))};
       }});
     if (chosen) {
         const {record}=chosen.item;
@@ -208,8 +232,10 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
         if (item.conflict || item.needsReview) return resolveConflict(workspace, record);
         return compareSource(workspace,item,true);
     }
-    await run(workspace,'create-workcopy',['--type',record.sourceType,'--source-id='+record.sourceId,
-      ...(record.funId?['--fun='+record.funId]:[]),'--json']);
+    if (!workspace.databaseCheckout) {
+      await run(workspace,'create-workcopy',['--type',record.sourceType,'--source-id='+record.sourceId,
+        ...(record.funId?['--fun='+record.funId]:[]),'--json']);
+    }
     return openCopy(workspace,item);
   }
   function syncTarget(workspace,item) {
@@ -220,7 +246,13 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
     return {sourceType:item.sourceType,groups:item.groups || []};
   }
   return {children,treeItem,open,search,workcopy,syncTarget,
-    refreshChanges:()=>changes.clear(),refresh(){catalog.clear();changes.clear();}};
+    refreshChanges(workspaceKey,paths) {
+      changes.clear();
+      for(const [key,entry] of fragments) {
+        if((workspaceKey===undefined || entry.workspaceKey===workspaceKey) && (!paths || paths.has(entry.sourcePath)))fragments.delete(key);
+      }
+    },
+    refresh(){catalog.clear();changes.clear();fragments.clear();}};
 }
 
 module.exports={createDatabaseSourceTree};

@@ -19,6 +19,23 @@ test('timestamps physical lines across arbitrary stream chunk boundaries', () =>
   assert.equal(lines[2], '[12:34:56.789] [API] finished');
 });
 
+test('writes each result as one delimited block between timestamped logs and preserves editor focus', () => {
+    const lines = [];
+    const focusOptions = [];
+    const output = timedOutput({
+        appendLine: value => lines.push(value),
+        show: preserveFocus => focusOptions.push(preserveFocus),
+    });
+    output.append('进行中');
+    output.showResult('API 上传结果', ['操作编号：op', '待核对 1 项']);
+    output.appendLine('继续读取');
+    assert.equal(lines.length, 3);
+    assert.match(lines[0], /^\[\d{2}:\d{2}:\d{2}\.\d{3}\] 进行中$/);
+    assert.match(lines[1], /^\n─+ API 上传结果 · \d{2}:\d{2}:\d{2}\.\d{3} ─+\n操作编号：op\n待核对 1 项\n─+\n$/);
+    assert.match(lines[2], /^\[\d{2}:\d{2}:\d{2}\.\d{3}\] 继续读取$/);
+    assert.deepEqual(focusOptions, [true]);
+});
+
 test('elapsed duration has hour, minute, second and millisecond fields', () => {
   assert.match(operationTimer()(), /^\d{2,}:\d{2}:\d{2}\.\d{3}$/);
 });

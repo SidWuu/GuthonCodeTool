@@ -21,7 +21,7 @@ def classify(paths):
                 selected.add('nexus')  # Nexus ships the local Bridge server.
         elif name.startswith('plugins/GuthonNexus/'):
             selected.add('nexus')
-        elif name.startswith('skills/guthon-testing/'):
+        elif name.startswith('skills/guthon-database-query-verify/'):
             selected.add('skill')
         elif name.startswith(('docs/', 'tests/')) or name in ('README.md', 'AGENTS.md', 'AI_CODE_INDEX.md'):
             continue
@@ -42,7 +42,7 @@ def main():
     head = run('git', 'rev-parse', 'HEAD')
     mode, selected = 'full', {'bridge', 'nexus', 'skill'}
     try:
-        release = json.loads(run('gh', 'release', 'view', tag, '--json', 'body,isDraft,isPrerelease,isImmutable', '--repo', os.environ['GITHUB_REPOSITORY']))
+        release = json.loads(run('gh', 'release', 'view', tag, '--json', 'body,isDraft,isPrerelease,isImmutable,assets', '--repo', os.environ['GITHUB_REPOSITORY']))
     except subprocess.CalledProcessError:
         # A missing release requires all assets. Authentication/API failures must
         # not silently become a new publication.
@@ -58,6 +58,8 @@ def main():
         subprocess.run(['git', 'merge-base', '--is-ancestor', base, head], check=True)
         names = subprocess.check_output(['git', 'diff', '--no-renames', '--name-only', '-z', base, head]).decode().split('\0')
         mode, selected = classify([name for name in names if name])
+    if release and mode != 'none' and any(asset['name'] == 'guthon-testing.zip' for asset in release['assets']):
+        raise SystemExit('The renamed Skill changes the signed asset set; publish a new VERSION with a full release')
     if release and release.get('isImmutable') and mode != 'none':
         raise SystemExit('Target release is immutable; increase VERSION to publish new assets')
     output = {'mode': mode, 'version': version, 'tag': tag}

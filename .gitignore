@@ -1,42 +1,49 @@
-node_modules/
-.venv/
-__pycache__/
-.DS_Store
-*.pyc
+# 本地工作区、运行配置和数据
 var/
+bridge/workspace/
 config/*.yaml
 !config/*.example.yaml
 config/*.json
 !config/*.example.json
-bridge/workspace/
-AGENTS.md
-TODO.md
-temp/
-build/
-dist/
-/*.spec
-tests/*
-!tests/ci/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage*
-coverage/
-htmlcov/
 *.log
 *.db
 *.db-*
 *.sqlite
 *.sqlite3
 *.sqlite-*
-docs/superpowers/
+
+# 本机文件、私人文档与 AI 工具配置
+.DS_Store
+AGENTS.md
+TODO.md
 docs/private/
-# 本地构建与发布临时产物
+docs/superpowers/
+.codex/
+.codebuddy/
+
+# 开发依赖与缓存
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+.mypy_cache/
+.ruff_cache/
+
+# 测试与覆盖率（保留 tests/ci/ 共享回归）
+tests/*
+!tests/ci/
+scripts/**/test_*.py
+.pytest_cache/
+.coverage*
+coverage/
+htmlcov/
+
+# 构建与发布产物
+temp/
+build/
+dist/
+/*.spec
 _site/
 release/
 *.part
-# 本地开发安装包只留在磁盘，正式安装包通过 Release 分发。
 *.vsix
-# 共享 Python 回归放在 tests/ci/，其余 tests/ 文件仅供本地使用。
-scripts/**/test_*.py
-.codex/

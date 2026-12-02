@@ -1,6 +1,9 @@
 const assert=require('node:assert/strict');
 const test=require('node:test');
 const path=require('node:path');
+const fs=require('node:fs/promises');
+const os=require('node:os');
+const {setTimeout:delay}=require('node:timers/promises');
 const {SvnVirtualFileSystem}=require('../src/svn/virtual-fs');
 const {SvnCatalogTreeProvider}=require('../src/svn/catalog-tree');
 const {createDatabaseSourceTree}=require('../src/database-source-tree');
@@ -20,6 +23,129 @@ const vscode={
   ThemeColor:class { constructor(id){this.id=id;} },
   workspace:{textDocuments:[]},window:{},
 };
+
+test('DATABASE checkout opens existing source without creating a workcopy', async () => {
+  const workspace={workspaceKey:'projects.fixture',sourceMode:'database',root:'/fixture',databaseCheckout:true,
+    checkoutPath:'/fixture/checkout',capabilities:{'workcopy.open':true}};
+  const record={sourceType:'procedure',sourceId:'PROC',funId:'run',sourcePath:'procedure/run/source.vm'};
+  const item={workspace,record,kind:'legacy-database-object'};
+  const calls=[];
+  const tree=createDatabaseSourceTree({vscode,getSelected:async()=>workspace,getTool:()=>({toolHome:'/home'}),
+    run:async (...args)=>calls.push(args),openCopy:async (selected,chosen)=>calls.push([selected,chosen])});
+  await tree.workcopy(item);
+  assert.deepEqual(calls,[[workspace,item]]);
+});
+
+test('DATABASE PAGE fragments reuse the same checkout version and refresh only changed pages',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'nexus-db-fragments-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const checkoutPath=path.join(root,'checkout');
+  const workspace={workspaceKey:'projects.fixture',sourceMode:'database',root,databaseCheckout:true,checkoutPath,index:{ready:true}};
+  const calls=[],results=new Map();
+  const records=['PG-A','PG-B'].map((sourceId,index)=>({
+    sourceType:'page',sourceId,recordId:index+1,sourcePath:`group/page/${sourceId}/raw.json`,
+  }));
+  for (const record of records) {
+    const file=path.join(checkoutPath,record.sourcePath);
+    await fs.mkdir(path.dirname(file),{recursive:true});
+    await fs.writeFile(file,record.sourceId);
+    results.set(record.sourceId,{fragments:[{label:record.sourceId,pointer:'/script'}],modifiedPointers:[]});
+  }
+  const tree=createDatabaseSourceTree({vscode,getTool:()=>({toolHome:root}),async run(_project,_command,[action,_flag,_id,source]){
+    assert.equal(action,'fragments');
+    const id=source.slice('--source-id='.length);
+    calls.push(id);
+    return results.get(id);
+  }});
+  const expand=record=>tree.children(workspace,{kind:'legacy-database-object',workspace,record,label:record.sourceId});
+  const [a,b]=records;
+  await Promise.all([expand(a),expand(a)]);
+  await expand(b);
+  await expand(a);
+  assert.deepEqual(calls,['PG-A','PG-B']);
+
+  await fs.writeFile(path.join(checkoutPath,a.sourcePath),'modified raw source');
+  results.set(a.sourceId,{fragments:[{label:'A changed',pointer:'/script'}],modifiedPointers:['/script']});
+  const [,changed]=await expand(a);
+  assert.equal(changed.label,'A changed');
+  assert.equal(changed.modified,true);
+  await expand(b);
+  assert.deepEqual(calls,['PG-A','PG-B','PG-A']);
+
+  results.set(a.sourceId,{fragments:[{label:'A changed',pointer:'/script'}],modifiedPointers:[]});
+  tree.refreshChanges(workspace.workspaceKey,new Set([a.sourcePath]));
+  const [,merged]=await expand(a);
+  assert.equal(merged.modified,false);
+  await expand(b);
+  assert.deepEqual(calls,['PG-A','PG-B','PG-A','PG-A']);
+
+  tree.refresh();
+  await expand(b);
+  assert.deepEqual(calls,['PG-A','PG-B','PG-A','PG-A','PG-B']);
+});
+
+test('DATABASE source sync defers checkout watcher requests and skips files already indexed by sync', async t=>{
+  const scenarios=[['project sync',false,false],['node sync',true,false],['failed node sync',true,true]];
+  for (const [name,targeted,failed] of scenarios) await t.test(name,async t=>{
+    const root=path.resolve('/fixture/project'),checkoutPath=path.join(root,'checkout');
+    const workspace={workspaceKey:'projects.fixture',sourceMode:'database',root,databaseCheckout:true,checkoutPath,
+      index:{ready:true},capabilities:{'workcopy.open':true}};
+    const indexed=path.join(checkoutPath,'group','procedure','indexed','source.vm');
+    const external=path.join(checkoutPath,'group','procedure','external','source.vm');
+    const events={},calls=[],messages=[],subscriptions=[];
+    let releaseSync;
+    const heldSync=new Promise(resolve=>{releaseSync=resolve;});
+    const host={...vscode,RelativePattern:class {constructor(base,pattern){Object.assign(this,{base,pattern});}},
+      scm:{createSourceControl:()=>({inputBox:{},createResourceGroup:()=>({}),dispose(){}})},
+      workspace:{...vscode.workspace,createFileSystemWatcher(pattern){
+        assert.equal(pattern.base,checkoutPath);
+        assert.equal(pattern.pattern,'**/{raw.json,source.vm}');
+        return {onDidCreate:handler=>{events.create=handler;},onDidChange:handler=>{events.change=handler;},
+          onDidDelete:handler=>{events.delete=handler;},dispose(){}};
+      }},window:{showInformationMessage(){},showErrorMessage:assert.fail}};
+    const legacy=registerLegacyProjects({vscode:host,context:{subscriptions},getTool:()=>({toolHome:'/fixture'}),
+      getSelected:async()=>workspace,sourceTree:{refresh(){}},getOutput:()=>({show(){},append(){},appendLine:line=>messages.push(line)}),
+      refreshProjects:()=>legacy.sync(workspace,[workspace]),
+      runTool:async command=>{assert.equal(command,'sync-all');calls.push({action:command});await heldSync;return true;},
+      processClient:{async request(_tool,command,[action],key,input){
+        calls.push({command,action,key,input});
+        if(action==='sync-node'){
+          await heldSync;
+          if(failed)throw new Error('fixture sync failed');
+          return {ok:true};
+        }
+        if(action==='review-workcopies')return {ok:true,items:[]};
+        assert.equal(command,'source-direct-edit');
+        if(action==='inspect')return {ok:true,files:input.files.map(({path})=>({
+          path,ok:true,sourceHash:path===indexed?'already-indexed':'external-edit',indexedHash:'already-indexed',
+        }))};
+        assert.equal(action,'refresh');
+        return {ok:true,files:input.files.map(file=>({...file,ok:true}))};
+      }}});
+    t.after(()=>{releaseSync();subscriptions.forEach(subscription=>subscription.dispose());});
+    await legacy.sync(workspace,[workspace]);
+    calls.length=0;
+    const running=targeted ? legacy.updateNode(workspace,{workspace,kind:'legacy-database-category',
+      sourceType:'procedure',label:'过程函数'}) : legacy.update(workspace);
+    await waitFor(()=>calls.length===1);
+    for(let batch=0;batch<3;batch++){
+      for(let i=0;i<200;i++)events.create({fsPath:path.join(checkoutPath,'group','page',String(i),'raw.json')});
+      events.create({fsPath:indexed});
+      events.change({fsPath:external});
+      await delay(170);
+      assert.equal(calls.length,1,'the running sync must own ToolHost');
+    }
+    assert.match((await legacy.children(workspace))[0].label,/完成后刷新/);
+    releaseSync();
+    if(failed)await assert.rejects(running,/fixture sync failed/);
+    else await running;
+    await waitFor(()=>calls.filter(call=>call.action==='review-workcopies').length===(failed?1:2));
+    const inspections=calls.filter(call=>call.action==='inspect'),refreshes=calls.filter(call=>call.action==='refresh');
+    assert.deepEqual(inspections.map(call=>call.input.files),[[{path:indexed},{path:external}]]);
+    assert.deepEqual(refreshes.map(call=>call.input.files),[[{path:external,sourceHash:'external-edit'}]]);
+    assert.ok(messages.every(line=>!line.includes('刷新：')));
+  });
+});
 
 test('SVN expands product code for an opaque workspace key without rewriting the project marker',async()=>{
   const calls=[],marker='@inherit();',body='return 1;';

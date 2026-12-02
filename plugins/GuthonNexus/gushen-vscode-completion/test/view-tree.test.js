@@ -48,6 +48,83 @@ test('source view reveal expands its original ancestors and dispatches context a
   tree.dispose();
 });
 
+test('first open and expand clicks survive a tree refresh until the new view is presented',async()=>{
+  const page={label:'PAGE', key:'project-a', object:{path:'page/raw.json'}};
+  const procedure={label:'过程函数', key:'project-a', object:{path:'procedure/source.vm'}};
+  const fragment={label:'脚本'};
+  const calls=[],messages=[];
+  const disposable={dispose(){}};
+  let release,hold=false,rendered;
+  const tree=new ViewTree({
+    vscode:{window:{registerWebviewViewProvider:()=>disposable},commands:{executeCommand:async(...args)=>calls.push(args)}},
+    id:'gushenCompletion.sourceView',title:'项目源码',extensionPath:path.resolve(__dirname,'..'),
+    provider:{
+      getChildren:async item=>item===page?[fragment]:item?[]:[page,procedure],
+      getTreeItem:item=>({label:item.label,collapsibleState:item===page?1:0,
+        ...(item===procedure?{command:{command:'openProcedure',arguments:[item]}}:{})}),
+    },
+  });
+  tree.resolveWebviewView({onDidDispose(){},webview:{onDidReceiveMessage:()=>disposable,async postMessage(message){
+    if(hold){
+      hold=false;
+      rendered();
+      await new Promise(resolve=>{release=resolve;});
+    }
+    messages.push(message);
+  }}});
+  tree.setScope('project-a');
+  await tree.receive({type:'ready'});
+  const previous=messages.at(-1);
+  const queued=new Promise(resolve=>{rendered=resolve;});
+  hold=true;
+  const refreshing=tree.render();
+  await queued;
+  const {generation,rows}=previous;
+  await tree.receive({type:'open',generation,id:rows[1].id});
+  assert.deepEqual(calls,[['openProcedure',procedure]]);
+  await tree.receive({type:'toggle',generation,id:rows[0].id});
+  const current=messages.at(-1);
+  assert.deepEqual(current.rows.map(item=>item.label),['PAGE','脚本','过程函数']);
+  release();
+  await refreshing;
+  await tree.receive({type:'presented',generation:current.generation});
+  await tree.receive({type:'open',generation,id:rows[1].id});
+  assert.equal(calls.length,1);
+  tree.setScope('project-b');
+  await tree.render();
+  await tree.receive({type:'open',generation:current.generation,id:rows[1].id});
+  assert.equal(calls.length,1);
+  tree.dispose();
+});
+
+test('a click from the previous tree cannot open a removed or ambiguous node',async()=>{
+  const rows=[],calls=[];
+  const disposable={dispose(){}};
+  let items=[{name:'旧函数',id:'old'}];
+  const tree=new ViewTree({
+    vscode:{window:{registerWebviewViewProvider:()=>disposable},commands:{executeCommand:async(...args)=>calls.push(args)}},
+    id:'gushenCompletion.sourceView',title:'项目源码',extensionPath:path.resolve(__dirname,'..'),
+    provider:{
+      getChildren:async()=>items,
+      getTreeItem:item=>({label:item.name,id:item.id,command:{command:'openProcedure',arguments:[item]}}),
+    },
+  });
+  tree.resolveWebviewView({onDidDispose(){},webview:{onDidReceiveMessage:()=>disposable,
+    async postMessage(message){rows.push(message);}}});
+  await tree.receive({type:'ready'});
+  const previous=rows.at(-1);
+  items=[{name:'旧函数',id:'replacement'}];
+  await tree.render();
+  await tree.receive({type:'open',generation:previous.generation,id:previous.rows[0].id});
+  assert.equal(calls.length,0);
+  const unique=rows.at(-1);
+  items.push({...items[0]});
+  await tree.render();
+  await tree.receive({type:'open',generation:unique.generation,id:unique.rows[0].id});
+  assert.equal(calls.length,0);
+  tree.dispose();
+});
+
 test('context commands preserve the API layout condition and project capabilities',()=>{
   const vscode={workspace:{getConfiguration:()=>({get:()=> 'tree'})}};
   const source=contextCommands('gushenCompletion.sourceView','guthonApi.category.procedures',vscode).map(action=>action.command);
@@ -71,7 +148,7 @@ test('source menus share procedure operations, synchronize groups and put confli
     ]);
     assert.deepEqual(labels('guthonSvnProcedure'),api);
     assert.deepEqual(labels('guthonDatabaseProcedure.workcopy')
-        .filter(label=>!['创建或打开工作副本','比较工作副本与只读源码'].includes(label)),api);
+        .filter(label=>!['打开本地源码','比较本地源码与基线'].includes(label)),api);
     for(const context of ['guthonApi.category.procedures','guthonApi.procedureScope','guthonApi.procedurePackage',
         'guthonSvnContainer','guthonDatabaseContainer'])
         assert(labels(context).includes('同步此节点源码'),context);
@@ -88,17 +165,21 @@ test('source menus share procedure operations, synchronize groups and put confli
 
 test('the webview renders a distinct icon for each API source module separately from its expand arrow',()=>{
   const element=()=>({dataset:{},classList:{add(){}},style:{},children:[],hidden:true,
-    setAttribute(){},append(...children){this.children.push(...children);},replaceChildren(...children){this.children=children;},
+    setAttribute(){},addEventListener(){},append(...children){this.children.push(...children);},replaceChildren(...children){this.children=children;},
     querySelectorAll(){return [];},contains(){return false;}});
   const tree=element(),menu=element();
   const source=fs.readFileSync(path.join(__dirname,'../src/view-tree-webview.js'),'utf8');
-  const context={acquireVsCodeApi:()=>({}),document:{getElementById:id=>id==='tree'?tree:menu,
-    createElement:element,createDocumentFragment:element}};
+  const sent=[],listeners={};
+  const context={acquireVsCodeApi:()=>({postMessage:message=>sent.push(message)}),document:{getElementById:id=>id==='tree'?tree:menu,
+    createElement:element,createDocumentFragment:element,addEventListener(){}},
+    window:{addEventListener:(name,handler)=>{listeners[name]=handler;}}};
   const icons=['layout','symbol-method','table','symbol-structure','code','settings-gear',
     'symbol-enum','list-selection','book','files'];
-  vm.runInNewContext(source.slice(0,source.indexOf('function activate('))+'\nrender(message)',{...context,
-    message:{rows:icons.map(id=>({id,icon:id,capable:true,depth:0,
-      ...(id==='layout'?{description:'M · 本地修改',color:'gitDecoration.modifiedResourceForeground'}:{})})),generation:1}});
+  vm.runInNewContext(source,context);
+  listeners.message({data:{type:'tree',generation:2,rows:icons.map(id=>({id,icon:id,capable:true,depth:0,
+    ...(id==='layout'?{description:'M · 本地修改',color:'gitDecoration.modifiedResourceForeground'}:{})}))}});
+  listeners.message({data:{type:'tree',generation:1,rows:[]}});
+  assert.deepEqual(sent.map(({type,generation})=>[type,generation]),[['ready',undefined],['presented',2]]);
   const changed=tree.children[0].children[0];
   assert.equal(changed.children[1].style.color,'var(--vscode-gitDecoration-modifiedResourceForeground)');
   assert.equal(changed.children.at(-1).textContent,'M · 本地修改');

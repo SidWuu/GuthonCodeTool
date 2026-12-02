@@ -46,15 +46,14 @@ def resolve_sources(home, root, key, config_id, item, mode, config, *, project_c
                     'api.configure', 'api.pull', 'api.status', 'api.edit', 'api.upload',
                     'source.read', 'source.index', 'source.reindex', 'source.edit', 'database.diagnose')}}
     if mode == 'database':
-        readonly, workcopy = root / 'source/readonly', root / 'source/workcopy'
+        checkout = root / 'checkout'
         namespace = json.dumps([str(home), key, os.getuid() if hasattr(os, "getuid") else None])
         temporary = Path(tempfile.gettempdir()).resolve() / ("guthon-workcopy-" + hashlib.sha256(namespace.encode()).hexdigest())
-        return {'providerSourceRoot': readonly, 'checkoutPath': None,
-                'sourceDir': root / 'source', 'readonlyDir': readonly,
-                'workcopyDir': workcopy, 'databaseDir': root / 'database',
+        return {'providerSourceRoot': checkout, 'checkoutPath': checkout, 'databaseCheckout': True,
+                'sourceDir': checkout, 'readonlyDir': checkout,
+                'workcopyDir': checkout, 'databaseDir': root / 'database',
                 'workcopySaveReceiptDirs': [home / 'config' / 'workcopy-save-receipts' / key, temporary],
-                'sourceRoots': [{'role': 'readonly', 'path': readonly},
-                                {'role': 'workcopy', 'path': workcopy}],
+                'sourceRoots': [{'role': 'database-checkout', 'path': checkout}],
                 'providerCapabilities': dict(DATABASE_CAPABILITIES)}
     settings = svn_settings(config_id, item, workspace_root(home), root, config.get('sync', {}).get('svn', {}),
                             default_checkout_path=root / 'checkout' if project_checkout else None)

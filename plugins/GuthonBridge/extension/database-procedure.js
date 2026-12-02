@@ -27,9 +27,10 @@ async function runDatabaseProcedure({action, target, evidence, systemId, dataSou
     const normalized = content.replace(/\r\n?/g, '\n');
     return normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized;
   }
+  const inheritanceMarker = /^[ \t]*(?:return[ \t]+)?@?inherit\(\);?[ \t]*(?=\n?$)/;
   function effectiveScript(bean) {
       const raw = bean.funScript.replaceAll('\r\n', '\n');
-      const marker = /^[ \t]*(?:return[ \t]+)?@?inherit\(\);[ \t]*(?=\n?$)/.exec(raw);
+      const marker = inheritanceMarker.exec(raw);
       return marker && typeof bean.prodScript === 'string'
           ? bean.prodScript.replaceAll('\r\n', '\n').replace(/[\r\n]+$/, '') + raw.slice(marker[0].length)
           : raw;
@@ -37,18 +38,26 @@ async function runDatabaseProcedure({action, target, evidence, systemId, dataSou
   async function readFunction() {
       const {bean} = await read('/develop/procedure/admin/getFunInfo.htm', identity);
       if (bean?.funId !== identity.funId || (bean.procedureId && bean.procedureId !== identity.procedureId)
-          || typeof bean.versionMac !== 'string' || !bean.versionMac || typeof bean.funScript !== 'string') {
-          throw new Error('DATABASE 原生函数缺少已核验身份、版本或正文');
+          || typeof bean.versionMac !== 'string' || !bean.versionMac) {
+          throw new Error('DATABASE 原生函数缺少已核验身份或版本');
       }
-      return bean;
+      if (typeof bean.funScript === 'string') return bean;
+      // Some native versions omit the field for a newly created empty function.
+      // Only the synchronized blank baseline for this version can supply it.
+      if (bean.funScript == null && (bean.prodScript == null || bean.prodScript === '')
+          && evidence?.emptyBaseVersion === bean.versionMac) {
+          return {...bean, funScript:''};
+      }
+      throw new Error('谷神未返回过程函数正文（funScript），无法核对源码');
   }
   const bean = await readFunction();
-  if (action === 'read' && evidence) {
+  if (action === 'read' && evidence?.operationId) {
       return {...target, ...identity, version:bean.versionMac, content:effectiveScript(bean)};
   }
   const login = await read('/develop/login/isLogin.htm', undefined, 'GET');
   const userId = login.user?.userId;
   const blockedReason = typeof userId !== 'string' || !userId ? 'PLATFORM_LOGIN_REQUIRED'
+      : inheritanceMarker.test(bean.funScript.replace(/\r\n?/g, '\n')) ? 'PROCEDURE_INHERITED'
       : bean.checkOutUserId && bean.checkOutUserId !== userId ? 'CHECKED_OUT_BY_OTHER' : undefined;
   if (action === 'read') {
       return {...target, ...identity, version:bean.versionMac, content:effectiveScript(bean), canSave:!blockedReason, blockedReason};
@@ -79,7 +88,10 @@ async function runDatabaseProcedure({action, target, evidence, systemId, dataSou
           return {operationId, rejected:'CHECKOUT_UNVERIFIED'};
       }
       if (checked.versionMac !== expectedVersion) return {operationId, rejected:'PLATFORM_VERSION_CHANGED'};
-      if (comparableScript(effectiveScript(checked)) !== comparableScript(baseContent)) {
+      if (inheritanceMarker.test(checked.funScript.replace(/\r\n?/g, '\n'))) {
+          return {operationId, rejected:'PROCEDURE_INHERITED'};
+      }
+      if (comparableScript(checked.funScript) !== comparableScript(bean.funScript)) {
           return {operationId, rejected:'PLATFORM_CONTENT_CHANGED'};
       }
   }

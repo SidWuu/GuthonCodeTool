@@ -75,6 +75,17 @@ def same_page_workcopy(before, after, page_alias):
 def workcopy_baseline(workspace, row, source_path, current_hash, *, capture=None, candidate_hash=None, match_candidate=True):
     """Read immutable edit evidence, or start a new draft from verified mirror bytes."""
     identity = source_identity(workspace, row)
+    if workspace.get("databaseCheckout"):
+        from common.database_checkout import Baseline, require, write
+
+        snapshot = require(workspace, row)
+        if capture is not None:
+            if capture != snapshot.content:
+                raise ValueError("DATABASE 同步基线已变化")
+            write(workspace, row, Baseline(snapshot.version, snapshot.content, publication_id=snapshot.publication_id))
+        content = snapshot.ancestor if capture is None and snapshot.ancestor is not None else snapshot.content
+        return {"identity": identity, "sourceVersion": snapshot.version,
+                "sourceHash": hashlib.sha256(content).hexdigest(), "candidateHash": current_hash}, content
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     root = Path(workspace["contextDir"]).resolve()
     path = root / "database-source-publish" / "baselines" / f"{key}.json"
@@ -148,7 +159,7 @@ def reviewable_workcopies(workspace, *, include_unindexed=False):
     from common.legacy_source_read import _record, local_changes
     from common.source_format import decode_source
 
-    if not include_unindexed:
+    if not include_unindexed or workspace.get("databaseCheckout"):
         if not workspace["indexPath"].is_file():
             return []
         return sorted(local_changes(workspace, include_records=True)["items"], key=lambda item: item["sourcePath"])

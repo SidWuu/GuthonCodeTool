@@ -52,7 +52,10 @@ def resolve_output_dir(base_dir=None, requested=None, config=None):
 
 def resolve_workcopy_dir(config=None):
     config = config or gusen_hub.load_config()
-    return gusen_hub.resolve_workspace(config)["workcopyDir"]
+    workspace = gusen_hub.resolve_workspace(config)
+    if workspace.get("databaseCheckout"):
+        raise ValueError("DATABASE 系统脚本已在 checkout 下供只读查看")
+    return workspace["workcopyDir"]
 
 
 def normalize_script_types(value):
@@ -180,7 +183,7 @@ def script_dir_name(script_type, script_type_name, script_description):
     return gusen_hub.path_part("-".join(part for part in parts if part))
 
 
-def migrate_script_dir(parent, script_type, target):
+def migrate_script_dir(parent, script_type, target, removed=None):
     if target.exists() or not parent.exists():
         return
     for candidate in parent.iterdir():
@@ -192,8 +195,14 @@ def migrate_script_dir(parent, script_type, target):
         except (OSError, json.JSONDecodeError):
             continue
         if int(metadata.get("scriptType") or 0) == script_type:
+            if removed is not None:
+                from common.database_sync_receipts import file_stamp
+
+                for path in (meta_path, candidate / Path(str(metadata.get("sourceFile") or "")).name):
+                    if path.is_file() and path.resolve() == path:
+                        removed[path] = (file_stamp(path.lstat()), None, None)
             candidate.rename(target)
-            return
+            return True
 
 
 def change_key(source, row):
@@ -225,7 +234,9 @@ def export_system_scripts(
     system_ids = normalize_values(system_ids)
     script_types = normalize_script_types(script_types)
     mapping = system_script_mapping(config)
-    database_type = str(gusen_hub.resolve_workspace(config)["datasource"].get("type") or "mysql").lower()
+    workspace = gusen_hub.resolve_workspace(config)
+    checkout = workspace.get("databaseCheckout") and output_dir == workspace["checkoutPath"]
+    database_type = str(workspace["datasource"].get("type") or "mysql").lower()
     database_type = "postgresql" if database_type in {"postgres", "postgresql"} else "mysql"
 
     systems = fetch_systems(conn, mapping, data_source_ids, system_ids, database_type)
@@ -255,13 +266,14 @@ def export_system_scripts(
         system_name = gusen_hub.path_part(system.get("system_name") or system_id)
         relative_dir = Path(system_name) / "scripts" / script_dir_name(script_type, script_type_name, description)
         script_dir = output_dir / relative_dir
-        migrate_script_dir(script_dir.parent, script_type, script_dir)
+        versions = {}
+        moved = migrate_script_dir(script_dir.parent, script_type, script_dir, versions if checkout else None)
         script_dir.mkdir(parents=True, exist_ok=True)
         source, source_origin = resolve_script(row, extension)
         source_change_key = change_key(source, row)
         source_file = f"source.{extension}"
         new_paths = [path for path in (script_dir / source_file, script_dir / "meta.json") if not path.exists()]
-        write_source(script_dir / source_file, source)
+        source_written = write_source(script_dir / source_file, source)
         source_composition = source_origin
         if source_origin == "CURRENT" and extension == "js" and row.get("source") and row.get("product_source"):
             source_composition = "MIXED"
@@ -286,7 +298,14 @@ def export_system_scripts(
             "changeKey": source_change_key,
             "status": "OK" if source else "EMPTY_CONTENT",
         }
-        write_json(script_dir / "meta.json", metadata)
+        metadata_written = write_json(script_dir / "meta.json", metadata)
+        if checkout:
+            from common.database_sync_receipts import file_version, record_versions
+
+            for path, written in ((script_dir / source_file, source_written), (script_dir / "meta.json", metadata_written)):
+                if moved or written:
+                    versions[path] = file_version(path)
+            record_versions(workspace, versions)
         git_added += gusen_hub._auto_add_work_copy(config, script_dir, generated_paths=new_paths)["gitAdded"]
         if workcopy_dir:
             target = Path(workcopy_dir) / relative_dir
@@ -329,7 +348,7 @@ def main(argv=None):
     parser.add_argument("--datasource", help="Datasource override. Defaults to the selected workspace datasource.")
     parser.add_argument(
         "--output-dir",
-        help="Output directory override. Defaults to <workspace>/source/readonly.",
+        help="Output directory override. Defaults to the selected DATABASE checkout.",
     )
     parser.add_argument(
         "--data-source-ids",

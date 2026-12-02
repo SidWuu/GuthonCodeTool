@@ -7,9 +7,10 @@ import uuid
 from common import page_editor
 from common.page_comparison import compare_pages
 from common.persistence import atomic_text, file_lock
+from . import native_page
 from .client import ApiError
 from .store import ApiStore, digest
-from .page_source import BATCH_EXPORT
+from .page_source import BATCH_EXPORT, comparison_model, normalize_saved_model
 from .sync import target
 from .index import PageIdentityMismatch, page_format
 
@@ -370,18 +371,17 @@ def run(workspace, payload):
         if item["sourceHash"] != payload.get("sourceHash"):
             raise ApiError("API_SOURCE_STALE", "PAGE已变化，请重新载入比较")
         base = store.baseline(item["path"])
-        from .index import _page_data
-
-        changes = compare_pages(_page_data(base), _page_data(item["content"]))
+        page_id = item["metadata"]["pageId"]
+        original = comparison_model(base, page_id)
+        current = comparison_model(item["content"], page_id)
+        changes = compare_pages(normalize_saved_model(original), normalize_saved_model(current), equal=native_page._same)
         return {
             "available": True,
             "sourceHash": item["sourceHash"],
             "apiVersion": item["metadata"].get("versionMac", ""),
             "baseRevision": item["metadata"].get("versionMac", ""),
             "changes": changes,
-            "baseSourceText": json.dumps(
-                _page_data(base), ensure_ascii=False, indent=2
-            ),
+            "baseSourceText": json.dumps(original, ensure_ascii=False, indent=2),
             "baseHash": digest(base),
             "formatOnly": base != item["content"] and not changes["total"],
         }

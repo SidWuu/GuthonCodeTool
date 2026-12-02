@@ -24,7 +24,7 @@ function fixture(t) {
   write('plugins/GuthonBridge/bridge/server.js', 'const CLIENT="../../GuthonNexus/gushen-vscode-completion/src/tool-process-client";');
   write('plugins/GuthonBridge/bridge/page-context.js', 'local contexts');
   write('plugins/GuthonBridge/bridge/browser-updates.js', 'local updates');
-  for (const name of ['native-metadata.js', 'native-step-registry.js', 'native-source-plan.js', 'database-publication.js', 'database-source-publish.js']) {
+  for (const name of ['native-metadata.js', 'native-step-registry.js', 'native-source-plan.js', 'database-publication.js', 'database-source-publish.js', 'database-page-comparison.js']) {
     write('plugins/GuthonBridge/bridge/' + name, 'local ' + name);
   }
   write('scripts/common/command_metadata.json', '{"schemaVersion":1,"defaultTimeoutMs":1000,"commands":{},"apiActions":{}}');
@@ -55,6 +55,7 @@ test('local versions come from the explicit source tree; generated Bridge source
   assert.ok(info.nexusFiles.has('bridge/database-publication.js'));
   assert.equal(info.nexusFiles.get('bridge/database-page-defaults.json').toString(), '{"":{"isProduct":0}}');
   assert.ok(info.nexusFiles.has('bridge/database-source-publish.js'));
+  assert.ok(info.nexusFiles.has('bridge/database-page-comparison.js'));
   assert.equal(fs.existsSync(path.join(f.nexus, 'bridge/server.js')), false);
   assert.deepEqual(fs.readFileSync(path.join(f.nexus, 'src/main.js')), before);
   assert.throws(() => localRelease(''), /developmentRoot/);

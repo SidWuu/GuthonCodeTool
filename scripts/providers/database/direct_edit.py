@@ -1,6 +1,6 @@
 """Direct edits to registered DATABASE Workcopy source files."""
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 import hashlib
 import json
 import os
@@ -96,6 +96,9 @@ def inspect_file(workspace, path: Path, *, refresh: bool) -> dict:
     if path.resolve() != path or not path.is_file() or not path.is_relative_to(root):
         raise ValueError("文件必须位于登记的普通 Workcopy 目录")
     relative = path.relative_to(root)
+    checkout = workspace.get("databaseCheckout")
+    if checkout and (path.name != "source.vm" or path.parent.name == "scripts"):
+        raise ValueError("checkout 只允许直改已登记的过程函数；PAGE 使用受控编辑器")
     if path.name.lower() in {"source.css", "source.js"}:
         return _inspect_system_script(workspace, path, relative, refresh=refresh)
     page_projection = path.parent.name == "scripts"
@@ -112,7 +115,8 @@ def inspect_file(workspace, path: Path, *, refresh: bool) -> dict:
     if mirror.resolve() != mirror or not mirror.is_file():
         raise ValueError("找不到普通只读基线文件")
 
-    with hub.index_connection(workspace, action="database-direct-edit") as conn:
+    lock = hub.file_lock(workspace["contextDir"] / ".source-write.lock") if checkout and refresh else nullcontext()
+    with lock, hub.index_connection(workspace, action="database-direct-edit") as conn:
         rows = conn.execute(
             """SELECT * FROM gusen_source_record WHERE provider='database' AND scope_id=?
                AND project_id=? AND source_table=? AND status='OK' AND local_path=?""",
@@ -121,16 +125,23 @@ def inspect_file(workspace, path: Path, *, refresh: bool) -> dict:
         if len(rows) != 1:
             raise ValueError("源码路径未登记或索引身份不唯一")
         row = rows[0]
-        meta_path = mirror_dir / "meta.json"
-        if meta_path.resolve() != meta_path or not meta_path.is_file():
-            raise ValueError("只读基线缺少来源元数据")
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as error:
-            raise ValueError("只读基线元数据无效") from error
-        if not isinstance(meta, dict) or meta.get("change_key") != row["change_key"]:
-            raise ValueError("只读基线与索引版本不一致")
-        baseline = _bytes(mirror)
+        if checkout:
+            from common.database_checkout import procedure_is_writable, require
+
+            baseline = require(workspace, row).content
+            if not procedure_is_writable(workspace, row, path, baseline):
+                raise ValueError("继承过程函数或来源不明的过程函数只读")
+        else:
+            meta_path = mirror_dir / "meta.json"
+            if meta_path.resolve() != meta_path or not meta_path.is_file():
+                raise ValueError("只读基线缺少来源元数据")
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as error:
+                raise ValueError("只读基线元数据无效") from error
+            if not isinstance(meta, dict) or meta.get("change_key") != row["change_key"]:
+                raise ValueError("只读基线与索引版本不一致")
+            baseline = _bytes(mirror)
         pointer = ""
         if page_projection:
             from common.legacy_source_read import _page_data
@@ -175,7 +186,7 @@ def inspect_file(workspace, path: Path, *, refresh: bool) -> dict:
                     or old_node.semantic_node_id != new_node.semantic_node_id
                     or old_node.identity_stability != "STABLE" and original != current):
                 raise ValueError("PAGE 工作副本的片段身份或结构已变化")
-        else:
+        elif not checkout:
             status = meta.get("source_inheritance")
             original = meta.get("source_content")
             if status is None and isinstance(original, str):
@@ -192,6 +203,17 @@ def inspect_file(workspace, path: Path, *, refresh: bool) -> dict:
             raise ValueError("继承源码不能直接编辑")
         source_hash = hashlib.sha256(content).hexdigest()
         result = {"sourceHash": source_hash, "modified": content != baseline}
+        if checkout:
+            if refresh:
+                result["indexedHash"] = hub.refresh_database_checkout_object(workspace, row, path, content)
+            else:
+                indexed = conn.execute(
+                    "SELECT source_hash FROM source_body_content WHERE source_record_id=? AND json_pointer=''",
+                    (row["record_id"],),
+                ).fetchone()
+                if indexed and indexed["source_hash"]:
+                    result["indexedHash"] = indexed["source_hash"]
+            return result
         if refresh:
             with closing(sqlite3.connect(workspace["indexPath"], timeout=hub.INDEX_BUSY_TIMEOUT_MS / 1000)) as writable, writable:
                 writable.execute("""CREATE TABLE IF NOT EXISTS database_direct_edit_body (

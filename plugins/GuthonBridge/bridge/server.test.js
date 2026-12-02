@@ -732,7 +732,6 @@ test("copy mode button and overlay are available on module page editors", () => 
   assert.equal(contentScript.includes('runPageCommand("pasteFieldsMoverSource")'), true);
   assert.equal(contentScript.includes("root.dataset.mode = mode;"), true);
   assert.equal(css.includes("display: inline-flex"), true);
-  assert.equal(contentScript.includes("installFloatingDrag"), false);
   assert.equal(contentScript.includes("refreshCurrentSource(root, button)"), true);
   assert.equal(contentScript.includes('runPageCommand("inspect-hub-source")'), true);
   assert.equal(contentScript.includes('allowWorkspaceSelection = true'), true);

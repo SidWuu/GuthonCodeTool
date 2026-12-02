@@ -98,7 +98,8 @@ def _page_readback_model(content, source_id, alias):
 
 def sync_verified_source(workspace, config, identity, *, base_version, database_version, content,
                          advance_workcopy=False, reviewed_workcopy_hash=None, readback_datasource=None,
-                         merged_workcopy=False, platform_differs=False):
+                         merged_workcopy=False, platform_differs=False, reviewed_content=None, submitted_content=None,
+                         operation_id=""):
     """Refresh one mirror using independently established database-version evidence.
 
     An isolated verifier can supply a connection resolved by its trusted caller.
@@ -111,6 +112,17 @@ def sync_verified_source(workspace, config, identity, *, base_version, database_
     if identity.get("workspaceBinding", workspace["workspaceBinding"]) != workspace["workspaceBinding"]:
         raise ValueError("发布以后项目来源或数据源配置发生变化")
     is_page = kind == "page"
+    checkout = workspace.get("databaseCheckout")
+    publication = None
+    if checkout:
+        from common.page_editor import MAX_PAGE_BYTES
+
+        if not isinstance(operation_id, str) or not operation_id or not all(
+            isinstance(text, str) and len(text.encode("utf-8")) <= MAX_PAGE_BYTES
+            for text in (reviewed_content, submitted_content)
+        ):
+            raise ValueError("checkout 回读需要原审阅正文和实际上传正文")
+        publication = (operation_id, reviewed_content.encode("utf-8"), submitted_content.encode("utf-8"))
     scope_field = "system_id" if is_page else "data_source_id"
     fields = ("source_id", "source_alias_id", "fun_id", scope_field)
     source_id, alias, fun_id, scope_id = (identity[key] for key in fields)
@@ -180,7 +192,19 @@ def sync_verified_source(workspace, config, identity, *, base_version, database_
             if not indexed["local_path"] or (hub.ROOT / indexed["local_path"]).resolve() != target.resolve():
                 return {"verified": False, "reason": "MIRROR_PATH_CHANGED"}
             hub.upsert_source(conn, row, workspace["layer"], workspace["scopeId"], workspace["projectId"],
-                              workspace["config"], exact_scope, force=True, workspace=workspace, preserve_record_id=True)
+                              workspace["config"], exact_scope, force=True, workspace=workspace, preserve_record_id=True,
+                              publication=publication)
+            if checkout:
+                from common.database_checkout import require
+                from common.database_source_publish import same_workcopy_source
+
+                updated = conn.execute(index_sql, index_params).fetchone()
+                baseline = require(workspace, updated)
+                local = (target / ("raw.json" if is_page else "source.vm")).read_bytes()
+                state = "CONFLICT" if baseline.ancestor is not None else (
+                    "CLEAN" if same_workcopy_source(updated, baseline.content, local) else "EDITED"
+                )
+                return {"verified": True, "workcopyState": state}
         if advance_workcopy:
             from common.database_source_publish import advance_workcopy_baseline
 

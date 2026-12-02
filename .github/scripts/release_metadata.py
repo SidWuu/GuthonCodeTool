@@ -18,7 +18,7 @@ def refresh_checksums(root):
         if not match or match[1] in names or match[1] in (CHECKSUMS, SIGNATURE):
             raise ValueError('Invalid existing checksum metadata')
         names.append(match[1])
-    expected = {'GuthonCodeTool-release.json', 'GuthonCodeTool-chrome.zip', 'guthon-nexus-vscode.vsix', 'guthon-testing.zip'}
+    expected = {'GuthonCodeTool-release.json', 'GuthonCodeTool-chrome.zip', 'guthon-nexus-vscode.vsix', 'guthon-database-query-verify.zip'}
     if not expected.issubset(names):
         raise ValueError('Current release lacks component metadata; run a full release first')
     lines = []

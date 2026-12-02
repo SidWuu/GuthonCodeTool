@@ -28,6 +28,7 @@ let gObservedToolbarContext = "";
 let gTreeScrollListenerInstalled = false;
 let gSystemScriptSelectionInstalled = false;
 let toolbarWorkspaceKey = "";
+let toolbarPosition;
 let callRelationPanel;
 
 function getRuntime() {
@@ -338,6 +339,42 @@ async function locateCurrentInNexus(root, button) {
   }
 }
 
+function installFloatingDrag(root) {
+    const title = root.querySelector("summary");
+    let press;
+    let dragged = false;
+
+    function applyPosition() {
+        root.style.setProperty("--guthon-toolbar-x", `${toolbarPosition.x}px`);
+        root.style.setProperty("--guthon-toolbar-y", `${toolbarPosition.y}px`);
+    }
+    if (toolbarPosition) applyPosition();
+
+    title.addEventListener("pointerdown", event => {
+        if (!event.isPrimary || event.button !== 0) return;
+        const { left, top } = root.getBoundingClientRect();
+        press = { id: event.pointerId, x: event.clientX, y: event.clientY, left, top };
+        dragged = false;
+        title.setPointerCapture(event.pointerId);
+    });
+    title.addEventListener("pointermove", event => {
+        if (press?.id !== event.pointerId) return;
+        const dx = event.clientX - press.x;
+        const dy = event.clientY - press.y;
+        if (!dragged && Math.hypot(dx, dy) < 4) return;
+        dragged = true;
+        toolbarPosition = { x: press.left + dx, y: press.top + dy };
+        applyPosition();
+    });
+    title.addEventListener("lostpointercapture", event => {
+        if (press?.id === event.pointerId) press = undefined;
+    });
+    title.addEventListener("click", event => {
+        if (dragged && event.detail > 0) event.preventDefault();
+        dragged = false;
+    });
+}
+
 function installFloatingToolbar() {
     const mode = isModuleRoute() ? "module"
         : isProcedureRoute() ? "procedure"
@@ -356,14 +393,13 @@ function installFloatingToolbar() {
         root.className = "guthon-bridge-inline";
         root.innerHTML = `
             <details class="guthon-bridge-tools" open>
-                <summary>Bridge <span data-mode-label></span></summary>
+                <summary title="单击展开或收起，按住拖动">Bridge <span data-mode-label></span></summary>
                 <div class="guthon-bridge-tools-body">
-                    <button type="button" data-action="workspace" hidden>选择项目</button>
-                    <button type="button" data-action="call-relations" hidden>调用关系</button>
-                    <div class="field-action-row" data-group="sync" role="group" aria-label="源码同步" hidden>
-                        <span>源码同步</span>
+                    <div class="field-action-row" data-group="page" role="group" aria-label="页面工具" hidden>
+                        <span>页面工具</span>
                         <div class="field-action-buttons">
-                            <button type="button" data-action="refresh">刷新当前对象</button>
+                            <button type="button" data-action="call-relations">调用关系</button>
+                            <button type="button" data-action="copy-mode" hidden>复制模式</button>
                         </div>
                     </div>
                     <div class="field-action-row" data-group="fields" role="group" aria-label="字段平移" hidden>
@@ -371,7 +407,13 @@ function installFloatingToolbar() {
                         <div class="field-action-buttons">
                             <button type="button" data-action="copy-fields">复制字段</button>
                             <button type="button" data-action="paste-fields">粘贴字段</button>
-                            <button type="button" data-action="copy-mode">复制模式</button>
+                        </div>
+                    </div>
+                    <div class="field-action-row" data-group="sync" role="group" aria-label="项目源码" hidden>
+                        <span>项目源码</span>
+                        <div class="field-action-buttons">
+                            <button type="button" data-action="workspace" hidden>选择项目</button>
+                            <button type="button" data-action="refresh" hidden>刷新当前对象</button>
                         </div>
                     </div>
                     <div class="field-action-row" data-group="ide" role="group" aria-label="IDE联动" hidden>
@@ -384,6 +426,7 @@ function installFloatingToolbar() {
                 </div>
             </details>
             <div class="guthon-bridge-message" role="status" data-tone="idle"></div>`;
+        installFloatingDrag(root);
         const actions = {
             refresh: button => refreshCurrentSource(root, button),
             "copy-fields": () => showFieldsMoverOverlay(root),
@@ -436,9 +479,11 @@ function renderFloatingToolbar(root, route) {
     const modeLabel = root.querySelector("[data-mode-label]");
     modeLabel.textContent = sourceMode?.toUpperCase() || "";
     modeLabel.title = workspace?.displayName || "";
-    root.querySelector('[data-group="sync"]').hidden = !canRefresh;
-    root.querySelector('[data-action="call-relations"]').hidden = !isSourceEditor;
+    root.querySelector('[data-group="page"]').hidden = !isSourceEditor;
+    root.querySelector('[data-action="copy-mode"]').hidden = !isModule;
     root.querySelector('[data-group="fields"]').hidden = !isModule;
+    root.querySelector('[data-group="sync"]').hidden = !canRefresh && choose.hidden;
+    root.querySelector('[data-action="refresh"]').hidden = !canRefresh;
     root.querySelector('[data-action="local-fields"]').hidden = !canPasteLocal;
     root.querySelector('[data-action="locate"]').hidden = !canLocate;
     root.querySelector('[data-group="ide"]').hidden = !canPasteLocal && !canLocate;

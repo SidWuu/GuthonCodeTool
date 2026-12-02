@@ -5,35 +5,37 @@ import re
 from common.page_projection import extract_page_scripts, json_pointer, pointer_parts
 
 
-def member_identity(value):
+def member_identity(value, *, native_only=False):
     if not isinstance(value, dict):
         return None
-    for key in ('id', 'fieldId', 'guid', 'name'):
-        if isinstance(value.get(key), str) and value[key].strip():
-            return key + ':' + value[key]
-    return member_identity(value.get('component'))
+    keys = ('id', 'fieldId', 'guid') if native_only else ('id', 'fieldId', 'guid', 'name')
+    for key in keys:
+        identity = value.get(key)
+        if (isinstance(identity, str) and identity.strip()) or (native_only and type(identity) is int):
+            return key + ':' + str(identity)
+    return member_identity(value.get('component'), native_only=native_only)
 
 
-def _array_keys(before, after):
-    left, right = [member_identity(value) for value in before], [member_identity(value) for value in after]
+def _array_keys(before, after, *, native_only=False):
+    left, right = ([member_identity(value, native_only=native_only) for value in items] for items in (before, after))
     if all(left) and all(right) and len(set(left)) == len(left) and len(set(right)) == len(right):
         return left, right
     return None
 
 
-def baseline_pointer(before, after, pointer):
+def baseline_pointer(before, after, pointer, *, native_only=False):
     """Resolve a current PAGE pointer against the same native node in the baseline."""
     parts = []
     for part in pointer_parts(pointer):
         if isinstance(before, list) and isinstance(after, list):
             index = int(part)
-            keys = _array_keys(before, after)
+            keys = _array_keys(before, after, native_only=native_only)
             if keys:
                 left, right = keys
                 if right[index] not in left:
                     return None
                 old_index = left.index(right[index])
-            elif len(before) == len(after):
+            elif not native_only and len(before) == len(after):
                 old_index = index
             else:
                 return None

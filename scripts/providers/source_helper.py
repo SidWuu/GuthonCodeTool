@@ -98,7 +98,8 @@ class SourceHelperMcpServer(ApiMcpServer):
             return self._result(request, {"ok": True, "workspaceKey": workspace_key, "data": {
                 "workspaceKey": workspace_key, "sourceMode": mode,
                 "sourceRoots": [{**root, "path": str(root["path"])} for root in workspace["sourceRoots"]],
-                "tools": [tool for tool, route in self.routes.items() if route[0] == mode and svn_available],
+                "tools": [tool for tool, route in self.routes.items() if route[0] == mode and svn_available
+                          and not (workspace.get("databaseCheckout") and tool == "database_create_workcopy")],
                 "readOnly": not self.enable_writes,
                 "platformTools": self.enable_platform_tools and mode in {"api", "svn"} and svn_available,
                 **({} if svn_available else {"reason": "SVN MCP requires a manifest SVN workspace"}),

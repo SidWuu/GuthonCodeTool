@@ -427,6 +427,63 @@ class ApiFullPullTest(WorkspaceCase):
         self.assertEqual([first], refreshed["updated"])
         self.assertEqual([first], refreshed["index"]["updatedPaths"])
 
+    def test_native_page_comparison_and_pull_share_button_default_equivalence(self):
+        page_id = "PG-BUTTON"
+        path = f"systems/S1/pages/main/{page_id}/{page_id}.xml"
+        metadata = {"systemId": "S1", "pageId": page_id, "pageSubId": "main",
+                    "pageType": 1, "fileName": f"{page_id}.xml"}
+        before_button = {"id": "BUTTON", "name": "Before", "isMoreBnt": 0, "isProduct": 0, "pcAndH5": 0}
+        formatted_button = {"id": "BUTTON", "name": "Before", "authHide": {"isUse": 0, "hideType": 0},
+                            "serviceEvents": {}, "params": {}}
+        def page(button, title="Before", width=120):
+            return {"pageId": page_id, "pageType": 1, "title": title, "views": {"rows": [{
+                "component": {"id": "TABLE", "type": "table-main", "width": width, "buttons": [button]},
+            }]}}
+
+        original = page(before_button)
+        base_source = SourceFile(path, native_page.encode(original), "page", metadata)
+        self.store.publish([page_source.as_file(page_source.Snapshot(original, "v1"), base_source)])
+        local = native_page.encode(page(formatted_button, width=120.0))
+        (self.store.root / path).write_bytes(local.encode())
+        status = next(row for row in self.api("status")["files"] if row["path"] == path)
+        self.assertEqual(status["state"], "CLEAN")
+        self.assertNotEqual(status["baseHash"], status["sourceHash"])
+        self.assertEqual(self.api("status", {"changesOnly": True})["files"], [])
+        self.assertEqual(self.api("diff", {"path": path, "view": "readable"})["totalChanges"], 0)
+        comparison = self.api("page", {"action": "comparison", "path": path, "sourceHash": status["sourceHash"]})
+        self.assertEqual(comparison["changes"]["total"], 0)
+        self.assertTrue(comparison["formatOnly"])
+        self.assertEqual(json.loads(comparison["baseSourceText"]), original)
+        raw = self.api("diff", {"path": path, "view": "raw"})
+        self.assertEqual((base_source.content, local), (raw["before"], raw["after"]))
+        self.assertEqual(raw["sourceHash"], status["sourceHash"])
+
+        # A genuine local button change and a platform change in the same XML
+        # line can be merged using the native model and its current version.
+        edited = {**formatted_button, "name": "Local"}
+        (self.store.root / path).write_bytes(native_page.encode(page(edited)).encode())
+        remote = page(formatted_button, title="Platform")
+        self.platform.native_pages[page_id] = {"bean": remote, "version": "v2"}
+        self.platform.pages = [{**metadata, "versionMac": "v2", "xml": native_page.encode(page(before_button))}]
+        for action, payload in (("pull", None), ("refresh", {"prefix": "systems/S1/pages/main"})):
+            with self.subTest(action=action):
+                refreshed = self.api(action, payload)
+                self.assertTrue(refreshed["complete"])
+                self.assertEqual(refreshed["conflicts"], [])
+                self.assertEqual(page_source.model(self.store.baseline(path)), remote)
+                self.assertEqual(page_source.model(self.store.read(path)["content"]), page(edited, title="Platform"))
+                diff = self.api("diff", {"path": path, "view": "readable"})
+                self.assertEqual(diff["totalChanges"], 1)
+                self.assertIn("/buttons/0/name", diff["after"])
+
+        remote = page({**formatted_button, "name": "Platform button"}, title="Platform")
+        self.platform.native_pages[page_id] = {"bean": remote, "version": "v3"}
+        self.platform.pages[0]["versionMac"] = "v3"
+        refreshed = self.api("pull")
+        self.assertEqual([row["path"] for row in refreshed["conflicts"]], [path])
+        self.assertEqual(page_source.model(self.store.read(path)["content"]), page(edited, title="Platform"))
+        self.assertEqual(self.api("conflict", {"path": path, "view": "readable"})["totalChanges"], 1)
+
     def test_update_source_recovers_the_accepted_page_without_replaying_upload(self):
         page_id = "PG-RECOVER"
         path = f"systems/S1/pages/main/{page_id}/{page_id}.xml"
@@ -443,9 +500,16 @@ class ApiFullPullTest(WorkspaceCase):
                 search.update(isEndDate=0, isMust=0, selectBox={"forceSelection": 0})
                 date.update(editable=0, isMust=0, selectBox={"forceSelection": 0})
                 datasource, params = {}, {}
-            return {"pageId": page_id, "pageType": 1, "views": {"rows": [
+            button = {"id": "BUTTON", "name": "Confirm"}
+            modal_save = {"id": "MODAL-SAVE", "name": "Save"}
+            if native:
+                button.update(isMoreBnt=0, isProduct=0, pcAndH5=0)
+                modal_save.update(isDisDbClick=0, isMoreBnt=0, pcAndH5=0)
+            else:
+                button.update(authHide={"hideType": 0, "isUse": 0}, params={}, serviceEvents={})
+            return {"pageId": page_id, "pageType": 1, "modalSaveBnt": modal_save, "views": {"rows": [
                 {"component": {"type": "search-box", "fields": [search]}},
-                {"component": {"type": "table-main", "fields": [field, date],
+                {"component": {"type": "table-main", "fields": [field, date], "buttons": [button],
                                "datasource": datasource, "params": params}},
             ]}}
 
@@ -454,12 +518,21 @@ class ApiFullPullTest(WorkspaceCase):
         candidate = page({**field, "editable": 0, "selectBox": {"forceSelection": 0}})
         accepted = page({**field, "isDisLabel": 0, "isDisExtraSearch": 0}, native=True)
         self.assertTrue(page_source.saved_model_matches(candidate, accepted))
+        self.assertFalse(page_source.saved_model_matches(candidate, {
+            **accepted, "modalSaveBnt": {**accepted["modalSaveBnt"], "isMoreBnt": 1},
+        }))
         for row, parent, field_index, key, value in (
             (0, "fields", 0, "isMust", 1),
             (1, "fields", 1, "dataType", "DATE"),
             (1, "fields", 1, "selectBox", {"forceSelection": 0, "codeType": "configured"}),
             (1, "params", None, "isNeedSum", 1),
             (1, "datasource", None, "isProduct", 1),
+            (1, "buttons", 0, "isProduct", 1),
+            (1, "buttons", 0, "pcAndH5", "0"),
+            (1, "buttons", 0, "isMoreBnt", False),
+            (1, "buttons", 0, "authHide", {"hideType": 1, "isUse": 0}),
+            (1, "buttons", 0, "authHide", {"hideType": 0, "isUse": 1, "auth": "change"}),
+            (1, "buttons", 0, "serviceEvents", {"clickScript": "return 1;"}),
         ):
             with self.subTest(key=key):
                 changed = deepcopy(accepted)
@@ -488,6 +561,7 @@ class ApiFullPullTest(WorkspaceCase):
         self.platform.pages = [{**metadata, "versionMac": "accepted", "xml": native_page.encode(accepted)}]
         ordinary_request = self.platform.request
         observed_version = "unrelated"
+        observed_model = accepted
         self.platform.session = {"userId": "reader"}
 
         def request(endpoint, params=None, *, form=None):
@@ -495,23 +569,32 @@ class ApiFullPullTest(WorkspaceCase):
                 self.assertEqual(form, {"pageId": page_id})
                 if endpoint == page_source.INFO:
                     return {"page": {"pageId": page_id, "systemId": "S1", "checkOutUserId": "another-owner"}}
-                return {"bean": accepted, "version": observed_version}
+                return {"bean": observed_model, "version": observed_version}
             return ordinary_request(endpoint, params, form=form)
 
         with patch.object(self.platform, "request", side_effect=request):
-            mismatched = self.api("pull")
-            self.assertEqual(mismatched["uploadRecovery"], [
-                {"path": path, "operationId": operation_id, "code": "API_PAGE_NATIVE_READBACK_MISMATCH"},
-            ])
-            self.assertEqual(self.store.operation(operation_id), original)
+            mismatched = self.api("verify-upload", {"operationId": operation_id})
+            self.assertEqual(mismatched["results"][0]["stage"], "UNKNOWN")
+            self.assertEqual(mismatched["results"][0]["code"], "API_PAGE_NATIVE_READBACK_MISMATCH")
+            self.assertIn("回读版本", mismatched["results"][0]["message"])
             self.assertEqual(self.store.read(path)["content"], submitted)
-            comparison = self.api("conflict", {"path": path, "view": "auto"})
-            self.assertEqual(comparison["view"], "readable")
-            self.assertEqual(comparison["totalChanges"], 0)
             with self.assertRaisesRegex(ApiError, "其他用户签出"):
                 page_source.read(self.platform, metadata, check_info=True)
 
+            # A matching version alone cannot verify a missing script or setting.
             observed_version = "accepted"
+            observed_model = {**accepted, "pageSetup": {"afterSaveScript": "return 1;"}}
+            genuine = self.api("verify-upload", {"operationId": operation_id})
+            self.assertEqual(genuine["results"][0]["stage"], "UNKNOWN")
+            self.assertEqual(genuine["results"][0]["code"], "API_PAGE_NATIVE_READBACK_MISMATCH")
+            self.assertEqual(self.store.read(path)["content"], submitted)
+            self.assertEqual(page_source.model(self.store.baseline(path)), base)
+
+            observed_model = accepted
+            self.platform.pages[0]["versionMac"] = "directory-version"
+            later_title = "Changed while the earlier save was being checked"
+            later = {**candidate, "title": later_title}
+            (self.store.root / path).write_bytes(native_page.encode(later).encode())
             result = self.api("pull")
         self.assertTrue(result["downloadComplete"])
         self.assertEqual(result["uploadState"], "NOT_PERFORMED")
@@ -524,5 +607,7 @@ class ApiFullPullTest(WorkspaceCase):
         self.assertEqual(receipt["results"][0]["stage"], "REMOTE_READBACK_VERIFIED")
         self.assertEqual(len(receipt["results"]), 1)
         current = self.store.read(path)
-        self.assertEqual(current["sourceHash"], current["baseHash"])
-        self.assertEqual(page_source.model(current["content"]), accepted)
+        self.assertNotEqual(current["sourceHash"], current["baseHash"])
+        self.assertEqual(page_source.model(self.store.baseline(path)), accepted)
+        self.assertEqual(page_source.model(current["content"]), {**accepted, "title": later_title})
+        self.assertNotIn(page_source.SAVE, [endpoint for endpoint, _ in self.platform.requests])
