@@ -467,6 +467,9 @@ def _run(command, args, config, workspace):
         print(f"源码或索引操作完成：{workspace['workspaceKey']}")
         return 0
     if command == "api":
+        if mode == "database":
+            raise SystemExit("API_SOURCE_MODE_REQUIRED: 当前项目使用 DATABASE。请使用 DATABASE 本地源码工具，"
+                             "需要保存到谷神平台时从 Nexus「当前项目 → 上传源码」审阅并确认。")
         raise SystemExit("API_SOURCE_MODE_REQUIRED: 当前项目不是 API 源码模式")
     raise SystemExit(f"{command} is unavailable in {mode} source mode")
 

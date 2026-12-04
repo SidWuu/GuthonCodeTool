@@ -212,6 +212,39 @@ test('write timeouts settle even when the host ignores SIGTERM', async () => {
   } finally { await client.stop(); }
 });
 
+test('setup timeout keeps the last matching phase and permits readback after host exit', async () => {
+  const waitingHost = `
+const readline = require('node:readline');
+const { spawn } = require('node:child_process');
+process.stdout.write(JSON.stringify({type:'ready',protocolVersion:1})+'\\n');
+readline.createInterface({input:process.stdin}).on('line', line => {
+  const request = JSON.parse(line);
+  // A short-lived descendant keeps the host's stderr pipe open after the host is killed.
+  spawn(process.execPath, ['-e', 'setTimeout(() => {}, 1500)'], {stdio:['ignore','ignore',2]}).unref();
+  for (const [id, phase] of [[request.id, '核对目录'], [request.id, '创建 Git 仓库'], ['unrelated', '团队同步']]) {
+    process.stdout.write(JSON.stringify({id,type:'progress',setupPhase:phase,message:phase})+'\\n');
+  }
+});
+`;
+  let starts = 0;
+  const client = new ToolProcessClient({
+    spawnProcess: () => spawn(process.execPath, ['-e', ++starts === 1 ? waitingHost : fakeHost], { stdio: ['pipe', 'pipe', 'pipe'] }),
+  });
+  const tool = { toolPath: '/fixture', toolHome: '/data' };
+  try {
+    await assert.rejects(client.request(tool, 'setup', [], '', undefined, { timeoutMs: 350 }), error => {
+      assert.equal(error.code, 'SETUP_REQUEST_TIMEOUT');
+      assert.match(error.message, /最后进入「创建 Git 仓库」/);
+      assert.doesNotMatch(error.message, /团队同步/);
+      return true;
+    });
+    assert.equal((await client.request(tool, 'configuration-info')).kind, 'read');
+    assert.equal(starts, 2);
+  } finally {
+    await client.stop();
+  }
+});
+
 test('Node command classification and timeouts derive from the Python authority byte for byte', () => {
   const fs = require('node:fs');
   const path = require('node:path');

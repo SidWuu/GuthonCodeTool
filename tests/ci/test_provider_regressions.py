@@ -1,13 +1,15 @@
 """Offline regressions through the production workspace and source entry points."""
 
-from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from copy import deepcopy
 from io import StringIO
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -23,6 +25,7 @@ from providers.api import module_parameter_upload, native_page, page_source, syn
 from providers.api.client import ApiError
 from providers.api.download import SourceFile
 from providers.api.store import ApiStore, digest
+from providers.database import export_table_schema_sql
 from providers.svn.nexus import index_queries, scm
 
 
@@ -1209,6 +1212,88 @@ class DatabasePageEditorTest(LegacyDatabaseWorkspaceCase):
         fragments = self.tool("legacy-source", key=key, args=["fragments", "--record-id", str(located["recordId"])])
         self.assertEqual([], fragments["modifiedPointers"])
         self.assertEqual({**service, "compScript": changed}, json.loads(json.loads(saved.read_text(encoding="utf-8"))))
+
+
+class TableSchemaExportTests(WorkspaceCase):
+    def setUp(self):
+        super().setUp()
+        self.workspace = self.register("database")
+        self.key = self.workspace["workspaceKey"]
+        self.output = self.workspace["databaseDir"] / "schema"
+        remote = self.enterContext(closing(sqlite3.connect(":memory:")))
+        remote.row_factory = lambda cursor, row: dict(zip((column[0] for column in cursor.description), row))
+        remote.executescript("""
+            CREATE TABLE gdp_data_source (DATA_SOURCE_ID TEXT PRIMARY KEY);
+            INSERT INTO gdp_data_source VALUES ('0001'), ('0003'), ('0004');
+            CREATE TABLE gd_system (DATA_SOURCE_ID TEXT, SYSTEM_NAME TEXT, SYSTEM_ID TEXT);
+            INSERT INTO gd_system VALUES ('0001', '贸易', 'SYS-TRADE'), ('0003', '合同', 'SYS-CONTRACT');
+            CREATE TABLE gd_tables (TABLE_ID TEXT UNIQUE, TABLE_NAME TEXT, DATA_SOURCE_ID TEXT);
+            INSERT INTO gd_tables VALUES ('REGULAR', '普通表', '0001'), ('RECOVERABLE', '历史登记', 'RETIRED'),
+                ('AMBIGUOUS', '多归属', 'RETIRED'), ('CONFLICT', '归属冲突', '0003'),
+                ('OUTSIDE', '其他数据源', '0004'), ('NO_FIELDS', '缺少字段', '0003');
+            CREATE TABLE gd_tables_field (
+                TABLE_ID TEXT, FIELD_ID TEXT, DATA_SOURCE_ID TEXT, ORDER_NO INTEGER, PKID INTEGER PRIMARY KEY
+            );
+            INSERT INTO gd_tables_field VALUES
+                ('REGULAR','ID','0001',1,1), ('RECOVERABLE','LATER','0001',2,2), ('RECOVERABLE','ID','0001',1,3),
+                ('AMBIGUOUS','F1','0001',1,4), ('AMBIGUOUS','F2','0004',2,5),
+                ('CONFLICT','ID','0004',1,6), ('OUTSIDE','ID','0001',1,7), ('ORPHAN','ID','0001',1,8);
+        """)
+
+        @contextmanager
+        def cursor():
+            with closing(remote.cursor()) as query:
+                yield SimpleNamespace(
+                    execute=lambda sql, params: query.execute(sql.replace("%s", "?"), params),
+                    fetchall=query.fetchall,
+                )
+
+        self.source = SimpleNamespace(cursor=cursor)
+        self.enterContext(patch.object(legacy_source, "resolve_datasource", return_value=("fixture", {})))
+        self.enterContext(patch.object(legacy_source, "db_connect", side_effect=lambda _: nullcontext(self.source)))
+        self.enterContext(patch.object(legacy_source, "resolve_system_scope",
+                                       return_value={"data_source_ids": ["0001", "0003"]}))
+
+    def test_full_export_and_exact_refresh_use_project_field_identity(self):
+        old_empty = self.output / "0003_合同" / "CONFLICT.归属冲突.json"
+        old_empty.parent.mkdir(parents=True)
+        old_bytes = b'{"tableId":"CONFLICT","dataSourceId":"0003","fields":[]}'
+        old_empty.write_bytes(old_bytes)
+
+        summary = self.tool("export-schema", key=self.key)
+        self.assertEqual(2, summary["exported_table_count"])
+        self.assertEqual(3, summary["field_count"])
+        self.assertEqual({"AMBIGUOUS", "CONFLICT", "NO_FIELDS"}, {item["tableId"] for item in summary["diagnostics"]})
+        metadata = json.loads((self.output / "table_metadata.json").read_text(encoding="utf-8"))
+        self.assertEqual({("REGULAR", "0001"), ("RECOVERABLE", "0001")},
+                         {(item["TABLE_ID"], item["DATA_SOURCE_ID"]) for item in metadata})
+        self.assertFalse((self.output / "RETIRED_空").exists())
+        recovered = self.output / "0001_贸易" / "RECOVERABLE.历史登记.json"
+        data = json.loads(recovered.read_text(encoding="utf-8"))
+        self.assertEqual("0001", data["dataSourceId"])
+        self.assertEqual(["ID", "LATER"], [field["fieldId"] for field in data["fields"]])
+
+        updated = self.tool("legacy-source", key=self.key, args=["sync-node"], payload={"sourceType": "table"})
+        self.assertEqual(2, updated["changed"])
+        self.assertEqual({"AMBIGUOUS", "CONFLICT", "NO_FIELDS"},
+                         {item["tableId"] for item in updated["diagnostics"] if "tableId" in item})
+        self.assertEqual(old_bytes, old_empty.read_bytes())
+        catalog = self.tool("legacy-source", key=self.key, args=["catalog", "--type", "table"])["items"]
+        keys = {item["sourceId"]: item["exportKey"] for item in catalog}
+        self.assertEqual({"REGULAR", "RECOVERABLE"}, set(keys))
+        before = recovered.read_bytes()
+        exact = self.tool("legacy-source", key=self.key, args=["sync-node"],
+                          payload={"sourceType": "table", "exportKey": keys["RECOVERABLE"]})
+        self.assertEqual(1, exact["changed"])
+        self.assertEqual(before, recovered.read_bytes())
+        self.assertEqual(metadata, json.loads((self.output / "table_metadata.json").read_text(encoding="utf-8")))
+
+    def test_targeted_conflict_stops_before_writing_any_schema(self):
+        with self.assertRaisesRegex(ValueError, "CONFLICT.*表定义 0003，字段 0004"):
+            export_table_schema_sql.export_table_schema(
+                self.source, self.output, ["0001", "0003"], ["REGULAR", "CONFLICT"]
+            )
+        self.assertEqual([], list(self.output.rglob("*.json")))
 
 
 class BillExportTests(WorkspaceCase):

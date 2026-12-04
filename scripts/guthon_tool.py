@@ -520,7 +520,7 @@ def setup_config(home: Path, *, workspace_name=None, team_source=None) -> list[P
 
 
 def run(
-    command: str, home: Path, extra_args: list[str], selected_workspace=None
+    command: str, home: Path, extra_args: list[str], selected_workspace=None, *, on_setup_progress=None
 ) -> int:
     command = COMMAND_ALIASES.get(command, command)
     os.environ["GUTHON_HOME"] = str(home)
@@ -573,11 +573,17 @@ def run(
         print("guthon_tool self-test: ok")
         return 0
     if command == "setup":
+        from common import setup_progress
+
         options = build_setup_parser().parse_args(extra_args)
         team_source = None if options.no_team_sync else (
             options.team_source or os.environ.get("GUTHON_TEAM_MARKETPLACE_URL")
         )
-        created = setup_config(home, workspace_name=options.workspace_directory, team_source=team_source)
+        def report_setup_phase(phase):
+            print(f"[初始化] {phase}", file=sys.stderr, flush=True)
+
+        with setup_progress.output_to(on_setup_progress or report_setup_phase):
+            created = setup_config(home, workspace_name=options.workspace_directory, team_source=team_source)
         result = {"ok": True, "created": [str(x) for x in created]}
         if team_source:
             result["governance"] = "ready"
@@ -1015,7 +1021,11 @@ def serve_stdio(home: Path) -> int:
                                 ):
                                     checkpoint()
                                     code = run(
-                                        command, home, args, workspace_key or None
+                                        command, home, args, workspace_key or None,
+                                        on_setup_progress=lambda phase: reply({
+                                            "id": request_id, "type": "progress",
+                                            "setupPhase": phase, "message": f"[初始化] {phase}",
+                                        }),
                                     )
                     finally:
                         os.dup2(saved_stdout_fd, 1)

@@ -271,7 +271,9 @@ async function configuredRuntime(config, mode, options = {}) {
         return undefined;
       }
     }
-    if (options.selectScript || !scriptPath || !fs.existsSync(scriptPath)) {
+    const savedScriptMissing = scriptPath && !fs.existsSync(scriptPath);
+    if (savedScriptMissing) options.onSetupOutput?.(`已保存的调试脚本不存在，请重新选择 · ${scriptPath}`);
+    if (options.selectScript || !scriptPath || savedScriptMissing) {
       const script = await vscode.window.showOpenDialog({
         canSelectFiles: true, canSelectFolders: false, canSelectMany: false,
         filters: { 'GuthonCodeTool 调试脚本': ['pyz'] },
@@ -281,6 +283,7 @@ async function configuredRuntime(config, mode, options = {}) {
       scriptPath = script[0].fsPath;
     }
     try {
+      options.onSetupOutput?.(`核对调试脚本 · ${scriptPath}`);
       const { runtime } = await vscode.window.withProgress({
         location: vscode.ProgressLocation.Notification, title: '准备 GuthonCodeTool 调试环境',
       }, progress => prepareScriptRuntime(scriptPath, {
@@ -288,7 +291,9 @@ async function configuredRuntime(config, mode, options = {}) {
       }));
       return { runtime, configuration: { scriptPythonPath: runtime.toolPath, scriptToolPath: runtime.toolEntry } };
     } catch (error) {
-      vscode.window.showErrorMessage(`无法准备调试环境：${error.message}`);
+      const message = `无法准备调试环境：${error.message}`;
+      options.onSetupOutput?.(message);
+      vscode.window.showErrorMessage(message);
       return undefined;
     }
   } else {
@@ -339,7 +344,7 @@ async function pickExecutionMode(currentMode, entryOnly = false) {
     : vscode.window.showQuickPick(modes, { title: '选择 Guthon Nexus 运行模式' });
 }
 
-async function initializationRuntime(config, directory, scriptStorageRoot, reuseSelection) {
+async function initializationRuntime(config, directory, scriptStorageRoot, reuseSelection, onSetupOutput) {
   const preferredMode = normalizeExecutionMode(config.get('executionMode', 'packaged'));
   const selection = reuseSelection ? undefined : initializationRuntimeInDirectory(directory, preferredMode);
   if (!selection) {
@@ -347,7 +352,7 @@ async function initializationRuntime(config, directory, scriptStorageRoot, reuse
     if (!mode) return undefined;
     const selected = await configuredRuntime(config, mode, {
       selectPackaged: !reuseSelection, selectDevelopment: !reuseSelection, selectScript: !reuseSelection,
-      probePackaged: true, prepareScript: true, scriptStorageRoot,
+      probePackaged: true, prepareScript: true, scriptStorageRoot, onSetupOutput,
     });
     return selected && { ...selected, configuration: { ...selected.configuration, executionMode: mode } };
   }
@@ -454,6 +459,7 @@ async function runToolCommand(
   configuredToolOverride = undefined
 ) {
   const teamSync = command === TOOL_COMMANDS.setup && extraArgs.includes('--team-source');
+  const workspaceSetup = command === TOOL_COMMANDS.setup;
   const databaseSync = command === 'sync-all';
   const label = teamSync && !askForConfirmation ? '团队规则同步' : TOOL_LABELS[command] || command;
   const release = claimedRunRelease || claimToolRun(command, workspaceKey);
@@ -506,10 +512,25 @@ async function runToolCommand(
     } catch (error) {
       const target = workspaceKey ? ` · ${workspaceKey}` : '';
       output.show(true);
-      output.appendLine(`${label}${error.code === 'OPERATION_CANCELLED' ? '已取消' : '失败'}${target}（${modeLabel}）：${error.message}`);
+      const errorCode = workspaceSetup && error.code ? `[${error.code}] ` : '';
+      output.appendLine(`${label}${error.code === 'OPERATION_CANCELLED' ? '已取消' : '失败'}${target}（${modeLabel}）：${errorCode}${error.message}`);
+      let readback = '';
+      if (workspaceSetup && ['SETUP_REQUEST_TIMEOUT', 'SETUP_STAGE_TIMEOUT'].includes(error.code)) {
+        try {
+          const status = await processClient.request(tool, 'configuration-info', [], '', undefined, { timeoutMs: 8000 });
+          if (status?.ok !== true || typeof status.initialized !== 'boolean') {
+            throw new Error('后端没有返回有效的配置状态');
+          }
+          readback = status.initialized ? `配置可读取 · ${status.path} · 开发目录 ${status.workspaceRoot}`
+            : `统一工作空间尚未初始化 · ${status.path}`;
+        } catch (statusError) {
+          readback = `配置状态无法确认：${statusError.message}`;
+        }
+        output.appendLine(`初始化超时后回读 · 数据目录 ${tool.toolHome} · ${readback}`);
+      }
       if (teamSync && error.code === 'TEAM_GIT_AUTH_REQUIRED') throw error;
       if (error.code === 'OPERATION_CANCELLED') vscode.window.showInformationMessage(`${label}已取消${target}。详情见“输出 → GuthonCodeTool”`);
-      else vscode.window.showErrorMessage(`${label}失败${target}（${modeLabel}）：${error.message}。详情见“输出 → GuthonCodeTool”`);
+      else vscode.window.showErrorMessage(`${label}失败${target}（${modeLabel}）：${error.message}${readback ? ` · ${readback}` : ''}。详情见“输出 → GuthonCodeTool”`);
       return false;
     } finally {
       output.appendLine(`本次命令完整耗时：${elapsed()}`);
@@ -1123,14 +1144,31 @@ function activate(context) {
         return vscode.window.showErrorMessage('请先选择可用的工具入口和需要重新连接的 API 项目');
       }
       let setup;
+      const output = toolOutput();
+      const reportSetup = message => output.appendLine(`[工作空间] ${message}`);
       try {
         const target = !reconnect && action !== 'browse' && (action === 'current' || !hasWorkspaceConfigFiles(toolHome))
           ? workspaceSetupCard(folders, toolHome) : undefined;
+        if (target?.openDevelopmentRoot) {
+          reportSetup(`当前打开的是数据目录 ${target.directory}，请打开开发目录 ${target.workspaceRoot}`);
+          return vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(target.workspaceRoot), { forceReuseWindow: true });
+        }
         setup = await prepareWorkspaceSetup(config, vscode.window, {
           toolHome, directory: target?.directory, workspaceDirectory: target?.workspaceDirectory,
           browse: action === 'browse', existingOnly: reconnect,
         });
+        if (setup && setup.mode !== 'refresh') {
+          reportSetup(`核对数据目录 · ${setup.toolHome}`);
+          const configDirectory = path.join(setup.toolHome, 'config');
+          for (const directory of [setup.toolHome, configDirectory]) {
+            const stat = fs.statSync(directory, { throwIfNoEntry: false });
+            if (stat && !stat.isDirectory()) throw new Error(`目录已被文件占用：${directory}`);
+          }
+          const developmentRoot = workspaceRoot(setup.toolHome, setup.workspaceDirectory);
+          reportSetup(`开发目录 · ${developmentRoot}`);
+        }
       } catch (error) {
+        reportSetup(`目录预检失败：${error.message}`);
         return vscode.window.showErrorMessage(error.message);
       }
       if (!setup) return;
@@ -1139,9 +1177,12 @@ function activate(context) {
       const reuseSelection = setup.workspaceDirectory &&
         (binding?.workspaceFolderValue !== undefined || binding?.workspaceValue !== undefined);
       const selected = reconnect ? { runtime: currentTool, configuration: {} }
-        : await initializationRuntime(config, setup.toolHome, context.globalStorageUri?.fsPath, reuseSelection);
+        : await initializationRuntime(config, setup.toolHome, context.globalStorageUri?.fsPath, reuseSelection, reportSetup);
       if (!selected) return;
       const tool = { ...selected.runtime, toolHome: setup.toolHome, env: installedToolEnvironment(setup.toolHome) };
+      reportSetup(tool.mode === 'script'
+        ? `实际调试入口 · pyz ${tool.toolEntry} · Python ${tool.toolPath}`
+        : `实际运行入口 · ${tool.toolEntry || tool.toolPath}`);
       let workspaces;
       if (setup.mode === 'switch') {
         try {
@@ -1162,6 +1203,7 @@ function activate(context) {
             if (status?.ok !== true || status.workspaceKey !== workspaceKey) throw new Error('无法确认原 API 项目的本地状态');
           }
         } catch (error) {
+          reportSetup(`读取已有工作空间失败：${error.message}`);
           return vscode.window.showErrorMessage(`读取已有工作空间失败：${error.message}`);
         }
       } else {
@@ -1176,6 +1218,7 @@ function activate(context) {
               throw new Error('所选 GuthonCodeTool 后端版本不支持自定义开发目录');
             }
           } catch (error) {
+            reportSetup(`无法初始化当前开发目录：${error.message}`);
             await vscode.window.showErrorMessage(`无法初始化当前开发目录：${error.message}`);
             return;
           }
@@ -1205,6 +1248,7 @@ function activate(context) {
         const homeScope = runtimeConfigurationTarget(config, 'toolHome', vscode.ConfigurationTarget);
         await config.update('toolHome', tool.toolHome, homeScope === vscode.ConfigurationTarget.WorkspaceFolder ? homeScope : scope ?? homeScope);
       } catch (error) {
+        reportSetup(`Nexus 保存工作空间配置失败：${error.message}`);
         return vscode.window.showErrorMessage(`Nexus 保存工作空间配置失败：${error.message}`);
       }
       if (bridge.isRunning() && previousToolHome !== tool.toolHome) await bridge.restart(tool);

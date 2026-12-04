@@ -10,6 +10,7 @@ import sys
 import tempfile
 from urllib.parse import urlsplit
 
+from common import setup_progress
 from common.command_errors import CommandError
 
 
@@ -96,6 +97,7 @@ def _windows_governance_python() -> str | None:
 
 
 def sync_team_governance(workspace, source):
+    setup_progress.begin("检查团队规则运行环境")
     source = _source(source)
     frozen = getattr(sys, "frozen", False)
     if frozen and sys.platform == "win32":
@@ -116,17 +118,22 @@ def sync_team_governance(workspace, source):
            "GIT_SSH_COMMAND": os.environ.get("GIT_SSH_COMMAND") or "ssh -o BatchMode=yes -o ConnectTimeout=10"}
 
     def run(command, phase, timeout, *, allow_check_failure=False, git_auth=False):
+        setup_progress.begin(phase)
         interactive = git_auth and sys.stdin.isatty() and sys.stderr.isatty()
+        if interactive:
+            timeout = 300
         try:
             if interactive:
                 # Leave Git's prompts attached to the terminal. Keep its stdout out of CLI JSON.
                 result = subprocess.run(command, env={**os.environ, "GIT_TERMINAL_PROMPT": "1"},
-                                        stdout=subprocess.DEVNULL, timeout=300)
+                                        stdout=subprocess.DEVNULL, timeout=timeout)
             else:
                 result = subprocess.run(command, env=env if git_auth else os.environ, stdin=subprocess.DEVNULL,
                                         capture_output=True, text=True, encoding="utf-8",
                                         errors="replace", timeout=timeout)
-        except (OSError, subprocess.TimeoutExpired) as error:
+        except subprocess.TimeoutExpired as error:
+            raise CommandError("SETUP_STAGE_TIMEOUT", f"{phase} · 等待超过 {timeout} 秒。") from error
+        except OSError as error:
             raise CommandError("TEAM_SYNC_FAILED", f"{phase}失败：{type(error).__name__}") from error
         if result.returncode and not allow_check_failure:
             detail = ((result.stderr or "").strip() or (result.stdout or "").strip())[-4000:]
@@ -138,7 +145,7 @@ def sync_team_governance(workspace, source):
     with tempfile.TemporaryDirectory(prefix="guthon-team-") as temporary:
         checkout = Path(temporary) / "team"
         run(["git", "clone", "--no-local", "--depth", "1", "--single-branch", "--branch", "main",
-             "--no-tags", "--", source, str(checkout)], "读取 guthon-team（请检查内网连接、凭据与仓库授权）", 40, git_auth=True)
+             "--no-tags", "--", source, str(checkout)], "克隆 guthon-team 的 main", 40, git_auth=True)
         script = checkout / "plugins/guthon-guard/scripts/guthon_workspace.py"
         if not script.is_file():
             raise CommandError("TEAM_SOURCE_INVALID", "guthon-team 的 main 缺少工作区安装器")

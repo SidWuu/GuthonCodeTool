@@ -51,6 +51,14 @@ test('the setup card seeds the exact current directory and recognizes an existin
   await assert.rejects(prepareWorkspaceSetup({get:()=>''},window,{directory:home,workspaceDirectory:'other'}),/已绑定的开发目录/);
 });
 
+test('a data directory with a blocked var reports its path without suggesting initialization in the parent', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-blocked-var-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(home, 'GuthonCodeTool-python.pyz'), 'fixture');
+  fs.writeFileSync(path.join(home, 'var'), 'blocked');
+  assert.throws(() => workspaceSetupCard([home], ''), error => error.message.includes(path.join(home, 'var')));
+});
+
 test('reconnects a selected development root through its configured parent data directory', async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-reconnect-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -88,6 +96,11 @@ test('attaches an existing data directory without creating or changing its files
       showOpenDialog: async () => [{ fsPath: home }],
     });
     assert.deepEqual(selected, { mode: 'switch', toolHome: home });
+    const selectedConfig = await prepareWorkspaceSetup({ get: () => '' }, {
+      showOpenDialog: async () => [{ fsPath: path.join(home, 'config') }],
+    }, { browse: true });
+    assert.deepEqual(selectedConfig, { mode: 'switch', toolHome: fs.realpathSync(home) });
+    assert.equal(fs.existsSync(path.join(home, 'config/config')), false);
     assert.equal(fs.readFileSync(index, 'utf8'), 'existing-index');
     assert.equal(fs.statSync(index).mtimeMs, before);
   } finally {

@@ -868,7 +868,7 @@ def find_source_candidates(conn, scope_id, keyword, limit=10, include_paths=Fals
     if include_paths and ("/" in keyword or "\\" in keyword or re.search(r"\.(?:gss|json|vm|js|java|sql)$", keyword, re.I)):
         path_pattern = "%" + keyword.replace("\\", "/").strip() + "%"
         return conn.execute(
-            """SELECT source_layer, project_id, source_namespace, working_copy_id, source_table, source_id,
+            """SELECT record_id, source_layer, project_id, source_namespace, working_copy_id, source_table, source_id,
                       source_alias_id, fun_id, source_name, local_path, status, provider, source_path,
                       source_hash, svn_revision, system_id, data_source_id
                FROM gusen_source_record
@@ -881,7 +881,7 @@ def find_source_candidates(conn, scope_id, keyword, limit=10, include_paths=Fals
     fts_clause, fts_params = identity_search.candidate_clause(conn, keyword.strip(), allow_like_wildcards=True)
     return conn.execute(
         f"""
-        SELECT source_layer, project_id, source_namespace, working_copy_id, source_table, source_id, source_alias_id, fun_id, source_name,
+        SELECT record_id, source_layer, project_id, source_namespace, working_copy_id, source_table, source_id, source_alias_id, fun_id, source_name,
                local_path, status, provider, source_path, source_hash, svn_revision, system_id, data_source_id
         FROM gusen_source_record
         WHERE scope_id=? AND source_table NOT IN ('procedure-inherit','page-inherit')

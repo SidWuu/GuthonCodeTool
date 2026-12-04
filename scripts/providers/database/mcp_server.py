@@ -3,18 +3,22 @@ from common.runtime_paths import runtime_home_context, workspace_root
 from providers.api.mcp_server import ApiMcpServer, ApiError, W, PATH, _tool
 from providers.api.mcp_server import serve_stdio as serve_protocol
 
+DATABASE_UPLOAD_GUIDANCE = "需要保存到谷神平台时，请在 Nexus「当前项目 → 上传源码」审阅并确认。"
+
 LIMIT = {"type": "integer", "minimum": 1, "maximum": 50}
 READ_BOUNDS = {"offset": {"type": "integer", "minimum": 0},
                "maxChars": {"type": "integer", "minimum": 1, "maximum": 50_000}}
 IDENTITY = {**W, "recordId": {"type": "integer", "minimum": 1},
-            "sourceId": PATH, "sourcePath": PATH, "pointer": PATH}
+            "sourceId": PATH,
+            "sourcePath": {**PATH, "description": "Pass the index-relative sourcePath returned by read_workcopy unchanged."},
+            "pointer": PATH}
 IDENTITY_FIELDS = ["workspaceKey", "recordId", "sourceId", "sourcePath"]
 CANDIDATE = {**IDENTITY, "sourceHash": PATH, "content": {"type": "string", "maxLength": 500_000}}
 CANDIDATE_FIELDS = [*IDENTITY_FIELDS, "sourceHash", "content"]
 TOOLS = [
-    _tool("find_sources", "Search the selected DATABASE workspace's local index.",
+    _tool("find_sources", "Search the local DATABASE index. Use recordId, sourceId and sourcePath from the indexed PAGE or procedure hit's identity.",
           {**W, "keyword": PATH, "limit": LIMIT}, ["workspaceKey", "keyword"]),
-    _tool("get_source_context", "Read indexed context for a DATABASE source object.",
+    _tool("get_source_context", "Read indexed context for a DATABASE source object. For a PAGE or procedure, use recordId, sourceId and sourcePath from source.",
           {**W, "sourceId": PATH, "funId": PATH, "limit": LIMIT}, ["workspaceKey", "sourceId"]),
     _tool("list_sources", "List one DATABASE source category from the local index.",
           {**W, "sourceType": {"type":"string"}, "after":{"type":"integer","minimum":0}}, ["workspaceKey"]),
@@ -24,15 +28,15 @@ TOOLS = [
           {**W, "limit": LIMIT}, ["workspaceKey"]),
 ]
 WORKCOPY_TOOLS = [
-    _tool("read_workcopy", "Read a bounded slice of the exact local DATABASE source. Check sourceHash between pages.",
-          {**IDENTITY, **READ_BOUNDS}, IDENTITY_FIELDS),
+    _tool("read_workcopy", "Read the exact local DATABASE source by indexed identity. Omit sourcePath on the first read to resolve it. Pass the returned recordId, sourceId and sourcePath unchanged to preview and save. Check sourceHash between slices.",
+          {**IDENTITY, **READ_BOUNDS}, ["workspaceKey", "recordId", "sourceId"]),
     _tool("create_workcopy", "Legacy PAGE copy tool. A synchronized checkout PAGE already exists and requires no preparation.",
           {**{key: IDENTITY[key] for key in IDENTITY_FIELDS},
            "baselineSourceHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
           [*IDENTITY_FIELDS, "baselineSourceHash"], write=True),
     _tool("preview_workcopy", "Preview local DATABASE source or a PAGE fragment. Returns candidateSourceHash without writing.",
           CANDIDATE, CANDIDATE_FIELDS),
-    _tool("save_workcopy", "Save the exact previewed candidate to the local DATABASE source file and independently read back its hash.",
+    _tool("save_workcopy", "Save the exact previewed candidate locally and read back its hash. For platform upload, direct the user to Nexus → 当前项目 → 上传源码. Keep the workspace in DATABASE mode.",
           {**CANDIDATE, "candidateSourceHash": PATH}, [*CANDIDATE_FIELDS, "candidateSourceHash"],
           write=True, destructive=True),
 ]
@@ -72,6 +76,8 @@ class DatabaseMcpServer(ApiMcpServer):
                     current = run(workspace, config, "edit-read", args)
                     if current["sourceHash"] != result["sourceHash"] or changed and not current["workcopy"]:
                         raise ApiError("DATABASE_WORKCOPY_READBACK_MISMATCH", "Workcopy 回读不匹配，请核对磁盘")
+                    if changed:
+                        result["nextStep"] = f"已保存并回读本地源码。{DATABASE_UPLOAD_GUIDANCE}"
                     return {**result, "changed": changed, "matchesAfter": True}
                 return result
             limit = args.get("limit", 20)

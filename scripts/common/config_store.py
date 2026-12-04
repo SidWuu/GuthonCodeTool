@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import copy
 import json
+from contextlib import ExitStack
 from pathlib import Path
 
+from common import setup_progress
+from common.command_errors import CommandError
 from common.persistence import atomic_text, file_lock
 
 NAME='guthon.json'
@@ -101,6 +104,10 @@ def initialize(home, sync_text=None, *, workspace_name=None, team_source=None):
     """Initialize an empty home; existing legacy homes are not migrated."""
     from common.workspace_layout import initialize_space, workspace_directory
     home=Path(home);directory=home/'config'
+    setup_progress.begin("核对数据目录与配置")
+    for label, target in (("数据目录", home), ("配置目录", directory)):
+        if target.exists() and not target.is_dir():
+            raise CommandError("SETUP_DIRECTORY_INVALID", f"{label}已被文件占用：{target}")
     if workspace_name is not None:
         workspace_directory(home, workspace_name)
 
@@ -118,7 +125,15 @@ def initialize(home, sync_text=None, *, workspace_name=None, team_source=None):
         read(home)
     elif _legacy_files(home):
         return existing_legacy()
-    with file_lock(directory/'.configuration.lock'):
+    lock = directory / '.configuration.lock'
+    setup_progress.begin("获取本地配置锁")
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(file_lock(lock))
+        except TimeoutError as error:
+            raise CommandError("SETUP_STAGE_TIMEOUT", f"等待配置锁超时：{lock}。请等待同一数据目录的其他配置操作结束。") from error
+        except OSError as error:
+            raise CommandError("SETUP_CONFIG_LOCK_FAILED", f"无法打开配置锁 {lock}：{error.strerror}") from error
         require_stable_configuration(home)
         if unified(home):
             registered = read(home).get('workspaceDirectory', 'var')
@@ -130,6 +145,7 @@ def initialize(home, sync_text=None, *, workspace_name=None, team_source=None):
             return existing_legacy()
         from guthon_tool import bundled_bytes
 
+        setup_progress.begin("读取初始化配置模板")
         if sync_text is None:
             sync_text=bundled_bytes('config/example/sync.example.yaml').decode('utf-8')
         example = json.loads(bundled_bytes('config/example/guthon.example.json'), object_pairs_hook=_unique)
@@ -139,7 +155,12 @@ def initialize(home, sync_text=None, *, workspace_name=None, team_source=None):
         if workspace_name not in (None, 'var'):
             value['workspaceDirectory'] = workspace_name
         initialize_space(home, directory=workspace_name or 'var', team_source=team_source)
-        write(home,value);return [path(home)]
+        setup_progress.begin("写入本地工作空间配置")
+        try:
+            write(home, value)
+        except OSError as error:
+            raise CommandError("SETUP_CONFIG_WRITE_FAILED", f"无法写入 {path(home)}：{error.strerror}") from error
+        return [path(home)]
 
 
 def resolve_document(home, value, *, legacy=False):

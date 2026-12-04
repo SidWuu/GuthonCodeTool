@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 import subprocess
 
+from common import setup_progress
+from common.command_errors import CommandError
 from common.persistence import atomic_bytes, atomic_text
 
 RESERVED = {"rules", "docs", "runtime", "nexus", "tools", ".guthon", ".codebuddy", ".codex", ".vscode", ".git"}
@@ -32,14 +34,14 @@ def workspace_directory(home, name):
     home = Path(home).resolve()
     root = home / workspace_directory_name(name)
     if root.is_symlink() or root.exists() and not root.is_dir():
-        raise ValueError("开发目录必须是本地数据目录下的独立真实目录")
+        raise ValueError(f"开发目录必须是本地数据目录下的独立真实目录：{root}")
     return root
 
 
 def projects_directory(space):
     directory = space / PROJECTS_DIRECTORY
     if directory.is_symlink() or directory.exists() and not directory.is_dir():
-        raise ValueError("开发根目录下的 workspace 必须是真实目录")
+        raise ValueError(f"开发根目录下的 workspace 必须是真实目录：{directory}")
     return directory
 
 
@@ -62,31 +64,58 @@ def rules_directory(space):
     space = Path(space)
     rules = space / "rules"
     if rules.exists() and not rules.is_dir():
-        raise ValueError("rules 路径已存在且不是目录")
+        raise ValueError(f"规范目录已被文件占用：{rules}")
     directory = rules if rules.is_dir() else space / "docs"
     if directory.exists() and not directory.is_dir():
-        raise ValueError(f"规范目标 {directory.name} 已存在且不是目录")
+        raise ValueError(f"规范目录已被文件占用：{directory}")
     return directory
+
+
+def _run_setup_git(space, phase, args):
+    setup_progress.begin(phase)
+    try:
+        result = subprocess.run(["git", *args], check=True, stdin=subprocess.DEVNULL,
+                                capture_output=True, encoding="utf-8", errors="replace", timeout=15)
+    except FileNotFoundError as error:
+        raise CommandError("SETUP_GIT_NOT_FOUND", f"{phase}失败：当前运行环境找不到 Git。") from error
+    except subprocess.TimeoutExpired as error:
+        raise CommandError("SETUP_STAGE_TIMEOUT", f"{phase}超过 {error.timeout:g} 秒：{space}") from error
+    except subprocess.CalledProcessError as error:
+        detail = " ".join((error.stderr or "").split())[-1000:]
+        reason = f"Git 退出码 {error.returncode}"
+        if detail:
+            reason += f" · {detail}"
+        raise CommandError("SETUP_GIT_FAILED", f"{phase}失败：{space}（{reason}）") from error
+    except OSError as error:
+        raise CommandError("SETUP_GIT_FAILED", f"{phase}失败：无法启动 Git（{error.strerror}）") from error
+    return result.stdout.strip()
 
 
 def initialize_space(home, *, existing=False, directory="var", team_source=None):
     """Prepare a single Git root; retain human instructions and unrelated ignore rules."""
+    setup_progress.begin("核对开发目录")
     space = workspace_directory(home, directory)
+    git_directory = space / ".git"
+    projects = projects_directory(space)
+    rules_directory(space)
+    if git_directory.is_dir() and next(git_directory.iterdir(), None) is None:
+        raise CommandError("SETUP_GIT_DIRECTORY_EMPTY", f"Git 元数据目录为空：{git_directory}。请核对是否为中断初始化留下的目录。")
+    gitignore = space / ".gitignore"
+    if gitignore.exists() and not gitignore.is_file():
+        raise CommandError("SETUP_DIRECTORY_INVALID", f"Git 忽略规则路径已被目录占用：{gitignore}")
     # Windows setup may create var/nexus before invoking this command.
     # Those runtime files alone do not indicate an existing governance space.
     previous_governance = existing or any(
         (space / name).exists()
         for name in ("AGENTS.md", "docs", ".guthon", ".githooks", "tools", ".git")
     )
-    projects = projects_directory(space)
-    rules_directory(space)  # Reject occupied paths before changing the space.
     space.mkdir(parents=True, exist_ok=True)
-    if not (space / ".git").exists():
-        subprocess.run(["git", "init", "--quiet", str(space)], check=True, capture_output=True)
-    actual = subprocess.run(["git", "-C", str(space), "rev-parse", "--show-toplevel"],
-                            check=True, capture_output=True, encoding="utf-8")
-    if Path(actual.stdout.strip()).resolve() != space:
-        raise ValueError("开发目录必须是独立 Git 工作空间根")
+    if not git_directory.exists():
+        _run_setup_git(space, "创建本地 Git 仓库", ["init", "--quiet", str(space)])
+    actual = _run_setup_git(space, "核对本地 Git 根", ["-C", str(space), "rev-parse", "--show-toplevel"])
+    if not actual or Path(actual).resolve() != space:
+        raise CommandError("SETUP_GIT_ROOT_MISMATCH", f"开发目录必须是独立 Git 工作空间根：{space}。Git 返回：{actual or '空路径'}")
+    setup_progress.begin("准备开发目录与 Git 忽略规则")
     if not previous_governance:
         (space / "rules").mkdir(exist_ok=True)
     (space / "docs").mkdir(exist_ok=True)

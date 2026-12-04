@@ -3,6 +3,7 @@
 from contextlib import closing, nullcontext
 import hashlib
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -10,6 +11,7 @@ from common import database_checkout, database_workcopy_edit, gusen_hub, legacy_
 from common.database_node_sync import sync_verified_source
 from common.database_source_publish import source_identity
 from common.database_sync_receipts import file_stamp, file_version
+from providers.source_helper import SourceHelperMcpServer
 from test_provider_regressions import WorkspaceCase
 
 
@@ -109,6 +111,57 @@ class DatabaseCheckoutTest(WorkspaceCase):
         self.local("revert-confirm", identity, reviewId=revert["reviewId"])
         self.assertEqual("conflict();\ntwo();\nremote();\n", path.read_text(encoding="utf-8"))
         self.assertEqual([], self.changes())
+
+    def test_mcp_database_identity_and_local_save_guide(self):
+        self.sync(pages=[{**self.page, "version_mac": "v1", "source_content": json.dumps({
+            "pageId": "PG", "pageType": 1, "compScript": "#return('before')",
+        })}], procedures=[{**self.procedure, "version_mac": "v1",
+                            "source_content": "#return('fixture-marker')"}])
+        server = SourceHelperMcpServer(self.home, "fixture", enable_platform_tools=True)
+        server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+        server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        def call(name, **args):
+            result = server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                    "params": {"name": name, "arguments": {"workspaceKey": self.key, **args}}})
+            return result["result"]["structuredContent"]
+
+        capabilities = call("get_workspace_source_capabilities")["data"]
+        self.assertEqual("database", capabilities["sourceMode"])
+        self.assertFalse(capabilities["platformTools"])
+        self.assertIn("当前项目 → 上传源码", capabilities["platformUploadGuidance"])
+        rejected = call("api_list_sources")
+        self.assertEqual("SOURCE_MODE_MISMATCH", rejected["error"]["code"])
+        self.assertIn("当前项目 → 上传源码", rejected["error"]["message"])
+        fact, = call("database_find_sources", keyword="fixture-marker")["data"]["items"]
+        procedure_identity = self.identity("procedure")
+        self.assertEqual("fact", fact["kind"])
+        self.assertEqual(procedure_identity, {key: fact["identity"][key] for key in procedure_identity})
+        for category, source_id in (("page", "PG"), ("procedure", "PROC")):
+            with self.subTest(category=category):
+                identity = self.identity(category)
+                hit, = call("database_find_sources", keyword=source_id)["data"]["items"]
+                context = call("database_get_source_context", sourceId=source_id)["data"]["source"]
+                raw = call("database_read_source", recordId=identity["recordId"])["data"]
+                original = call("database_read_workcopy", recordId=identity["recordId"], sourceId=source_id)["data"]
+                for result in (hit["identity"], context, raw, original):
+                    self.assertEqual(identity, {key: result[key] for key in identity})
+                self.assertEqual(self.workspace["checkoutPath"] / identity["sourcePath"],
+                                 Path(original["workcopyPath"]))
+                wrong = {**identity, "sourcePath": identity["sourcePath"].replace("/", "\\")}
+                self.assertFalse(call("database_read_workcopy", **wrong)["ok"])
+                self.assertFalse(call("database_read_workcopy", recordId=identity["recordId"], sourceId="other")["ok"])
+                candidate = {**identity, "sourceHash": original["sourceHash"],
+                             "content": (json.dumps({**json.loads(original["content"]), "label": "edited"})
+                                         if category == "page" else "#return('edited')")}
+                preview = call("database_preview_workcopy", **candidate)["data"]
+                self.assertFalse(call("database_save_workcopy", **{**candidate, **wrong},
+                                      candidateSourceHash=preview["candidateSourceHash"])["ok"])
+                saved = call("database_save_workcopy", **candidate, candidateSourceHash=preview["candidateSourceHash"])["data"]
+                self.assertTrue(saved["matchesAfter"])
+                self.assertTrue(saved["changed"])
+                self.assertIn("当前项目 → 上传源码", saved["nextStep"])
+                self.assertEqual(saved["sourceHash"], call("database_read_workcopy", **identity)["data"]["sourceHash"])
 
     def test_changed_page_readback_accepts_actual_source_and_keeps_edits_since_review(self):
         base = json.dumps({"pageId": "PG", "pageType": 1, "first": 0, "second": 0, "third": 0})

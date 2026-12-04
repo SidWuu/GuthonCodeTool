@@ -258,6 +258,7 @@ def _sync_exports(workspace,config,kind,groups,export_key,datasource_name,dataso
             raise ValueError("导出节点缺少可核验的系统或数据源编码")
 
     progress(f"读取 DATABASE {kind} 导出节点")
+    schema_diagnostics = []
     with TemporaryDirectory(prefix="guthon-db-node-") as temporary, hub.db_connect(datasource) as remote:
         stage=Path(temporary)
         scope=hub.resolve_system_scope(remote,config,datasource_name,workspace)
@@ -273,7 +274,9 @@ def _sync_exports(workspace,config,kind,groups,export_key,datasource_name,dataso
                                              legacy_dir=legacy_bill_type_dir(workspace), generated=False)
             changed = result["exported_data_source_count"]
         elif kind=="table":
-            tables.export_table_schema(remote,stage,selected,selected_codes)
+            summary = tables.export_table_schema(remote, stage, selected, selected_codes)
+            schema_diagnostics = summary["diagnostics"]
+            tables.report_schema_diagnostics(schema_diagnostics, progress)
         elif kind=="view":
             views.export_views(remote,stage,selected,selected_codes,config=config)
         elif kind=="system-script":
@@ -282,7 +285,7 @@ def _sync_exports(workspace,config,kind,groups,export_key,datasource_name,dataso
         if kind != "bill-type":
             changed = 0
             for path in stage.rglob("*"):
-                if not path.is_file() or path.name in {"table_metadata.json", "export_summary.json"}:
+                if not path.is_file() or path.name in {"table_metadata.json", "export_summary.json", ".export-summary.lock"}:
                     continue
                 target = root / path.relative_to(stage)
                 if target.resolve() != target or not target.is_relative_to(root):
@@ -310,4 +313,4 @@ def _sync_exports(workspace,config,kind,groups,export_key,datasource_name,dataso
             source_facts.replace_workspace_bill_routes(conn, [json.loads(exports._text(path))
                 for path in exports.bill_type_files(workspace)])
     progress(f"节点资料已更新 · {changed} 个文件 · {len(diagnostics)} 项本地索引诊断")
-    return {"changed":changed,"diagnostics":diagnostics[:20]}
+    return {"changed": changed, "diagnostics": (schema_diagnostics + diagnostics)[:20]}

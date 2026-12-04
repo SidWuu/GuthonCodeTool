@@ -73,6 +73,14 @@ function workspaceSetupCard(folders, attachedHome) {
     return { title: '当前目录尚未连接', message: '连接后即可查看这个目录下的谷神项目。',
       directory, action: '连接此目录' };
   }
+  const defaultRoot = path.join(folder, 'var');
+  const dataMarkers = ['config/.configuration.lock', 'Guthon.code-workspace',
+    'GuthonCodeTool-python.pyz', 'GuthonCodeTool-windows-x64.exe', 'GuthonCodeTool.exe'];
+  if (dataMarkers.some(name => fs.existsSync(path.join(folder, name)))
+      && fs.lstatSync(defaultRoot, { throwIfNoEntry: false })) {
+    return { title: '当前窗口打开的是数据目录', message: '请打开开发目录后执行初始化。',
+      directory: folder, workspaceRoot: workspaceRoot(folder, 'var'), openDevelopmentRoot: true, action: '打开开发目录' };
+  }
   return { title: '当前开发目录尚未初始化', message: '配置保存在上一级目录，当前文件夹用于开发。',
     directory: parent, workspaceDirectory: path.basename(folder), workspaceRoot: folder, action: '初始化此文件夹' };
 }
@@ -113,16 +121,16 @@ async function prepareWorkspaceSetup(config, window, { toolHome = config.get('to
 }
 
 function workspaceSetupTarget(selectedHome, existingOnly = false) {
-  const toolHome = parentToolHome(selectedHome) || selectedHome;
+  const selected = canonicalPath(selectedHome);
+  const parent = path.dirname(selected);
+  const selectedConfig = path.relative(path.join(parent, 'config'), selected) === '';
+  const toolHome = parentToolHome(selectedHome) || (selectedConfig && hasWorkspaceConfigFiles(parent) ? parent : selectedHome);
   if (hasWorkspaceConfiguration(toolHome)) {
     return { mode: 'switch', toolHome };
   }
   if (existingOnly) {
-    const directory = canonicalPath(selectedHome);
-    for (let folder = directory; path.dirname(folder) !== folder; folder = path.dirname(folder)) {
-      const parent = path.dirname(folder);
-      const selectedConfig = folder === directory && path.relative(path.join(parent, 'config'), folder) === '';
-      const home = selectedConfig ? parent : parentToolHome(folder);
+    for (let folder = selected; path.dirname(folder) !== folder; folder = path.dirname(folder)) {
+      const home = parentToolHome(folder);
       if (hasWorkspaceConfiguration(home)) return { mode: 'switch', toolHome: home };
     }
     throw new Error('请选择包含 config/ 和开发目录的已有本地数据目录');
