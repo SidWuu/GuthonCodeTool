@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const runtime = require('../src/tool-runtime');
+const { workspaceRoot } = require('../src/workspace-root');
 const { windowToolHome, workspaceSetupCard, hasWorkspaceConfigFiles, prepareWorkspaceSetup } = require('../src/tool-workspace');
 const source = fs.readFileSync(path.join(__dirname, '../src/extension.js'), 'utf8');
 const teamSource = 'ssh://git@example.test/team/guthon-team.git';
@@ -78,6 +79,49 @@ test('DATABASE source updates reveal live output and report each backend stage b
   assert.equal(await result,true);
 });
 
+test('setup timeouts read back the exact data directory without replaying setup', async t => {
+  for (const [code, status, expected] of [
+    ['SETUP_REQUEST_TIMEOUT', { ok: true, initialized: false, path: '/new/config/guthon.json' }, /尚未初始化/],
+    ['SETUP_STAGE_TIMEOUT', { ok: true, initialized: true, path: '/new/config/guthon.json', workspaceRoot: '/new/开发' }, /配置可读取.*开发目录/],
+    ['SETUP_REQUEST_TIMEOUT', new Error('配置 JSON 无效'), /配置状态无法确认.*JSON 无效/],
+  ]) {
+    await t.test(String(expected), async () => {
+      const start = source.indexOf('async function runToolCommand(');
+      const end = source.indexOf('function configuredToolFromSettings()', start);
+      const output = [], notices = [], requests = [];
+      const channel = { show() {}, append: line => output.push(line), appendLine: line => output.push(line) };
+      const tool = { mode: 'script', toolHome: '/new', toolEntry: '/new/tool.pyz', toolPath: '/python' };
+      const failure = Object.assign(new Error('超时 · 创建本地 Git 仓库'), { code });
+      const context = {
+        module: { exports: {} }, toolQueue: Promise.resolve(), TOOL_COMMANDS: { setup: 'setup' },
+        TOOL_LABELS: { setup: '设置工作空间' }, claimToolRun: () => () => {},
+        toolOutput: () => channel, operationTimer: () => () => 'elapsed',
+        vscode: { window: {
+          showWarningMessage: async () => '执行',
+          showErrorMessage: message => notices.push(message),
+        } },
+      };
+      vm.runInNewContext(source.slice(start, end) + '\nmodule.exports = runToolCommand;', context);
+      const client = { request: async (actualTool, command, _args, _key, _payload, options) => {
+        assert.equal(actualTool, tool);
+        requests.push(command);
+        if (command === 'setup') {
+          options.onOutput('[初始化] 创建本地 Git 仓库\n');
+          throw failure;
+        }
+        assert.equal(options.timeoutMs, 8000);
+        if (status instanceof Error) throw status;
+        return status;
+      } };
+      assert.equal(await context.module.exports(client, 'setup', [], true, '', null, undefined, tool), false);
+      assert.deepEqual(requests, ['setup', 'configuration-info']);
+      assert.match(output.join('\n'), /创建本地 Git 仓库/);
+      assert.match(output.find(line => line.includes('初始化超时后回读')), expected);
+      assert.match(notices[0], expected);
+    });
+  }
+});
+
 function fixture(t, {cancel = false, confirmed = false, readError = false, setupMode = 'setup',
   workspaceDirectory, namedRootSupported = true, direct = false, localExecutable = false, badExecutable = false,
   preferredMode = 'packaged', workbenchTargetsNewHome = false, invalidFallback = false, cancelTeam = false,
@@ -110,7 +154,7 @@ function fixture(t, {cancel = false, confirmed = false, readError = false, setup
   const config = {get:(key,fallback)=>local[key] ?? values[key] ?? fallback,inspect:key=>({workspaceValue:local[key]}),
     update:async(key,value,scope)=>{writes.push({key,value,scope});(scope===2?local:values)[key]=value;}};
   let pickerCalls = 0;const invocations=[],probes=[],messages=[],modeChoices=[],teamSourceSelections=[],savedSources=new Map(),terminals=[];
-  const requests=[],reselected=[];
+  const requests=[],reselected=[],logs=[],editorCommands=[];
   const vscode = {workspace:{isTrusted:trusted,getConfiguration:()=>config,workspaceFolders:[{uri:{scheme:'file',fsPath:opened}}]},
     ConfigurationTarget:{Global:1,Workspace:2,WorkspaceFolder:3},Uri:{file:fsPath=>({fsPath})},ProgressLocation:{Window:10},
     window:{showOpenDialog:async options=>{
@@ -126,7 +170,8 @@ function fixture(t, {cancel = false, confirmed = false, readError = false, setup
         return actions.includes(authAction) ? authAction : undefined;
       },showInformationMessage:async()=> '稍后'}};
   const context = {module:{exports:{}},process:{ ...process, env:{ ...process.env, GUTHON_TEAM_MARKETPLACE_URL:undefined }},
-    path,fs,vscode,...runtime,windowToolHome,workspaceSetupCard,hasWorkspaceConfigFiles,
+    path,fs,vscode,...runtime,workspaceRoot,windowToolHome,workspaceSetupCard,hasWorkspaceConfigFiles,
+    toolOutput:()=>({appendLine:line=>logs.push(line)}),
     context:{globalStorageUri:{fsPath:directory},globalState:{get:key=>savedSources.get(key),update:async(key,value)=>savedSources.set(key,value)}},
     configuredToolFromSettings:()=>reconnectFolder ? {mode:'script',toolPath:apiTool,toolEntry:scriptPath,toolHome:oldHome}
       : {mode:'packaged',toolPath:apiTool,toolHome:newHome},
@@ -172,16 +217,54 @@ function fixture(t, {cancel = false, confirmed = false, readError = false, setup
   const handlerStart=source.indexOf("vscode.commands.registerCommand('gushenCompletion.setupTool',");
   const handlerEnd=source.indexOf("vscode.commands.registerCommand('gushenCompletion.addWorkspace',",handlerStart);
   const syncStart=source.indexOf("vscode.commands.registerCommand('gushenCompletion.syncTeamRules',");
-  vscode.commands={registerCommand:(_name,handler)=>handler};
+  vscode.commands={registerCommand:(_name,handler)=>handler,executeCommand:(...args)=>editorCommands.push(args)};
   const handler=vm.runInNewContext(source.slice(handlerStart,handlerEnd).trim().replace(/,$/,''),context);
   const sync=vm.runInNewContext(source.slice(syncStart,handlerStart).trim().replace(/,$/,''),context);
   const selectModeStart=source.indexOf("vscode.commands.registerCommand('gushenCompletion.selectExecutionMode',");
   const selectModeEnd=source.indexOf("vscode.commands.registerCommand('gushenCompletion.restartDevelopmentToolHost',",selectModeStart);
   const switchMode=vm.runInNewContext(source.slice(selectModeStart,selectModeEnd).trim().replace(/,$/,''),context);
   return {handler,sync,switchMode,modeChoices,teamSourceSelections,configuredTool:context.module.exports.configuredTool,oldHome,newHome,oldTool,apiTool,values,local,writes,
-    invocations,probes,messages,sibling,fallback,opened,terminals,scriptPath,requests,reselected,
+    invocations,probes,messages,sibling,fallback,opened,terminals,scriptPath,requests,reselected,logs,editorCommands,
     pickerCalls:()=>pickerCalls,assertOldDescriptor:()=>assert.deepEqual(fs.readFileSync(oldDescriptor),descriptorBefore)};
 }
+
+test('setup guides an opened data directory with an existing var to the development folder', async t => {
+  const f = fixture(t, { confirmed: true });
+  const developmentRoot = path.join(f.opened, 'var');
+  fs.renameSync(path.join(f.opened, 'config'), path.join(f.opened, 'former-config'));
+  fs.writeFileSync(path.join(f.opened, 'GuthonCodeTool-python.pyz'), 'fixture');
+  await f.handler('current');
+  assert.equal(f.editorCommands[0][0], 'vscode.openFolder');
+  assert.equal(f.editorCommands[0][1].fsPath, developmentRoot);
+  assert.match(f.logs[0], /当前打开的是数据目录/);
+  assert.deepEqual(f.invocations, []);
+  assert.deepEqual(f.writes, []);
+});
+
+test('setup reports the missing saved pyz and uses the newly selected entry', async t => {
+  const f = fixture(t, { direct: true, selectedMode: 'script', confirmed: true });
+  f.local.executionMode = 'script';
+  f.local.scriptToolPath = path.join(f.oldHome, 'deleted.pyz');
+  const missing = f.local.scriptToolPath;
+  fs.writeFileSync(f.scriptPath, 'fixture');
+  await f.handler('current');
+  assert.equal(f.pickerCalls(), 1);
+  assert.equal(f.invocations[0].at(-1).toolEntry, f.scriptPath);
+  assert.ok(f.logs.some(line => line.includes('调试脚本不存在') && line.includes(missing)));
+  assert.ok(f.logs.some(line => line.includes('实际调试入口') && line.includes(f.scriptPath)));
+  assert.ok(f.logs.some(line => line.includes('开发目录') && line.includes(f.opened)));
+});
+
+test('setup logs an occupied configuration path before starting a backend', async t => {
+  const f = fixture(t, { direct: true, confirmed: true });
+  const occupied = path.join(f.newHome, 'config');
+  fs.writeFileSync(occupied, 'file');
+  await f.handler('current');
+  assert.ok(f.logs.some(line => line.includes('目录预检失败') && line.includes(occupied)));
+  assert.equal(f.pickerCalls(), 0);
+  assert.deepEqual(f.invocations, []);
+  assert.equal(fs.readFileSync(occupied, 'utf8'), 'file');
+});
 
 test('setting up a new home explicitly selects an API backend even when the old SVN executable is valid',async t=>{
   const f=fixture(t,{confirmed:true});await f.handler();

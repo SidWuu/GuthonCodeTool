@@ -144,6 +144,8 @@ def _objects(workspace, source_type, target, relative):
         data = json.loads(text)
         if (isinstance(data, dict) and data.get("tableId")
                 and (not data_sources or str(data.get("dataSourceId")) in data_sources)):
+            if data.get("fields") == []:
+                raise ValueError("本地表结构缺少字段，请查看表结构导出诊断")
             yield data["tableId"], data.get("tableName"), relative.parts[0], "", text
     else:
         data = json.loads(text)

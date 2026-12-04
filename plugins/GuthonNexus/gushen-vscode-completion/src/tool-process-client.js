@@ -105,7 +105,7 @@ class ToolProcessClient {
     });
     const lineReader = readline.createInterface({ input: child.stdout });
     lineReader.on('line', (line) => {
-      if (child.protocolFailure) return;
+      if (child.protocolFailure || this.child !== child) return;
       let message;
       try {
         message = JSON.parse(line);
@@ -141,6 +141,10 @@ class ToolProcessClient {
       }
       if (message.type === 'progress') {
         if (message.id !== undefined && message.id !== this.active?.id) return;
+        if (this.active?.request.command === 'setup' && message.id === this.active.id
+            && typeof message.setupPhase === 'string' && message.setupPhase) {
+          this.active.setupPhase = message.setupPhase;
+        }
         this.active?.onOutput?.(`${message.message}\n`);
         this.onProgress(message);
         return;
@@ -168,6 +172,7 @@ class ToolProcessClient {
       this._next();
     });
     child.stderr.on('data', (chunk) => {
+      if (this.child !== child) return;
       this.active?.onOutput?.(chunk.toString());
       this.onProgress({ type: 'stderr', message: chunk.toString() });
     });
@@ -196,12 +201,19 @@ class ToolProcessClient {
           const failure = job.timeoutError || new Error(job.kind === 'write'
             ? `ToolHost 已退出，写入结果未知；请先重新读取状态。${error.message}`
             : `ToolHost 已退出：${error.message}`);
-          failure.code = child.protocolFailure ? 'TOOLHOST_PROTOCOL' : 'TOOLHOST_EXIT';
+          failure.code ??= child.protocolFailure ? 'TOOLHOST_PROTOCOL' : 'TOOLHOST_EXIT';
           job.reject(failure);
         }
       }
     };
     child.on('error', failed);
+    child.on('exit', (code) => {
+      if (this.child !== child || this.active?.timeoutError?.code !== 'SETUP_REQUEST_TIMEOUT') return;
+      // A Git descendant may still hold an inherited output handle after ToolHost exits.
+      failed(new Error(`退出码 ${code}`));
+      child.stdout.destroy();
+      child.stderr.destroy();
+    });
     child.on('close', (code) => failed(new Error(`退出码 ${code}`)));
     return this.starting;
   }
@@ -215,9 +227,15 @@ class ToolProcessClient {
     if (job.queuedAt) job.onOutput?.(`[ToolHost] 排队结束 · ${job.request.command} ${job.request.args[0] || ''} · 等待 ${Date.now() - job.queuedAt} ms\n`);
     job.timer = setTimeout(() => {
       if (!job.settled) {
-        job.timeoutError = new Error(job.kind === 'write'
-          ? 'ToolHost 写入等待超时，结果未知；请先重新读取状态。'
-          : 'ToolHost 读取等待超时');
+        if (job.request.command === 'setup') {
+          const phase = job.setupPhase ? `最后进入「${job.setupPhase}」` : '后端尚未返回初始化阶段';
+          job.timeoutError = new Error(`工作空间初始化等待超时（${job.timeoutMs / 1000} 秒） · ${phase}。写入结果未知。`);
+          job.timeoutError.code = 'SETUP_REQUEST_TIMEOUT';
+        } else {
+          job.timeoutError = new Error(job.kind === 'write'
+            ? 'ToolHost 写入等待超时，结果未知；请先重新读取状态。'
+            : 'ToolHost 读取等待超时');
+        }
         this.child?.kill('SIGKILL');
       }
     }, job.timeoutMs);

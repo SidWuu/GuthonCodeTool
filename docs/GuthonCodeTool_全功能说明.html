@@ -199,6 +199,7 @@ blockquote p{margin:3px 0;color:var(--muted)}blockquote a{color:var(--primary)}
 <tr><td>DATABASE</td><td>通过只读 MySQL 或 PostgreSQL 连接读取谷神主库，按主库子系统与数据源身份确定范围。</td><td>清理退出范围且无本地修改的源码、生成的导出和相应索引。保留仍有本地修改的文件。</td></tr>
 </tbody></table>
 <p>DATABASE 在 checkout 中按数据源保存一份过程函数，其他子系统通过目录别名访问。Windows 在可写的本地 NTFS 卷上创建目录联接（junction），普通账号可使用，无需开启开发人员模式。已正确指向同一 checkout 目录的符号链接或目录联接继续使用。目录联接保存绝对目标路径，迁移数据目录时按<a href="GuthonCodeTool_使用手册.html#reregister-project-docs">重新登记项目的流程</a>在新位置重新同步源码。</p>
+<p id="database-table-schema-reference">DATABASE 表结构从当前项目主库按 <code>TABLE_ID</code> 关联表定义和字段，并核对项目的数据源登记。若表定义保留未登记的数据源编码，且全部字段唯一归属当前同步范围内的已登记数据源，则按该项目数据源导出。表定义和字段的有效归属冲突，或缺少字段时，批量导出跳过该表并报告原因，指定表导出会停止并报告。重新建立本地索引时，已有的空字段导出会列为诊断。<a href="GuthonCodeTool_QA.html?q=表结构未导出">排查表结构未导出</a>。</p>
 <p>SVN 和 DATABASE 在统一配置下可从项目卡片登录，密码由系统凭据库保存。SVN 原有本地认证方式仍可用。DATABASE 新数据目录的 <code>sourceTables</code> 带标准谷神主库 PAGE、过程函数和系统脚本映射，重复初始化保留已有配置。自定义主库需配置相应映射。省略 <code>sync.sync</code> 时，增量同步使用 10 分钟回看窗口。</p>
 <p>SVN 首次签出中断后，按同一授权清单重试会复用已完成的工作副本，清理遗留管理锁、续签未完成的副本并签出缺失项。发现本地源码修改或冲突时停止并保留现场。首次接入及重试入口见<a href="GuthonCodeTool_使用手册.html#api-source-preview">使用手册</a>。</p>
 <h4 id="configuration-upgrade-reference">统一配置升级与恢复</h4>
@@ -366,7 +367,7 @@ printf '%s' '{"input":"/absolute/private/changes.json","apply":true,"planHash":"
 <h3 id="9-1-入口与能力">9.1 入口与能力</h3>
 <p>Nexus 为 CodeBuddy、Trae 和 VS Code 生成 <code>guthon-source-helper</code> 配置。服务使用实际运行入口和 <code>mcp --home &lt;toolHome&gt; -- --stdio --provider auto</code>，按每次请求的 <code>workspaceKey</code> 从注册表解析同步方式。<code>--read-only</code> 限制为查询。<code>get_workspace_source_capabilities</code> 返回工作区的同步方式、源码根和可用工具，选错工具组时返回 <code>SOURCE_MODE_MISMATCH</code>。</p>
 <ul><li>API 使用 <code>api_</code> 工具，通过租约、预览和幂等键受控修改 <code>checkout</code>，核验原操作和当前文件。</li><li>SVN 使用 <code>svn_</code> 工具，使用授权清单和 workingCopyId 定位原生工作副本，保留原有过程、PAGE 租约和候选预览，保存后核对文件、索引和 SVN diff。SVN MCP 需要清单式工作副本。</li><li>DATABASE 使用 <code>database_</code> 工具。以索引记录、源码 ID 和路径定位对象，从 <code>checkout/</code> 读取并按原文哈希和候选哈希校验保存，随后独立回读。</li></ul>
-<p id="database-workcopy-create">DATABASE 首次更新后即可通过 <code>database_read_workcopy</code>、<code>database_preview_workcopy</code> 和 <code>database_save_workcopy</code> 读取、预览并保存同一 checkout 文件。现有工具名沿用，保存入口继续核对目标和候选哈希。</p>
+<p id="database-workcopy-create">DATABASE 首次更新后，可通过 <code>database_find_sources</code> 取得 PAGE 或过程函数的索引身份。<code>database_read_workcopy</code> 可按 <code>workspaceKey</code>、<code>recordId</code> 和 <code>sourceId</code> 解析路径。<code>database_preview_workcopy</code> 和 <code>database_save_workcopy</code> 原样使用读取返回的 <code>sourcePath</code>，并核对当前正文及候选哈希。保存并回读本地变更后，回执提示 Nexus 上传入口。</p>
 <p>向导预览后合并新服务，保留其他条目和 JSONC 注释，覆盖前核对原文件并备份。迁移时先确认新服务可用，再移除客户端的旧 <code>guthon-svn</code> 条目。向导只读探测工作区和工具清单，客户端审批、实际工具调用及平台连接分别核验。Codex 的接入命令见<a href="GuthonCodeTool_使用手册.html#codex-mcp-setup">Codex 配置步骤</a>。</p>
 
 <table><thead><tr><th>Nexus 能力选项</th><th>统一入口参数</th><th>能力范围</th></tr></thead><tbody>
@@ -384,6 +385,7 @@ printf '%s' '{"input":"/absolute/private/changes.json","apply":true,"planHash":"
 <h3 id="10-1-安装与更新">10.1 安装与更新</h3>
 <p>Nexus 初始化从团队内网仓库的 <code>main</code> 获取发布载荷，使用 guthon-team 独立安装器预检并同步根 <code>AGENTS.md</code>、规范、API 索引、Linter 和 Git pre-commit。全新开发根使用 <code>rules/</code>。已有根缺少 <code>rules/</code> 时继续使用原 <code>docs/</code>。文件或现有 Git Hook 配置冲突会暂停同步，保留原有内容。手动同步使用相同的安装器，作用于当前连接的统一工作空间。Nexus 优先使用该空间已记住的地址，其次使用 <code>GUTHON_TEAM_MARKETPLACE_URL</code> 或 Windows 安装助手配置的地址。后台同步通过 Git 现有凭据访问仓库。需要交互认证时，可在 IDE 终端运行同一次同步，由 Git 处理凭据。</p>
 <p>CLI <code>setup</code> 可通过 <code>--team-source</code> 指定团队 Git URL 或本地 Git 仓库的绝对路径，也可以使用上述环境变量。团队同步使用 Git 和 Python 3。单独准备目录时可用 <code>--no-team-sync</code>。部署 <code>guthon-guard</code> 并信任其 Hook 后，可以启用 Agent 生命周期检查和会话启动时的规范维护。初始化步骤见<a href="GuthonCodeTool_使用手册.html#1-4-设置工作空间">使用手册</a>。</p>
+<p>初始化在创建或核对本地 Git 仓库前检查开发目录和 Git 元数据。空的 <code>.git</code>、Git 根路径不符或配置目录被文件占用时，工具报告对应路径。<code>setup</code> 逐阶段记录配置锁、本地 Git、团队仓库克隆、规则预检及最终配置写入。Nexus 在写入等待超时时显示本次请求最后收到的阶段，并使用同一运行入口只读回查该数据目录的配置。回读只反映配置是否可用，团队规则的安装结果仍以同步结果为准。</p>
 <p id="windows-governance-python">Windows 发行模式同步团队规范时，优先验证已配置的 Python 或 GuthonCodeSetup 登记的运行时，再从 PATH 和 Python Launcher 查找已安装的 Python 3.10 或更新版本。探测跳过 <code>WindowsApps</code> 下的 <code>python.exe</code> 和 <code>python3.exe</code> 别名，通过验证的解释器用于预检和安装。找不到可用解释器时返回 <code>TEAM_PYTHON_MISSING</code>。</p>
 <p>Release 中的 <code>guthon-database-query-verify.zip</code> 可单独安装到客户端 Skills 目录；普通用户可使用工具内置只读连接器，无需为此安装 DBX/MCP。首次在 Nexus 为目标工作区配置专用只读数据库账号，Skill 安装不代替连接与环境身份配置。其源码与适用范围见 <a href="https://github.com/SidWuu/GuthonCodeTool/tree/main/skills/guthon-database-query-verify">谷神数据库只读验证</a>。</p>
 <h3 id="10-2-规范门禁">10.2 规范门禁</h3>

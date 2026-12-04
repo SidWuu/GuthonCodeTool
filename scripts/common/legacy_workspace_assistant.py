@@ -9,6 +9,7 @@ import sqlite3
 from pathlib import Path
 
 from common import legacy_source as gusen_hub, source_facts
+from common.legacy_source_read import database_workcopy_identity
 
 
 @contextmanager
@@ -107,20 +108,20 @@ def unified_search(workspace: dict, query: str, limit: int = 20) -> dict:
                 limit=bounded_limit,
             )
         )
-        source_ids = sorted({
-            str((fact.get("source") or {}).get("source_id") or "")
+        record_ids = sorted({
+            fact["source"]["source_record_id"]
             for fact in fact_result.get("facts") or []
-            if (fact.get("source") or {}).get("source_id")
+            if (fact.get("source") or {}).get("source_record_id")
         })
-        local_paths = {}
-        if source_ids:
-            placeholders = ",".join("?" for _ in source_ids)
-            local_paths = {
-                (row["source_namespace"], row["source_id"], row["fun_id"] or ""): row["local_path"] or ""
+        fact_records = {}
+        if record_ids:
+            placeholders = ",".join("?" for _ in record_ids)
+            fact_records = {
+                row["record_id"]: row
                 for row in connection.execute(
-                    f"SELECT source_namespace, source_id, fun_id, local_path FROM gusen_source_record "
-                    f"WHERE scope_id=? AND source_id IN ({placeholders})",
-                    (workspace["scopeId"], *source_ids),
+                    f"SELECT record_id,source_table,source_id,local_path FROM gusen_source_record "
+                    f"WHERE scope_id=? AND record_id IN ({placeholders})",
+                    (workspace["scopeId"], *record_ids),
                 ).fetchall()
             }
 
@@ -129,6 +130,8 @@ def unified_search(workspace: dict, query: str, limit: int = 20) -> dict:
     lowered = normalized.casefold()
     for row in candidates:
         identity = _identity(row)
+        identity.update(database_workcopy_identity(workspace, row))
+        detail = identity["sourcePath"] or row.get("local_path") or ""
         key = (identity["sourceType"], identity["sourceNamespace"], identity["sourceId"], identity["funId"], "source")
         if key in seen:
             continue
@@ -141,8 +144,8 @@ def unified_search(workspace: dict, query: str, limit: int = 20) -> dict:
             "kind": "source",
             "score": 100 if lowered in values else 80,
             "label": _source_label(row),
-            "description": f"{row.get('source_table') or 'source'} · {row.get('source_path') or row.get('local_path') or ''}",
-            "detail": row.get("source_path") or row.get("local_path") or "",
+            "description": f"{row.get('source_table') or 'source'} · {detail}",
+            "detail": detail,
             "identity": identity,
             "filePath": _preferred_file(Path(gusen_hub.ROOT), row.get("local_path") or ""),
         })
@@ -150,6 +153,9 @@ def unified_search(workspace: dict, query: str, limit: int = 20) -> dict:
     for fact in fact_result.get("facts") or []:
         source = fact.get("source") or {}
         identity = _identity(source)
+        record = fact_records.get(source.get("source_record_id"))
+        if record is not None:
+            identity.update(database_workcopy_identity(workspace, record))
         fact_type = fact.get("factType") or "fact"
         subject = fact.get("subject") or fact.get("table_name") or fact.get("target_key") or fact_type
         value = fact.get("value") or fact.get("operation") or fact.get("relation_type") or ""
@@ -169,7 +175,7 @@ def unified_search(workspace: dict, query: str, limit: int = 20) -> dict:
             "identity": identity,
             "filePath": _preferred_file(
                 Path(gusen_hub.ROOT),
-                local_paths.get((identity["sourceNamespace"], identity["sourceId"], identity["funId"]), ""),
+                record["local_path"] if record is not None else "",
             ),
         })
 
@@ -275,8 +281,10 @@ def context_pack(
         raise SystemExit(str(error)) from error
 
     source = dict(context["source"])
+    source.update(database_workcopy_identity(workspace, source))
     source_content = _context_source(workspace, source, max_chars) if include_source else None
     source["absolutePath"] = _preferred_file(Path(gusen_hub.ROOT), source.get("local_path") or "")
+    display_path = source.get("sourcePath") or source.get("source_path") or source.get("local_path") or ""
     candidate_facts = [
         fact for fact in facts_result.get("facts") or []
         if (not fun_id or (fact.get("source") or {}).get("fun_id") == fun_id)
@@ -313,7 +321,7 @@ def context_pack(
             "",
             f"- 对象：`{identity}`（{source.get('source_table') or ''}）",
             f"- 定位：`{workspace['workspaceKey']}` · {version}",
-            f"- 路径：`{source.get('source_path') or source.get('local_path') or ''}`",
+            f"- 路径：`{display_path}`",
         ]
         if relation_lines:
             lines.extend(["", "## 关系", *relation_lines])
@@ -341,7 +349,7 @@ def context_pack(
         f"- 类型：`{source.get('source_table') or ''}`",
         f"- 源码 ID：`{source.get('source_id') or ''}`",
         f"- 别名/函数：`{source.get('source_alias_id') or ''}` / `{source.get('fun_id') or ''}`",
-        f"- 相对路径：`{source.get('source_path') or source.get('local_path') or ''}`",
+        f"- 相对路径：`{display_path}`",
     ]
     if source.get("svn_revision"):
         lines.append(f"- SVN revision：`{source['svn_revision']}`")

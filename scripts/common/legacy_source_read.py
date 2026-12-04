@@ -26,6 +26,17 @@ def _source_metadata(target):
     return {}
 
 
+def database_workcopy_identity(workspace, row, target=None):
+    if workspace["sourceMode"] != "database" or row["source_table"] not in {"page", "procedure"}:
+        return {}
+    target = target if target is not None else _indexed_file(workspace, row)
+    root = workspace["readonlyDir"].resolve()
+    if target is None or not target.is_relative_to(root):
+        return {}
+    return {"recordId": row["record_id"], "sourceId": row["source_id"],
+            "sourcePath": target.relative_to(root).as_posix()}
+
+
 def _record(workspace, row, scope_codes=None):
     target = _indexed_file(workspace, row)
     if not target:
@@ -34,7 +45,7 @@ def _record(workspace, row, scope_codes=None):
               "alias": row["source_alias_id"], "name": row["source_name"], "recordId": row["record_id"],
               "sourcePath": row["source_path"], "workingCopyId": row["working_copy_id"]}
     if workspace["sourceMode"] == "database":
-        relative = target.relative_to(workspace["readonlyDir"]).as_posix()
+        relative = target.relative_to(workspace["readonlyDir"].resolve()).as_posix()
         parts = relative.split("/")
         groups = parts[:-2]
         if len(groups) >= 2 and groups[1] in {"page", "procedure"}:
@@ -363,6 +374,7 @@ def read(workspace, record_id, *, limit=24000, pointer="", fragments=False, expo
             raise SystemExit("PAGE 片段已变化或不属于当前对象")
         _label, language, content, _inherited = scripts[pointer]
     result = {"content": content[:limit], "truncated": len(content) > limit, "sourceType": source_type, "language": language}
+    result.update(database_workcopy_identity(workspace, row, baseline))
     if source_type == "procedure" and workspace["sourceMode"] == "database":
         from common.procedure_signature import procedure_signature
 

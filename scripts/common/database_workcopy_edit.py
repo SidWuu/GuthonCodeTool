@@ -323,8 +323,9 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
     if not isinstance(payload, dict):
         raise ValueError("需要明确的 DATABASE 源码身份")
     record_id, source_id, source_path = (payload.get(key) for key in ("recordId", "sourceId", "sourcePath"))
+    resolve_source_path = action == "edit-read" and "sourcePath" not in payload
     if (type(record_id) is not int or record_id <= 0 or not isinstance(source_id, str) or not source_id
-            or not isinstance(source_path, str) or not source_path):
+            or (not resolve_source_path and (not isinstance(source_path, str) or not source_path))):
         raise ValueError("需要明确的 DATABASE 源码身份")
     checkout = workspace.get("databaseCheckout")
     readonly_root = workspace["readonlyDir"].resolve()
@@ -337,10 +338,9 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
             filename = "raw.json" if row["source_table"] == "page" else "source.vm"
             indexed = hub.ROOT / row["local_path"] / filename
         source = indexed.resolve() if indexed is not None else None
-        expected = readonly_root / source_path
-        if rebind_index_record and source != expected:
+        if rebind_index_record and not resolve_source_path and source != readonly_root / source_path:
             # Synchronization may replace the row or reuse its number for another path.
-            expected = expected.resolve()
+            expected = (readonly_root / source_path).resolve()
             source_type = {"raw.json": "page", "source.vm": "procedure"}.get(expected.name)
             if (source_type and expected.is_relative_to(readonly_root)
                     and expected.relative_to(readonly_root).as_posix() == source_path):
@@ -353,12 +353,16 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                     source = expected
         if source is None:
             raise ValueError("源码已移出当前工作区索引")
-        if not source.is_relative_to(readonly_root) or source.relative_to(readonly_root).as_posix() != source_path:
+        if not source.is_relative_to(readonly_root):
             raise ValueError("源码路径与当前工作区索引不一致")
+        indexed_path = source.relative_to(readonly_root)
+        if not resolve_source_path and source_path != indexed_path.as_posix():
+            raise ValueError("源码路径与当前工作区索引不一致，请从当前索引重新定位并读取源码")
+        source_path = indexed_path.as_posix()
         is_page = row["source_table"] == "page"
         filename = indexed.name
         workcopy_root = workspace["workcopyDir"].resolve()
-        target = workcopy_root / source.relative_to(readonly_root)
+        target = workcopy_root / indexed_path
         if action == "create":
             if checkout:
                 if not is_page or not target.is_file() or payload.get("baselineSourceHash") != _digest(_bytes(target)):
@@ -452,7 +456,7 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
             from common.database_checkout import procedure_is_writable
 
             editable = procedure_is_writable(workspace, row, source, _upstream(workspace, row, source))
-        result = {"workspaceKey": workspace["workspaceKey"], "sourcePath": source_path,
+        result = {"workspaceKey": workspace["workspaceKey"], "recordId": row["record_id"], "sourcePath": source_path,
                   "sourceId": source_id, "sourceHash": source_hash, "editable": editable,
                   "workcopy": existing, "workcopyPath": str(target), "language": "json" if is_page else "guthon-gss"}
         if (editing or action == "publish-confirm") and payload.get("sourceHash") != source_hash:
