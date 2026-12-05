@@ -149,12 +149,15 @@ test('source menus share procedure operations, synchronize groups and put confli
     assert.deepEqual(labels('guthonSvnProcedure'),api);
     assert.deepEqual(labels('guthonDatabaseProcedure.workcopy')
         .filter(label=>!['打开本地源码','比较本地源码与基线'].includes(label)),api);
-    for(const context of ['guthonApi.category.procedures','guthonApi.procedureScope','guthonApi.procedurePackage',
-        'guthonSvnContainer','guthonDatabaseContainer'])
+    for(const context of ['guthonApi.category.procedures','guthonApi.directory','guthonApi.procedureScope','guthonApi.procedurePackage',
+        'guthonSvnContainer','guthonDatabaseContainer']) {
         assert(labels(context).includes('同步此节点源码'),context);
+        assert(labels(context).includes('筛选此节点源码'),context);
+    }
+    assert(labels('guthonLegacySourceCategory').includes('筛选此节点源码'));
     for(const context of ['guthonApi.page','guthonApi.fragment.script','guthonApi.fragment.fields',
         'guthonSvnPage','guthonSvnPageFragment','guthonDatabasePage.workcopy','guthonDatabaseInheritedFragment'])
-        assert(!labels(context).some(label=>['同步此节点源码','复制文件名'].includes(label)),context);
+        assert(!labels(context).some(label=>['同步此节点源码','筛选此节点源码','复制文件名'].includes(label)),context);
     for(const [context,mode] of [['guthonApi.procedure.conflict','API'],['guthonSvnProcedure.conflict','SVN'],
         ['guthonDatabaseProcedure.merge','DATABASE']]) {
         assert.equal(labels(context)[0],`处理 ${mode} 源码冲突`);

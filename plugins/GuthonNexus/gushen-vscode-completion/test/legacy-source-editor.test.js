@@ -6,11 +6,13 @@ const os=require('node:os');
 const {setTimeout:delay}=require('node:timers/promises');
 const {SvnVirtualFileSystem}=require('../src/svn/virtual-fs');
 const {SvnCatalogTreeProvider}=require('../src/svn/catalog-tree');
+const {changeUri}=require('../src/svn/scm-manager');
 const {createDatabaseSourceTree}=require('../src/database-source-tree');
 const {DatabaseSourceEditor}=require('../src/database-source-editor');
 const {registerLegacyProjects}=require('../src/legacy-project');
 const {ViewTree,contextCommands}=require('../src/view-tree');
 const {createApiNavigation}=require('../src/api/navigation');
+const {ApiSourceUI}=require('../src/api/source-ui');
 const {quickPickFixture,waitFor}=require('./quick-pick-fixture');
 
 const disposable={dispose(){}};
@@ -217,6 +219,151 @@ test('legacy trees use the current project datasource ID and place unmapped subs
   assert.equal(dbTree.treeItem(leaf).label,'queryCompany');
   assert.equal(dbTree.treeItem(leaf).guthonCode,'查询往来单位列表');
   assert.equal(dbTree.treeItem({...leaf,label:'queryCompany'}).guthonCode,undefined);
+});
+
+test('a source group filter stays within the selected branch in API, SVN and DATABASE',async t=>{
+    for(const sourceMode of ['api','svn','database','svn-index']) await t.test(sourceMode,async t=>{
+        const workspace={workspaceKey:'projects.fixture',name:'筛选夹具',sourceMode:sourceMode==='svn-index'?'svn':sourceMode,
+            executionReady:true,index:{ready:true},
+            ...(sourceMode==='svn'?{checkoutLayout:'manifest-working-copies',scopeManifestReady:true,capabilities:{'svn.browse':true}}:{})};
+        const records=[['0001','first-hit'],['0001','other'],['0002','second-hit']].map(([id,name])=>({
+            sourceType:'procedure',sourceId:name.toUpperCase(),funId:name,sourcePath:`datasources/${id}/procedures/${name}.gss`,
+            scopeCode:id,groups:[id+'_同名分组'],treeScopeId:id,treePath:['同名分组'],
+        }));
+        const page={sourceType:'page',sourceId:'PAGE-HIT',sourcePath:'systems/S1/pages/page-hit.gss'};
+        const context={subscriptions:[]},commands=new Map(),prompts=[];
+        let input=' HiT.GsS ';
+        const host={...vscode,commands:{registerCommand:(id,handler)=>(commands.set(id,handler),disposable)},
+            window:{showInputBox:async options=>{prompts.push(options);return input;},showErrorMessage:assert.fail},
+            workspace:{...vscode.workspace,onDidOpenTextDocument:()=>disposable,onDidChangeTextDocument:()=>disposable,
+                onDidCloseTextDocument:()=>disposable},
+            languages:{createDiagnosticCollection:()=>disposable,registerCompletionItemProvider:()=>disposable}};
+        const getSelected=async()=>workspace,getTool=()=>({toolHome:'/fixture'});
+        const run=async()=>({objects:[...records,page].map(item=>({...item,path:item.sourcePath})),
+            project:{dataSources:['0001','0002'].map(dataSourceId=>({dataSourceId,dataSourceName:'同名分组'}))}});
+        const ui=new ApiSourceUI({vscode:host,run});
+        ui.treeView={};
+        const legacy=registerLegacyProjects({vscode:host,context,getTool,getSelected,sourceTree:ui,
+            processClient:{async request(_tool,command,args,key){
+                assert.equal(key,workspace.workspaceKey);
+                if(command==='svn')return {ok:true,objects:[...records,page]};
+                if(args[0]==='local-changes')return {ok:true,items:[]};
+                assert.equal(args[0],'catalog');
+                if(args.length===1)return {ok:true,categories:['page','procedure'],exportIndexReady:true};
+                if(args[2]==='page')return {ok:true,items:[page]};
+                if(sourceMode==='svn-index' && args[4]==='0')return {ok:true,items:[records[1]],next:23};
+                return {ok:true,items:sourceMode==='svn-index'?[records[0],records[2]]:records};
+            }}});
+        createApiNavigation({vscode:host,context,api:{sourceTree:ui},selectWorkspace:async key=>{
+            assert.ok(!key || key===workspace.workspaceKey);
+            return workspace;
+        },getTool});
+        t.after(()=>[ui,...context.subscriptions].forEach(subscription=>subscription.dispose()));
+        ui.syncWorkspaces([workspace]);
+        ui.setSelectedWorkspace(sourceMode==='api'?workspace.workspaceKey:'');
+        ui.setProjectPresentation(workspace,undefined,legacy);
+
+        const label=node=>(node.svnNode || node).label;
+        const procedures=nodes=>nodes.find(node=>label(node)==='过程函数');
+        const category=procedures(await ui.getChildren());
+        const target=sourceMode==='svn-index'?category:(await ui.getChildren(category))[0];
+        const action=contextCommands('gushenCompletion.sourceView',ui.getTreeItem(target).contextValue,host)
+            .find(item=>item.label==='筛选此节点源码');
+        let expanded=false;
+        ui.treeView.selection=[target];
+        ui.treeView.setExpanded=value=>{expanded=value;};
+        await commands.get(action.command)(target);
+        assert.equal(expanded,true);
+        assert.match(prompts[0].title,/过程函数/);
+        assert.match(ui.treeView.message,/HiT\.GsS/);
+        const categories=await ui.getChildren();
+        assert.deepEqual(categories.map(label),['过程函数']);
+        const children=await ui.getChildren(categories[0]);
+        if(sourceMode==='svn-index') {
+            assert.deepEqual(children.map(label),['first-hit','second-hit']);
+        } else {
+            assert.equal(children.length,1);
+            const hits=await ui.getChildren(children[0]);
+            assert.equal(hits.length,1);
+            assert.match(label(hits[0]),/first-hit/);
+        }
+        if(sourceMode==='api')await assert.rejects(ui.revealSource(workspace.workspaceKey,records[2].sourcePath),/源码被当前过滤条件隐藏/);
+        input=undefined;
+        await commands.get(action.command)(target);
+        assert.equal((await ui.getChildren()).length,1);
+        if(sourceMode!=='svn-index') {
+            input='hit.gss';
+            await commands.get('gushenCompletion.filterApiSources')();
+            assert.equal(prompts.at(-1).value,'HiT.GsS');
+            const all=await ui.getChildren();
+            assert.deepEqual(all.map(label),['页面','过程函数']);
+            assert.equal((await ui.getChildren(procedures(all))).length,2);
+        }
+        await commands.get('gushenCompletion.clearApiSourceFilter')();
+        assert.equal(ui.treeView.message,undefined);
+        assert.ok((await ui.getChildren()).some(node=>label(node)==='页面'));
+    });
+});
+
+test('legacy SCM navigation reveals the exact indexed PAGE and uses its source tree editor',async t=>{
+    for(const sourceMode of ['svn','database']) await t.test(sourceMode,async t=>{
+        const database=sourceMode==='database';
+        const workspace={workspaceKey:'projects.fixture',sourceMode,displayName:'导航夹具',executionReady:true,index:{ready:true},
+            capabilities:{'workcopy.open':database,'svn.browse':!database},
+            ...(database ? {databaseCheckout:true,checkoutPath:'/fixture/checkout'} : {
+                checkoutLayout:'manifest-working-copies',scopeManifestReady:true,workingCopies:[{id:'systems'}],
+            })};
+        const records=['PG-1','PG-2'].map((sourceId,index)=>({sourceId,sourceType:'page',
+            recordId:index+1,sourcePath:`menus/${sourceId}/raw.json`,name:'同名页面',groups:['采购'],sourceHash:`hash-${index}`,
+            sourceName:'同名页面',treePath:['采购'],workingCopyId:'systems-local',fragments:null,
+        }));
+        const target=records[1],commands=[],context={subscriptions:[]};
+        const groups=new Map();
+        const host={...vscode,window:{registerWebviewViewProvider:()=>disposable,showErrorMessage:assert.fail},
+            commands:{executeCommand:async(command,...args)=>{if(command!=='setContext')commands.push([command,...args]);}},
+            scm:{createSourceControl:()=>({inputBox:{},dispose(){},createResourceGroup(id){
+                const group={resourceStates:[]};groups.set(id,group);return group;
+            }})}};
+        const ui=new ApiSourceUI({vscode:host,run:()=>assert.fail('legacy navigation used the API')});
+        const legacy=registerLegacyProjects({vscode:host,context,sourceTree:ui,getSelected:async()=>workspace,
+            getTool:()=>({toolHome:'/fixture'}),processClient:{async request(_tool,command,args,key){
+                assert.equal(key,workspace.workspaceKey);
+                if(command==='svn') {
+                    assert.deepEqual(args,['catalog']);
+                    return {ok:true,objects:records};
+                }
+                if(['review-workcopies','local-changes'].includes(args[0]))return {ok:true,items:[target]};
+                assert.equal(args[0],'catalog');
+                return args.length===1 ? {ok:true,categories:['page'],exportIndexReady:true} : {ok:true,items:records};
+            }}});
+        const view=new ViewTree({vscode:host,id:'gushenCompletion.sourceView',title:'项目源码',
+            extensionPath:path.resolve(__dirname,'..'),provider:ui});
+        ui.treeView=view;
+        t.after(()=>[view,ui,...context.subscriptions].forEach(subscription=>subscription.dispose()));
+        await legacy.sync(workspace,[workspace]);
+        ui.setSelectedWorkspace('');
+        ui.setProjectPresentation(workspace,undefined,legacy);
+        view.resolveWebviewView({show(){},onDidDispose(){},webview:{onDidReceiveMessage:()=>disposable,postMessage:async()=>true}});
+        await view.receive({type:'ready'});
+        ui.setFilter(workspace.workspaceKey,'PG-2');
+        if(database) {
+            const row=groups.get('database-changes').resourceStates[0];
+            await legacy.databaseScmAction('stage',[row]);
+            await legacy.databaseScmAction('open',[groups.get('database-staged').resourceStates[0]]);
+            assert.equal(commands[0][0],'gushenCompletion.openLegacyDocument');
+            assert.equal(commands[0][1].record.sourceId,target.sourceId);
+            assert.equal(view.selection[0].record.sourcePath,target.sourcePath);
+        } else {
+            const uri=changeUri(vscode,workspace.workspaceKey,{...target,path:target.sourcePath,
+                workingCopyId:'systems',sourceWorkingCopyId:target.workingCopyId});
+            await legacy.openSvnChange(workspace,target.sourcePath,new URLSearchParams(uri.query));
+            assert.equal(commands[0][0],'gushenCompletion.openLocalPageEditor');
+            assert.equal(commands[0][1].object.workingCopyId,target.workingCopyId);
+            assert.equal(view.selection[0].svnNode.object.sourcePath,target.sourcePath);
+        }
+        assert.equal(ui.filters.get(workspace.workspaceKey).text,'PG-2');
+        assert.equal(commands.length,1);
+    });
 });
 
 test('DATABASE tree and search open pages and fragments in the corresponding Nexus editor',async t=>{

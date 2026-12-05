@@ -384,6 +384,7 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
     refreshApiObject: async (key,p,value) => ui.refreshScope(typeof value==='string' ? {workspaceKey:key,path:p} : value),
     showApiIndexDiagnostics: async key => ui.showIndexDiagnostics(key),
     openApiSource: async (key,p,value) => ui.open(key,p,false,{lineNumber:value?.lineNumber}),
+    openApiChangeInNexus: async (key,p) => ui.revealSource(key,p,{edit:true}),
     previewApiSource: async (key,p) => ui.open(key,p,true,{raw:true}),
     openApiOriginalSource: async (key,p) => ui.openOriginalSources(key,p),
     showApiDiff: async (key,p) => ui.diff(key,p),
@@ -449,7 +450,7 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
     editApiPage: async (key,p,value) => handlers.openApiPageEditor(key,p,value),
   });
   if(vscode.window.registerCustomEditorProvider)require('./page-custom-editor').registerPageEditor({vscode,context,ui,getController:getPageEditor});
-  const pathCommands=new Set(['editModuleParameter','previewModuleParameter','openApiSource','previewApiSource','openApiOriginalSource','showApiDiff','showApiOriginalPath','stageApiScmChanges','unstageApiSource','revertApiSource','uploadApiSource','openApiDesigner','openApiFragment','openApiFieldCollection','openApiPageEditor','editApiPage','refreshApiObject','resolveApiConflict','syncApiDatabase','createApiFunction']);
+  const pathCommands=new Set(['editModuleParameter','previewModuleParameter','openApiSource','openApiChangeInNexus','previewApiSource','openApiOriginalSource','showApiDiff','showApiOriginalPath','stageApiScmChanges','unstageApiSource','revertApiSource','uploadApiSource','openApiDesigner','openApiFragment','openApiFieldCollection','openApiPageEditor','editApiPage','refreshApiObject','resolveApiConflict','syncApiDatabase','createApiFunction']);
   const batchCommands=new Set(['openApiOriginalSource','stageApiScmChanges','unstageApiSource','revertApiSource','uploadApiSource','uploadModuleParameters']);
   const execute = name => async (value,sourcePath,...remaining)=>{
     try {
@@ -497,6 +498,7 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
     vscode.commands.registerCommand('gushenCompletion.refreshApiObject',execute('refreshApiObject')),
     vscode.commands.registerCommand('gushenCompletion.showApiIndexDiagnostics',execute('showApiIndexDiagnostics')),
     vscode.commands.registerCommand('gushenCompletion.openApiSource',execute('openApiSource')),
+    vscode.commands.registerCommand('gushenCompletion.openApiChangeInNexus',execute('openApiChangeInNexus')),
     vscode.commands.registerCommand('gushenCompletion.previewApiSource',execute('previewApiSource')),
     vscode.commands.registerCommand('gushenCompletion.openApiOriginalSource',execute('openApiOriginalSource')),
     vscode.commands.registerCommand('gushenCompletion.showApiDiff',execute('showApiDiff')),

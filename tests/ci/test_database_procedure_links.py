@@ -99,12 +99,15 @@ class DatabaseProcedureLinksTest(WorkspaceCase):
 
     def test_scope_switch_rolls_back_a_created_link_then_retries(self):
         self.sync(["one", "two"], 1)
+        watermark_sql = "SELECT state_value FROM gusen_sync_state WHERE state_key='last_success_time'"
+        watermark = self.conn.execute(watermark_sql).fetchone()[0]
 
         def fail_after_creation(link, target):
             create_directory_link(link, target)
             raise OSError("simulated alias failure after creation")
 
-        with patch.object(legacy_source, "create_directory_link", side_effect=fail_after_creation):
+        with (patch.object(legacy_source, "_now", return_value="2099-01-01T00:00:00+00:00"),
+              patch.object(legacy_source, "create_directory_link", side_effect=fail_after_creation)):
             with self.assertRaises(CommandError) as failure:
                 self.sync(["two", "one"], 2)
         self.assertEqual(failure.exception.error_code, "DATABASE_PROCEDURE_LINK_FAILED")
@@ -113,6 +116,7 @@ class DatabaseProcedureLinksTest(WorkspaceCase):
         self.assertEqual(self.read(self.primary), "return 1;")
         indexed = self.conn.execute("SELECT change_key FROM gusen_source_record").fetchone()
         self.assertEqual(indexed["change_key"], "VERSION:1")
+        self.assertEqual(watermark, self.conn.execute(watermark_sql).fetchone()[0])
 
         self.sync(["two", "one"], 2)
         self.assert_link(self.primary, self.alias)

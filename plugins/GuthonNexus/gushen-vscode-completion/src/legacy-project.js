@@ -852,10 +852,14 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
 
   async function openSvnChange(workspace, sourcePath, identity) {
     const sourceType = identity.get('sourceType'), sourceId = identity.get('sourceId');
-    const workingCopyId = identity.get('sourceWorkingCopyId') || identity.get('workingCopyId');
-    if (!sourceType || !sourceId || !workingCopyId) throw new Error('SVN 变更缺少源码身份');
-    const object = {sourceType,sourceId,workingCopyId,sourcePath,funId:identity.get('funId') || ''};
-    return openFragments(workspace, object);
+    const sourceWorkingCopyId = identity.get('sourceWorkingCopyId');
+    if (!sourcePath || !sourceType || !sourceId) throw new Error('SVN 变更缺少源码身份');
+    const node = await catalog.locate({workspaceKey:workspace.workspaceKey,sourcePath});
+    const object = node?.object;
+    if (object?.sourceType!==sourceType || object.sourceId!==sourceId || (object.funId || '')!==(identity.get('funId') || '')
+        || sourceWorkingCopyId && sourceWorkingCopyId!==(object.workingCopyId || object.scopeEntryId))
+      throw new Error('SVN 变更不在当前源码目录，请刷新或重建索引后重试');
+    return sourceTree.openSourceNode(workspace.workspaceKey,{kind:'legacy-svn',svnNode:node},()=>openFragments(workspace,object));
   }
 
   async function openFragments(workspace, object) {
@@ -1467,7 +1471,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
       // VS Code appends preserveFocus when it runs a resource row's open command.
       const fromRow = action === 'diff' && args.length === 2 && typeof args[1] === 'boolean';
       const editorOptions = fromRow ? {preserveFocus:args[1]} : undefined;
-      const { scope, paths, all, group } = databaseScm.selection(fromRow ? args.slice(0, 1) : args);
+      const { scope, paths, all, group } = databaseScm.selection(fromRow || action === 'open' ? args.slice(0, 1) : args);
       const { workspace, home } = scope;
       const selectedChanges = scope.changes;
       const upload = action === 'upload' || action === 'upload-all';
@@ -1483,6 +1487,13 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
           }
       };
       await checkScope();
+      if (action === 'open') {
+          if (all || group || paths.length !== 1) throw new Error('请选择一项 DATABASE 源码打开');
+          const item = await databaseTree.findSource(workspace, selectedChanges.get(paths[0]));
+          await checkScope();
+          if (!item) throw new Error('DATABASE 变更不在当前源码目录，请刷新或重建索引后重试');
+          return sourceTree.openSourceNode(workspace.workspaceKey, item);
+      }
       if (action === 'refresh') {
           if (!databaseSyncs.has(databaseScope(workspace,home))) return databaseScm.refresh(scope);
           return;
@@ -1681,7 +1692,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
     }
   }
 
-  async function children(workspace, item, filter='') {
+  async function children(workspace, item, filter) {
     try {
       if (workspace.sourceMode==='database') {
         if (databaseSyncs.has(databaseScope(workspace))) return item ? [] : [{kind:'message',label:'正在更新 DATABASE 源码，完成后刷新'}];
@@ -1693,16 +1704,28 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
         }
         const root = item?.svnNode || (await catalog.getChildren())[0];
         if (!root) return [];
-        return filterChildren(await catalog.getChildren(root),filter,root).map(svnNode => ({ kind:'legacy-svn', svnNode }));
+        return filterChildren(await catalog.getChildren(root),filter?.text,root,filter?.scope).map(svnNode => ({ kind:'legacy-svn', svnNode }));
       }
       if (item && item.kind !== 'legacy-category' && item.kind !== 'legacy-next') return [];
       if (!workspace.index?.ready) return [{kind:'message',label:'本地索引尚未建立，请先更新源码'}];
-      const args = ['catalog'];
-      if (item) args.push('--type',item.sourceType,'--after',String(item.after || 0));
-      const value = await run(workspace,'legacy-source',args);
-      if (!item) return (value.categories || []).map(sourceType => ({kind:'legacy-category',label:categoryLabels[sourceType],sourceType}));
-      return [...(value.items || []).map(record => ({kind:'legacy-document',label:record.name || record.funId || record.sourceId,record,workspace})),
-        ...(value.next ? [{kind:'legacy-next',label:'更多',sourceType:item.sourceType,after:value.next}] : [])];
+      const scope=filter?.scope;
+      if (!item) {
+        const value=await run(workspace,'legacy-source',['catalog']);
+        const categories=(value.categories || []).map(sourceType=>({kind:'legacy-category',label:categoryLabels[sourceType],sourceType,
+          branchKey:sourceType,workspace}));
+        return scope ? filterChildren(categories,filter.text,undefined,scope) : categories;
+      }
+      const documents=[];
+      let after=item.after || 0;
+      do {
+        const value=await run(workspace,'legacy-source',['catalog','--type',item.sourceType,'--after',String(after)]);
+        for(const record of value.items || []) documents.push({kind:'legacy-document',label:record.name || record.funId || record.sourceId,
+          object:{sourceId:record.sourceId,funId:record.funId,sourcePath:record.sourcePath},record,workspace});
+        after=value.next;
+      } while(scope && after);
+      if(scope)return filterChildren(documents,filter.text,item,scope);
+      if(after)documents.push({kind:'legacy-next',label:'更多',sourceType:item.sourceType,after});
+      return documents;
     } catch (error) {
       return [{kind:'message',label:error.message}];
     }
@@ -1721,6 +1744,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
     }
     const node = new vscode.TreeItem(item.label,item.kind==='legacy-document'
       ? vscode.TreeItemCollapsibleState.None : vscode.TreeItemCollapsibleState.Collapsed);
+    if (item.kind === 'legacy-category') node.contextValue='guthonLegacySourceCategory';
     if (item.kind === 'legacy-document') node.command={command:'gushenCompletion.openLegacyDocument',title:'查看本地源码',arguments:[item]};
     return node;
   }

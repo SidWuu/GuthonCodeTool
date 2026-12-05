@@ -57,6 +57,7 @@ SOURCE_MODE_FILE = "source-mode.json"
 SOURCE_MODE_VERSION = 1
 INDEX_BUSY_TIMEOUT_MS = 30000
 INDEX_LOCK_TIMEOUT_SECONDS = INDEX_BUSY_TIMEOUT_MS / 1000
+DATABASE_SYNC_WATERMARK_KEY = "last_success_time"
 
 
 _GENERATED_FILES = ContextVar("guthon_generated_files", default=None)
@@ -1374,8 +1375,7 @@ def run_sync_once(args=None, on_progress=None, *, include_system_scripts=False):
             return
 
         full_rebuild = parsed.full_rebuild
-        state_key = "last_success_time"
-        sync_from = "1970-01-01 00:00:00" if full_rebuild else _sync_from(conn, lookback, state_key)
+        sync_from = "1970-01-01 00:00:00" if full_rebuild else _sync_from(conn, lookback, DATABASE_SYNC_WATERMARK_KEY)
         stats = {
             "mode": "full-rebuild" if full_rebuild else "sync",
             "workspaceKey": workspace["workspaceKey"],
@@ -1398,13 +1398,6 @@ def run_sync_once(args=None, on_progress=None, *, include_system_scripts=False):
             force=full_rebuild,
             on_progress=on_progress,
         )
-        if on_progress is not None:
-            on_progress("写入索引同步时间")
-        conn.execute(
-            "INSERT OR REPLACE INTO gusen_sync_state(state_key, state_value) VALUES(?, ?)",
-            (state_key, _now()),
-        )
-        conn.commit()
         if full_rebuild:
             if on_progress is not None:
                 on_progress("重建本地调用索引")
@@ -2127,25 +2120,56 @@ def _sync_layer(conn, cfg, layer_cfg, layer, scope_id, project_id, sync_from, st
     include = layer_cfg.get("include") or {}
     if not include.get("all") and not include.get("procedure_alias_prefix"):
         print("警告：include 未声明 all 或 procedure_alias_prefix，本次不会同步过程函数。", file=sys.stderr)
-    if on_progress is not None:
-        on_progress("连接谷神主数据数据库")
-    with source_transaction(conn, workspace), db_connect(ds) as remote:
-        if on_progress is not None:
-            on_progress("主库连接成功，核对本次同步范围")
-        system_scope = resolve_system_scope(remote, cfg, ds_name, workspace)
-        if on_progress is not None:
-            on_progress(f"同步范围 · {len(system_scope['system_ids'])} 个子系统，{len(system_scope['data_source_ids'])} 个数据源")
-        scope_state = json.dumps(system_scope, sort_keys=True, ensure_ascii=False)
+    with source_transaction(conn, workspace):
         previous_scope = conn.execute(
             "SELECT state_value FROM gusen_sync_state WHERE state_key='database_source_scope'"
         ).fetchone()
-        scope_changed = not previous_scope or previous_scope[0] != scope_state
+        if on_progress is not None:
+            on_progress("连接谷神主数据数据库")
+        # Changes made during the pull must remain eligible for the next incremental query.
+        read_started_at = _now()
+        batches = []
+        with db_connect(ds) as remote:
+            if on_progress is not None:
+                on_progress("主库连接成功，核对本次同步范围")
+            system_scope = resolve_system_scope(remote, cfg, ds_name, workspace)
+            if on_progress is not None:
+                on_progress(f"同步范围 · {len(system_scope['system_ids'])} 个子系统，{len(system_scope['data_source_ids'])} 个数据源")
+            scope_state = json.dumps(system_scope, sort_keys=True, ensure_ascii=False)
+            scope_changed = not previous_scope or previous_scope[0] != scope_state
+            if scope_changed:
+                sync_from = stats["sync_from"] = "1970-01-01 00:00:00"
+                if on_progress is not None:
+                    on_progress("同步范围变化，按新范围读取全量源码并清理退出范围的只读副本")
+            if on_progress is not None:
+                window = "全量" if sync_from == "1970-01-01 00:00:00" else f"增量起点 {sync_from}"
+                on_progress(f"本次同步窗口 · {window}")
+            page_query, page_params = _scoped_sql(page_sql(table_cfg, rules), system_scope, "system", table_cfg)
+            proc_query, proc_params = _scoped_sql(proc_sql(table_cfg, rules), system_scope, "data_source", table_cfg)
+            inventory_query, inventory_params = _scoped_sql(page_inventory_sql(table_cfg), system_scope, "system", table_cfg)
+            if on_progress is not None:
+                on_progress("读取 PAGE 模型目录")
+            model_paths = load_model_paths(remote, table_cfg)
+            with remote.cursor() as cur:
+                for category, sql, extra_params in (("PAGE", page_query, page_params), ("过程函数", proc_query, proc_params)):
+                    started = time.monotonic()
+                    if on_progress is not None:
+                        on_progress(f"读取{category}源码")
+                    cur.execute(sql, (sync_from, sync_from, *extra_params))
+                    rows = cur.fetchall()
+                    batches.append((category, rows))
+                    if on_progress is not None:
+                        on_progress(f"{category}读取完成 · {len(rows)} 项 · 耗时 {time.monotonic()-started:.1f} 秒")
+                if on_progress is not None:
+                    on_progress("读取远端 PAGE 清单")
+                cur.execute(inventory_query, inventory_params)
+                current_page_ids = {row["source_id"] for row in cur.fetchall() if _included(layer_cfg, row)}
+
+        if on_progress is not None:
+            on_progress("主库读取完成，连接已关闭 · 开始本地写盘和建立索引")
         readonly = workspace["readonlyDir"].resolve()
         aliases = _procedure_aliases(readonly, system_scope)
         if scope_changed:
-            sync_from = stats["sync_from"] = "1970-01-01 00:00:00"
-            if on_progress is not None:
-                on_progress("同步范围变化，按新范围读取全量源码并清理退出范围的只读副本")
             for link in readonly.glob("*/procedure"):
                 if is_directory_link(link.parent) or not is_directory_link(link):
                     continue
@@ -2155,40 +2179,19 @@ def _sync_layer(conn, cfg, layer_cfg, layer, scope_id, project_id, sync_from, st
         for name in system_scope.get("system_name_by_data_source_id", {}).values():
             _require_physical_procedure_directory(readonly / path_part(name) / "procedure")
         write_scope = {**system_scope, "system_link_names_by_data_source_id": {}}
-        if on_progress is not None:
-            window = "全量" if sync_from == "1970-01-01 00:00:00" else f"增量起点 {sync_from}"
-            on_progress(f"本次同步窗口 · {window}")
-        page_query, page_params = _scoped_sql(page_sql(table_cfg, rules), system_scope, "system", table_cfg)
-        inventory_query, inventory_params = _scoped_sql(page_inventory_sql(table_cfg), system_scope, "system", table_cfg)
-        proc_query, proc_params = _scoped_sql(proc_sql(table_cfg, rules), system_scope, "data_source", table_cfg)
-        if on_progress is not None:
-            on_progress("读取 PAGE 模型目录")
-        model_paths = load_model_paths(remote, table_cfg)
-        with remote.cursor() as cur:
-            for category, sql, extra_params in (("PAGE", page_query, page_params), ("过程函数", proc_query, proc_params)):
-                started = time.monotonic()
-                if on_progress is not None:
-                    on_progress(f"读取{category}源码")
-                cur.execute(sql, (sync_from, sync_from, *extra_params))
-                rows = cur.fetchall()
-                changed = stats["changed"]
-                if on_progress is not None:
-                    on_progress(f"{category}读取完成 · {len(rows)} 项 · 耗时 {time.monotonic()-started:.1f} 秒，开始写入本地")
-                for processed, row in enumerate(rows, 1):
-                    stats["candidates"] += 1
-                    if _included(layer_cfg, row):
-                        if row["source_table"] == PAGE_SOURCE_TYPE:
-                            row["model_path"] = model_paths.get(_str(row.get("model_id")))
-                        if upsert_source(conn, row, layer, scope_id, project_id, layer_cfg, write_scope, force=force, workspace=workspace):
-                            stats["changed"] += 1
-                    if on_progress is not None and processed % 200 == 0 and processed < len(rows):
-                        on_progress(f"{category}本地处理 · {processed}/{len(rows)}，更新 {stats['changed']-changed} 项")
-                if on_progress is not None:
-                    on_progress(f"{category}本地处理完成 · {len(rows)} 项，更新 {stats['changed']-changed} 项")
+        for category, rows in batches:
+            changed = stats["changed"]
+            for processed, row in enumerate(rows, 1):
+                stats["candidates"] += 1
+                if _included(layer_cfg, row):
+                    if row["source_table"] == PAGE_SOURCE_TYPE:
+                        row["model_path"] = model_paths.get(_str(row.get("model_id")))
+                    if upsert_source(conn, row, layer, scope_id, project_id, layer_cfg, write_scope, force=force, workspace=workspace):
+                        stats["changed"] += 1
+                if on_progress is not None and processed % 200 == 0 and processed < len(rows):
+                    on_progress(f"{category}本地处理 · {processed}/{len(rows)}，更新 {stats['changed']-changed} 项")
             if on_progress is not None:
-                on_progress("核对远端 PAGE 清单与本地只读源码")
-            cur.execute(inventory_query, inventory_params)
-            current_page_ids = {row["source_id"] for row in cur.fetchall() if _included(layer_cfg, row)}
+                on_progress(f"{category}本地处理完成 · {len(rows)} 项，更新 {stats['changed']-changed} 项")
         stats["deleted"] = stats.get("deleted", 0) + reconcile_deleted_pages(conn, layer, scope_id, project_id, current_page_ids, workspace)
         if scope_changed:
             stats["deleted"] += _prune_procedures(conn, workspace, system_scope["data_source_ids"])
@@ -2198,8 +2201,10 @@ def _sync_layer(conn, cfg, layer_cfg, layer, scope_id, project_id, sync_from, st
         if scope_changed:
             conn.execute("INSERT OR REPLACE INTO gusen_sync_state(state_key,state_value) VALUES(?,?)",
                          ("database_source_scope", scope_state))
+        conn.execute("INSERT OR REPLACE INTO gusen_sync_state(state_key,state_value) VALUES(?,?)",
+                     (DATABASE_SYNC_WATERMARK_KEY, read_started_at))
         if on_progress is not None:
-            on_progress("发布本地只读源码和增量索引")
+            on_progress(f"发布本地源码、增量索引和同步水位 · {read_started_at}")
     return stats
 
 

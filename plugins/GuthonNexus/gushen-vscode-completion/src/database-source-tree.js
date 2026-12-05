@@ -28,7 +28,7 @@ function buildTree(records, category, byName, changes) {
         const code=depth===0?(record.scopeCode || scope?.[1]):undefined;
         const datasourceOrderId=depth===0 && !byName
           ? sourceGroupDatasourceId(category.navigationGroups,SOURCE_CATEGORIES[category.sourceType],code,display) : undefined;
-        const folder={...category,id,kind:'legacy-database-folder',label:byDatasource?datasourceTreeName(display):display,
+        const folder={...category,id,branchKey:segment,kind:'legacy-database-folder',label:byDatasource?datasourceTreeName(display):display,
           groups:record.groups.slice(0,depth+1),
           code,datasourceOrderId,sortKey:code || segment,children:[],parent,modified:false,conflict:false};
         directories.set(id,folder);
@@ -92,7 +92,7 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
     entry.result.then(result=>{if(result.diagnostic)forget();},forget);
     return entry.result;
   }
-  async function children(workspace,item,filter='') {
+  async function children(workspace,item,{text,scope}={}) {
     if (!workspace.index?.ready) return [{kind:'message',label:'本地索引尚未建立，请先更新源码'}];
     if(!item) {
       const [result,local]=await Promise.all([query(workspace,'catalog'),loadChanges(workspace)]);
@@ -100,17 +100,17 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
       const modifiedTypes=new Set(local.items.map(entry=>entry.sourceType));
       const conflictTypes=new Set(local.items.filter(entry=>entry.needsMerge).map(entry=>entry.sourceType));
       const categories=Object.keys(MODULE_STYLES).map(key=>Object.keys(SOURCE_CATEGORIES)
-        .find(type=>SOURCE_CATEGORIES[type]===key && populated.has(type))).filter(Boolean).map(sourceType=>({sourceType,kind:'legacy-database-category',workspace,
+        .find(type=>SOURCE_CATEGORIES[type]===key && populated.has(type))).filter(Boolean).map(sourceType=>({sourceType,branchKey:sourceType,kind:'legacy-database-category',workspace,
         label:MODULE_STYLES[SOURCE_CATEGORIES[sourceType]].label,navigationGroups:result.navigationGroups,
         modified:modifiedTypes.has(sourceType),conflict:conflictTypes.has(sourceType)}));
-      if(filter) await Promise.all(categories.map(category=>load(workspace,category)));
-      return [...filterChildren(categories,filter),...(local.diagnostic ? [{kind:'message',label:local.diagnostic}] : []),...(result.exportIndexReady ? [] : [{
+      if(text && !scope) await Promise.all(categories.map(category=>load(workspace,category)));
+      return [...filterChildren(categories,text,undefined,scope),...(local.diagnostic ? [{kind:'message',label:local.diagnostic}] : []),...(result.exportIndexReady ? [] : [{
         kind:'message',key:workspace.workspaceKey,label:'重建本地索引以显示表、视图、系统脚本和单据类型',
         command:'gushenCompletion.reindexCalls',
       }])];
     }
-    if(item.kind==='legacy-database-category') return filterChildren(await load(workspace,item),filter,item);
-    if(item.children) return filterChildren(item.children,filter,item);
+    if(item.kind==='legacy-database-category') return filterChildren(await load(workspace,item),text,item,scope);
+    if(item.children) return filterChildren(item.children,text,item,scope);
     if(item.kind!=='legacy-database-object' || item.record.sourceType!=='page') return [];
     const result=await loadFragments(workspace,item.record);
     const modified=new Set(result.modifiedPointers);
@@ -137,6 +137,20 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
     const [records,local]=await Promise.all([catalog.get(cacheKey),loadChanges(workspace)]);
     const modified=new Map(local.items.filter(entry=>entry.sourceType===item.sourceType).map(entry=>[entry.sourcePath,entry]));
     return buildTree(records,item,vscode.workspace.getConfiguration?.('gushenCompletion')?.get('sourceTreeOrder')==='name',modified);
+  }
+  async function findSource(workspace,record) {
+    const category=(await children(workspace)).find(item=>item.sourceType===record.sourceType);
+    if(!category)return;
+    const visit=nodes=>{
+      for(const node of nodes) {
+        if(node.record?.sourcePath===record.sourcePath && node.record.sourceId===record.sourceId)return node;
+        if(node.children) {
+          const found=visit(node.children);
+          if(found)return found;
+        }
+      }
+    };
+    return visit(await load(workspace,category));
   }
   function treeItem(item) {
     const {sourceType}=item.record || item;
@@ -245,7 +259,7 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
       throw new Error('请在源码分类、目录或过程包上同步');
     return {sourceType:item.sourceType,groups:item.groups || []};
   }
-  return {children,treeItem,open,search,workcopy,syncTarget,
+  return {children,treeItem,open,search,workcopy,syncTarget,findSource,
     refreshChanges(workspaceKey,paths) {
       changes.clear();
       for(const [key,entry] of fragments) {

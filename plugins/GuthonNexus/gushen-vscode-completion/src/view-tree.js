@@ -42,7 +42,8 @@ function contextCommands(viewId, contextValue, vscode) {
 
 function identity(element, item) {
   return JSON.stringify([item.id, element.key, element.workspaceKey, element.svnNode?.path,
-    element.svnNode?.id, element.object?.path, element.sourcePrefix, element.target?.jsonPointer,
+    element.svnNode?.id, element.branchKey ?? element.svnNode?.branchKey, element.object?.path ?? element.svnNode?.object?.sourcePath,
+    element.sourcePrefix, element.target?.jsonPointer,
     labels(item.label), element.object?.path ? undefined : item.contextValue]);
 }
 
