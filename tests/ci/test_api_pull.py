@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from providers.api import editor_state, index, native_page, page_source
 from providers.api.client import ApiError
-from providers.api.download import BASE, SourceFile
+from providers.api.download import BASE, SourceFile, source_file
 from providers.api.progress import output_to
 from providers.api.store import ApiStore, digest
 from providers.api.workspace import project_metadata
@@ -96,6 +96,65 @@ class ApiFullPullTest(WorkspaceCase):
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {"name": name, "arguments": {"workspaceKey": self.key, **arguments}},
             })["result"]["structuredContent"]
+
+    def test_page_first_project_events_across_native_and_json_controlled_edits(self):
+        server = SourceHelperMcpServer(self.home, "fixture", enable_writes=True, enable_platform_tools=False)
+        server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                       "params": {"protocolVersion": "2025-06-18"}})
+        server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        def event_operation(name):
+            return {"kind": "event", "ownerPointer": "/pageSetup", "eventType": "pageEvents",
+                    "eventName": name, "content": "projectEvent();"}
+
+        for suffix in ("json", "xml"):
+            with self.subTest(format=suffix):
+                page_id = "PG-INHERIT-" + suffix
+                path = f"systems/S1/pages/main/{page_id}/{page_id}.{suffix}"
+                parent = {"onCreateScript": None, "onBeforeWinCloseScript": "productEvent();"}
+                if suffix == "xml":
+                    parent["onShowScript"] = ""
+                model = {"pageId": page_id, "pageType": 1, "pageSetup": {
+                    "pageEvents": {name: "inherit();" for name in (
+                        "onOpenScript", "onShowScript", "onCreateScript", "onBeforeWinCloseScript")},
+                    "superPageEvents": parent,
+                }}
+                original = json.dumps(model) if suffix == "json" else native_page.encode(model)
+                self.store.publish([source_file(path, original, "page", {
+                    "pageId": page_id, "pageType": 1, "systemId": "S1", "pageSubId": "main"})])
+                pointer = "/pageSetup/pageEvents/onOpenScript"
+                projection = self.mcp_tool(server, "api_read_inheritance", path=path, jsonPointer=pointer)["data"]
+                self.assertEqual(("ACTIVE", ""), (projection["status"], projection["effective"]))
+                snapshot = self.api("page", {"action": "open", "path": path})
+                request = {"path": path, "editToken": snapshot["editToken"],
+                           "operations": [{"kind": "text", "jsonPointer": pointer, "content": "projectOpen();"}],
+                           "inheritance": {"jsonPointer": pointer, "parentPointer": projection["parentPointer"],
+                                           "parentHash": snapshot["sourceHash"], "sourceHash": snapshot["sourceHash"],
+                                           "materialized": True}}
+                preview = self.api("page", {**request, "action": "preview"})
+                self.assertEqual(original, self.store.read(path)["content"])
+                saved = self.api("page", {**request, "action": "save", "idempotencyKey": "open-" + suffix})
+                self.assertEqual(preview["candidateSourceHash"], saved["sourceHash"])
+
+                lease = self.mcp_tool(server, "api_open_document", path=path)["data"]
+                for event in ("onCreateScript", "onBeforeWinCloseScript"):
+                    rejected = self.mcp_tool(server, "api_preview_document", leaseId=lease["leaseId"],
+                                             operations=[event_operation(event)])
+                    self.assertFalse(rejected["ok"], rejected)
+                    self.assertIn("without inheritance markers", rejected["error"]["message"])
+                preview = self.mcp_tool(server, "api_preview_document", leaseId=lease["leaseId"],
+                                        operations=[event_operation("onShowScript")])["data"]
+                self.assertEqual(lease["sourceHash"], self.store.read(path)["sourceHash"])
+                saved = self.mcp_tool(server, "api_write_document", leaseId=lease["leaseId"],
+                                      previewId=preview["previewId"], idempotencyKey="show-" + suffix)["data"]
+                reread = self.mcp_tool(server, "api_read_source", path=path)["data"]
+                self.assertEqual(preview["candidateHash"], saved["afterHash"])
+                self.assertEqual(preview["candidateHash"], reread["sourceHash"])
+                decode = json.loads if suffix == "json" else native_page.decode
+                setup = decode(reread["content"])["pageSetup"]
+                self.assertEqual(parent, setup["superPageEvents"])
+                self.assertEqual({**model["pageSetup"]["pageEvents"], "onOpenScript": "projectOpen();",
+                                  "onShowScript": "projectEvent();"}, setup["pageEvents"])
 
     def prepare_page_fixture(self):
         path = "systems/S1/pages/main/PG-EDIT/PG-EDIT.xml"

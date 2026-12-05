@@ -198,7 +198,7 @@ def candidate_for(workspace, current, payload):
         return set_value(current["content"], op["jsonPointer"], value)
     if inheritance is not None:
         from .index import inheritance as read_inheritance, _page_data
-        from common.page_projection import pointer_value
+        from common.page_projection import inherited_page_script
         from common.inheritance import project
 
         if (
@@ -251,7 +251,7 @@ def candidate_for(workspace, current, payload):
                 "API_INHERITANCE_REVIEW_REQUIRED", "物化继承代码前需要明确核对控制流"
             )
         data = _page_data(current["content"])
-        parent = pointer_value(data, projection["parentPointer"])
+        _, parent = inherited_page_script(data, pointer)
         text = operations[0].get("content")
         if not isinstance(text, str) or len(text) > 500000:
             raise ApiError("API_INPUT_INVALID", "继承代码超出文本范围")

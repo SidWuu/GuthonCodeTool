@@ -8,7 +8,9 @@ import re
 
 from common import page_design
 from common.inheritance import project as inheritance_projection
-from common.page_projection import _JsonValueLocator, pointer_value, json_pointer, insert_json_array_item
+from common.page_projection import (
+    _JsonValueLocator, inherited_page_script, insert_json_array_item, json_pointer, pointer_value,
+)
 
 
 def targets(data):
@@ -272,7 +274,13 @@ def apply(text, op):
             return delete_value(text, path)
         _script(op["content"])
         if path in spans:
-            _script(pointer_value(data, path))
+            old = pointer_value(data, path)
+            _, product = inherited_page_script(data, path)
+            projection = (inheritance_projection(old, product)
+                          if isinstance(old, str) and product is not None and not product.strip() else None)
+            if not (projection and projection["materializable"] and not projection["effective"].strip()
+                    and op["content"].strip()):
+                _script(old)
         return set_value(text, path, op["content"])
     pointer = op.get("collectionPointer")
     if pointer not in collections:
