@@ -8,6 +8,7 @@ import subprocess
 from unittest.mock import patch
 
 from common import gusen_hub, legacy_source
+from providers.source_helper import SourceHelperMcpServer
 from providers.svn import checkout, direct_edit
 from providers.svn.nexus import incremental
 from test_provider_regressions import WorkspaceCase
@@ -33,7 +34,12 @@ class DirectEditSvnTest(WorkspaceCase):
             Path("pages/SYS/LEGACY-PAGE.gss"): "/**\n * @pageId LEGACY-PAGE\n */\nreturn 1;\n",
             Path("procedures/DS/legacy/persist.gss"): "/**\n * @packageId legacy\n * @functionId persist\n */\nreturn 1;\n",
             self.relative: "return 'initial';\n",
-            Path("systems/SYS/pages/PG.json"): '{"pageId":"PG"}',
+            Path("systems/SYS/pages/PG.json"): json.dumps({"pageId": "PG", "pageSetup": {
+                "pageEvents": {name: "inherit();" for name in (
+                    "onOpenScript", "onShowScript", "onCreateScript", "onBeforeWinCloseScript")},
+                "superPageEvents": {"onShowScript": "", "onCreateScript": None,
+                                    "onBeforeWinCloseScript": "productEvent();"},
+            }}),
             Path("systems/SYS/pages/PG.inherit.gss"): "return 'parent';\n",
             Path("systems/SYS/pages/PG.gss"): "/**\n * @pageId PG-GSS\n */\nreturn 1;\n",
             Path("datasources/DS/procedures/pkg/save.gss"): "/**\n * @packageId pkg\n * @functionId save\n */\nreturn 1;\n",
@@ -65,6 +71,55 @@ class DirectEditSvnTest(WorkspaceCase):
             result = legacy_source.index_svn_workspace(conn, gusen_hub.load_config(), self.workspace)
         self.assertFalse(result.get("failures"), result)
         self.path = self.checkout / self.relative
+
+    def test_mcp_page_structure_initializes_empty_product_events(self):
+        path = self.checkout / "systems/SYS/pages/PG.json"
+        with legacy_source.index_connection(self.workspace, action="fixture", readonly=True) as conn:
+            namespace, = conn.execute("SELECT source_namespace FROM gusen_source_record WHERE provider='svn' "
+                                      "AND source_table='page' AND source_path=?",
+                                      (path.relative_to(self.checkout).as_posix(),)).fetchone()
+        identity = {"sourceNamespace": namespace, "sourceId": "PG"}
+        server = SourceHelperMcpServer(self.home, "fixture", enable_writes=True, enable_platform_tools=False)
+        server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                       "params": {"protocolVersion": "2025-06-18"}})
+        server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        def call(action, **arguments):
+            return server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                  "params": {"name": "svn_" + action,
+                                             "arguments": {"workspaceKey": self.workspace["workspaceKey"],
+                                                           **arguments}}})["result"]["structuredContent"]
+
+        before = path.read_bytes()
+        opened = call("open_page_structure_edit", **identity)["data"]
+        request = {"editToken": opened["editToken"]}
+        operations = [{"kind": "event", "ownerPointer": "/pageSetup", "eventType": "pageEvents",
+                       "eventName": name, "content": "projectEvent();"} for name in (
+                           "onOpenScript", "onShowScript", "onCreateScript", "onBeforeWinCloseScript")]
+        for op in operations[2:]:
+            rejected = call("preview_page_structure", **request, operations=[op])
+            self.assertFalse(rejected["ok"], rejected)
+            self.assertIn("without inheritance markers", rejected["error"]["message"])
+        for op in operations[:2]:
+            pointer = "/pageSetup/pageEvents/" + op["eventName"]
+            inherited = call("read_inherited_source", **identity, sourceType="page", jsonPointer=pointer)["data"]
+            self.assertEqual(("ACTIVE", ""), (inherited["inheritanceStatus"], inherited["effective"]["content"]))
+
+        request["operations"] = operations[:2]
+        preview = call("preview_page_structure", **request)["data"]
+        self.assertEqual(before, path.read_bytes())
+        saved = call("update_page_structure", **request, idempotencyKey="first-project-events")["data"]
+        self.assertTrue(saved["localVerificationComplete"], saved)
+        self.assertEqual(preview["candidateSourceHash"], saved["afterHash"])
+        for op in operations[:2]:
+            pointer = "/pageSetup/pageEvents/" + op["eventName"]
+            reread = call("read_inherited_source", **identity, sourceType="page", jsonPointer=pointer)["data"]
+            self.assertEqual(("INACTIVE", "projectEvent();", saved["afterHash"]),
+                             (reread["inheritanceStatus"], reread["projectOriginal"]["content"],
+                              reread["project"]["sourceHash"]))
+        setup = json.loads(before)["pageSetup"]
+        setup["pageEvents"].update(onOpenScript="projectEvent();", onShowScript="projectEvent();")
+        self.assertEqual(setup, json.loads(path.read_bytes())["pageSetup"])
 
     def test_registered_file_refresh_and_index_visibility_including_no_diff(self):
         initial = self.path.read_bytes()

@@ -57,6 +57,57 @@ class DatabaseCheckoutTest(WorkspaceCase):
     def changes(self):
         return self.tool("legacy-source", key=self.key, args=["review-workcopies"])["items"]
 
+    def test_mcp_initializes_empty_inherited_page_events_and_reads_back_saved_source(self):
+        prefix = "/pageSetup/pageEvents/"
+        events = {name: "inherit();" for name in ("onOpenScript", "onShowScript", "onCreateScript")}
+        parent = {"onShowScript": "", "onCreateScript": None}
+        model = {"pageId": "PG", "pageSetup": {"pageEvents": events, "superPageEvents": parent}}
+        self.sync(pages=[{**self.page, "source_content": json.dumps(model), "version_mac": "v1"}])
+        identity = {"workspaceKey": self.key, **self.identity("page")}
+        path = self.workspace["checkoutPath"] / identity["sourcePath"]
+        server = SourceHelperMcpServer(self.home, "fixture")
+        server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                       "params": {"protocolVersion": "2025-06-18"}})
+        server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        def call(action, **arguments):
+            return server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                  "params": {"name": "database_" + action,
+                                             "arguments": {**identity, **arguments}}})["result"]["structuredContent"]
+
+        initial = path.read_bytes()
+        unknown = {"pointer": prefix + "onCreateScript", "materializeInheritedEvent": True}
+        self.assertFalse(call("read_workcopy", **unknown)["ok"])
+        rejected = call("preview_workcopy", **unknown, sourceHash=hashlib.sha256(initial).hexdigest(),
+                        expectedProductHash=hashlib.sha256(b"").hexdigest(), content="projectEvent();")
+        self.assertFalse(rejected["ok"])
+        self.assertIn("不能安全展开", rejected["error"]["message"])
+        self.assertEqual(initial, path.read_bytes())
+
+        for event in ("onOpenScript", "onShowScript"):
+            with self.subTest(event=event):
+                locator = {"pointer": prefix + event}
+                args = {**locator, "materializeInheritedEvent": True}
+                original = path.read_bytes()
+                opened = call("read_workcopy", **args)["data"]
+                self.assertEqual(("inherit();", "", ""),
+                                 (opened["projectContent"], opened["productContent"], opened["content"]))
+                candidate = {**args, "sourceHash": opened["sourceHash"],
+                             "expectedProductHash": opened["productHash"], "content": "projectEvent();"}
+                stale = call("preview_workcopy", **{**candidate, "expectedProductHash": "0" * 64})
+                self.assertFalse(stale["ok"])
+                self.assertIn("产品来源校验失败", stale["error"]["message"])
+                preview = call("preview_workcopy", **candidate)["data"]
+                self.assertEqual(original, path.read_bytes())
+                saved = call("save_workcopy", **candidate, candidateSourceHash=preview["candidateSourceHash"])["data"]
+                reread = call("read_workcopy", **locator)["data"]
+                self.assertTrue(saved["matchesAfter"])
+                self.assertEqual(preview["candidateSourceHash"], saved["sourceHash"])
+                self.assertEqual(("projectEvent();", saved["sourceHash"]), (reread["content"], reread["sourceHash"]))
+        setup = json.loads(path.read_bytes())["pageSetup"]
+        self.assertEqual(parent, setup["superPageEvents"])
+        self.assertEqual("inherit();", setup["pageEvents"]["onCreateScript"])
+
     def configure_source_sync(self):
         document = config_store.read(self.home)
         document["datasource"]["datasource"]["fixture"] = {"type": "mysql"}
