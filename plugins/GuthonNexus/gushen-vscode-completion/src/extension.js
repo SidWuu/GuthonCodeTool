@@ -849,6 +849,7 @@ function activate(context) {
     }),
     vscode.commands.registerCommand('gushenCompletion.refreshDatabaseScm', databaseScmAction('refresh')),
     vscode.commands.registerCommand('gushenCompletion.showDatabaseScmDiff', databaseScmAction('diff')),
+    vscode.commands.registerCommand('gushenCompletion.openDatabaseChangeInNexus', databaseScmAction('open')),
     vscode.commands.registerCommand('gushenCompletion.showDatabaseRawPageDiff', async () => {
       try { return await loadLegacyProjects().showDatabaseRawPageDiff(); }
       catch (error) { return vscode.window.showErrorMessage(error.message); }
@@ -871,7 +872,7 @@ function activate(context) {
     vscode.commands.registerCommand('gushenCompletion.revertSvnChanges', reviewSvnChanges('revert')),
     vscode.commands.registerCommand('gushenCompletion.showSvnDiff', svnAction((service, workspace, sourcePath, remote) => service.diff(workspace, sourcePath, { remote }))),
     vscode.commands.registerCommand('gushenCompletion.openSvnConflictMerge', svnAction((service, workspace, sourcePath) => service.conflict(workspace, sourcePath))),
-    vscode.commands.registerCommand('gushenCompletion.openSvnChangeInNexus', svnAction((service, w, path, _remote, params) => service.openSvnChange(w,path,params))),
+    vscode.commands.registerCommand('gushenCompletion.openSvnChangeInNexus', svnAction((service, w, _path, _remote, params) => service.openSvnChange(w,params.get('path'),params))),
     vscode.commands.registerCommand('gushenCompletion.revertSingleSvnChange', reviewSvnFile('revert')),
     vscode.commands.registerCommand('gushenCompletion.saveSelectedSvnNexusChanges', reviewSvnFile('platform-save')),
     vscode.commands.registerCommand('gushenCompletion.markSvnConflictResolved', svnAction((service, w, path) => path && service.resolveConflict(w,path))),

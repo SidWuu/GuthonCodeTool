@@ -12,6 +12,7 @@ const {isWorkspaceKey}=require('../workspace-identity');
 const {workspaceKeyFrom}=require('./project-actions');
 const {filePath,identity:fromElement,isStructuredPage,sourceLabel,READONLY_SCHEME}=require('./source-ui');
 const {readInheritance}=require('../source/inheritance');
+const {sourceFilterScope}=require('./tree-filter');
 
 async function allPages(run,key,action,payload,listName) {
   let offset=0,generation,partial=false;const items=[];
@@ -297,8 +298,25 @@ function createApiNavigation({vscode,context,api,selectWorkspace,getWorkspaces,g
     if(action==='reveal')return vscode.commands.executeCommand('revealFileInOS',vscode.Uri.file(file.absolutePath));
     await vscode.env.clipboard.writeText(action==='absolute' ? file.absolutePath : file.sourcePath);
   }
+  async function filterSourceTree(value,scoped=false) {
+    const node=value?.svnNode || value;
+    const scope=scoped ? sourceFilterScope(node) : undefined;
+    if(scoped && !scope)throw new Error('请选择要筛选的源码分组');
+    const key=typeof node==='string' ? node : node?.key || node?.workspaceKey || node?.workspace?.workspaceKey || '';
+    const workspace=await selectWorkspace(key);
+    if(!workspace)return;
+    const text=await vscode.window.showInputBox({
+      title:scope ? `过滤源码树 · ${scope.label}` : '过滤当前源码树',
+      prompt:'按名称、编码或相对路径过滤；留空清除，不改变拉取或上传范围',
+      value:ui.filters.get(workspace.workspaceKey)?.text || '',
+    });
+    if(text===undefined)return;
+    ui.setFilter(workspace.workspaceKey,text,scope);
+    if(scope && text.trim() && ui.treeView?.selection?.[0]===value)await ui.treeView.setExpanded?.(true);
+  }
   const commands={
-    filterApiSources:async value=>{const workspace=await selectWorkspace(typeof value==='string'?value:value?.key || '');if(!workspace)return;const text=await vscode.window.showInputBox({title:'过滤当前源码树',prompt:'按名称、编码或相对路径过滤；留空清除，不改变拉取或上传范围',value:ui.filters.get(workspace.workspaceKey)||''});if(text!==undefined)ui.setFilter(workspace.workspaceKey,text);},
+    filterApiSources:value=>filterSourceTree(value),
+    filterSourceNode:value=>filterSourceTree(value,true),
     clearApiSourceFilter:async value=>{const workspace=await selectWorkspace(typeof value==='string'?value:value?.key || '');if(workspace)ui.setFilter(workspace.workspaceKey,'');},
     copyApiAbsolutePath:value=>fileAction(value,'absolute'),copyApiRelativePath:value=>fileAction(value,'relative'),revealApiFileInOS:value=>fileAction(value,'reveal'),
     searchWorkspace:search,searchCurrentApiWorkspace:()=>search(),quickOpenApiSource:search,
@@ -403,7 +421,7 @@ function createApiNavigation({vscode,context,api,selectWorkspace,getWorkspaces,g
     vscode.commands.registerCommand('gushenCompletion.generateMcpConfiguration',value=>
       require('./mcp-configuration').generateConfiguration({vscode,getTool,selectWorkspace,workspaceKey:workspaceKeyFrom(value)})
         .catch(error=>vscode.window.showErrorMessage(error.message))),
-    ...['filterApiSources','clearApiSourceFilter','copyApiAbsolutePath','copyApiRelativePath','revealApiFileInOS'].map(name=>vscode.commands.registerCommand(`gushenCompletion.${name}`,execute(name))),
+    ...['filterApiSources','filterSourceNode','clearApiSourceFilter','copyApiAbsolutePath','copyApiRelativePath','revealApiFileInOS'].map(name=>vscode.commands.registerCommand(`gushenCompletion.${name}`,execute(name))),
     vscode.commands.registerCommand('gushenCompletion.searchWorkspace',execute('searchWorkspace')),
     vscode.commands.registerCommand('gushenCompletion.searchCurrentApiWorkspace',execute('searchCurrentApiWorkspace')),
     vscode.commands.registerCommand('gushenCompletion.quickOpenApiSource',execute('quickOpenApiSource')),

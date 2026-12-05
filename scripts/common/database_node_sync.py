@@ -41,28 +41,30 @@ def _sync_sources(workspace,config,kind,groups,record_id,datasource_name,datasou
         match_folder = folder.resolve()
         if not match_folder.is_relative_to(root.resolve()) or (groups and not match_folder.is_dir()):
             raise ValueError("当前目录不属于工作区 readonly")
-        progress(f"读取 DATABASE {kind} 节点")
-        with hub.db_connect(datasource) as remote, hub.source_transaction(conn,workspace):
-            scope = hub.resolve_system_scope(remote,config,datasource_name,workspace)
-            scoped_ids = scope.get(f"{field}s", [])
-            if not scoped_ids:
-                raise ValueError("当前工作区没有可用的同步范围")
-            prefix = exact["groups"][0] if exact and exact["groups"] else groups[0] if groups else ""
-            names = scope.get("system_name_by_id" if kind=="page" else "system_name_by_data_source_id", {})
-            ids = [key for key in scoped_ids if not prefix or hub.path_part(names.get(key) or key)==prefix]
-            if not ids:
-                raise ValueError("源码目录与已授权子系统或数据源不一致")
-            with remote.cursor() as cursor:
-                if exact:
-                    sql,params = hub.single_source_sql(tables,kind,exact,rules)
-                else:
-                    builder = hub.page_sql if kind=="page" else hub.proc_sql
-                    sql,bindings = hub._scoped_sql(builder(tables,rules),{f"{field}s":ids},
-                                                   "system" if kind=="page" else "data_source",tables)
-                    params = ["1970-01-01 00:00:00"]*2 + bindings
-                cursor.execute(sql,params)
-                rows = cursor.fetchall()
-            model_paths = hub.load_model_paths(remote,tables) if kind=="page" else {}
+        with hub.source_transaction(conn, workspace):
+            progress(f"读取 DATABASE {kind} 节点")
+            with hub.db_connect(datasource) as remote:
+                scope = hub.resolve_system_scope(remote, config, datasource_name, workspace)
+                scoped_ids = scope.get(f"{field}s", [])
+                if not scoped_ids:
+                    raise ValueError("当前工作区没有可用的同步范围")
+                prefix = exact["groups"][0] if exact and exact["groups"] else groups[0] if groups else ""
+                names = scope.get("system_name_by_id" if kind == "page" else "system_name_by_data_source_id", {})
+                ids = [key for key in scoped_ids if not prefix or hub.path_part(names.get(key) or key) == prefix]
+                if not ids:
+                    raise ValueError("源码目录与已授权子系统或数据源不一致")
+                with remote.cursor() as cursor:
+                    if exact:
+                        sql, params = hub.single_source_sql(tables, kind, exact, rules)
+                    else:
+                        builder = hub.page_sql if kind == "page" else hub.proc_sql
+                        sql, bindings = hub._scoped_sql(builder(tables, rules), {f"{field}s": ids},
+                                                        "system" if kind == "page" else "data_source", tables)
+                        params = ["1970-01-01 00:00:00"] * 2 + bindings
+                    cursor.execute(sql, params)
+                    rows = cursor.fetchall()
+                model_paths = hub.load_model_paths(remote, tables) if kind == "page" else {}
+            progress(f"主库读取完成，连接已关闭 · 开始本地写盘和建立索引 · {len(rows)} 项")
             matched = changed = 0
             for row in rows:
                 if str(row.get(field) or "") not in ids or not hub._included(workspace["config"],row):

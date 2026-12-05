@@ -67,6 +67,35 @@ test('the project source and SCM conflict commands resolve the same workspace fi
   assert.equal(handler.mock.callCount(),2);
   assert.deepEqual(f.errors,[]);
 });
+test('API SCM opens the exact PAGE editor even when a module filter hid that source',async t=>{
+    const f=fixture(t),key='projects.demo';
+    t.after(()=>f.api.dispose());
+    const ui=f.api.sourceTree;
+    const sourcePath='systems/S/pages/PG/PG.xml';
+    const actions=[];
+    f.vscode.TreeItem=class {constructor(label){this.label=label;}};
+    f.vscode.TreeItemCollapsibleState={Collapsed:1,None:0};
+    f.vscode.commands.executeCommand=async(command,value)=>{
+        if(command!=='setContext')actions.push([command,value]);
+    };
+    ui.treeView={reveal:async item=>actions.push(['reveal',item.object.path])};
+    t.mock.method(ui,'run',async(workspace,action)=>{
+        assert.equal(workspace,key);
+        assert.equal(action,'catalog');
+        return {objects:[{path:sourcePath,sourceType:'page',pageSource:'batch-export',name:'示例表单'}]};
+    });
+    ui.syncWorkspaces([{workspaceKey:key}]);
+    ui.setSelectedWorkspace(key);
+    ui.setFilter(key,'other',{path:['category:procedures'],label:'过程函数'});
+    const row={resourceUri:{scheme:'guthon-api-change',authority:key,path:'/示例表单.xml',
+        query:new URLSearchParams({workspaceKey:key,path:sourcePath}).toString()}};
+    await f.handlers.get('gushenCompletion.openApiChangeInNexus')(row);
+    assert.deepEqual(actions,[['reveal',sourcePath],['gushenCompletion.openApiPageEditor',{
+        workspaceKey:key,path:sourcePath,lineNumber:undefined,pendingNative:true,sourceName:'示例表单',
+    }]]);
+    assert.equal(ui.filters.has(key),false);
+    assert.deepEqual(f.errors,[]);
+});
 test('cancelled API address prompt does not change configuration',async t=>{
   const f=fixture(t);f.vscode.window.showInputBox=async()=>undefined;
   await f.handlers.get('gushenCompletion.configureApiSource')('projects.demo');
@@ -317,8 +346,8 @@ test('manifest exposes API source navigation, PAGE management and SCM actions',(
   const commandsForGroup=(menu,group)=>menu.filter(item=>item.group.startsWith('inline')
     && (!item.when.includes('scmResourceGroup == ') || item.when.includes('scmResourceGroup == '+group)))
     .map(item=>item.command.split('.').at(-1));
-  assert.deepEqual(commandsForGroup(apiActions,'staged'),['openApiOriginalSource','unstageApiSource']);
-  assert.deepEqual(commandsForGroup(apiActions,'changes'),['openApiOriginalSource','revertApiSource','stageApiScmChanges']);
+  assert.deepEqual(commandsForGroup(apiActions,'staged'),['openApiOriginalSource','unstageApiSource','openApiChangeInNexus']);
+  assert.deepEqual(commandsForGroup(apiActions,'changes'),['openApiOriginalSource','revertApiSource','stageApiScmChanges','openApiChangeInNexus']);
   for(const command of ['stageApiScmChanges','unstageApiSource']) {
     assert.ok(apiActions.some(item=>item.command===`gushenCompletion.${command}` && item.group==='modification@1'));
   }

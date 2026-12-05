@@ -71,7 +71,8 @@ test('late catalog children cannot render after switching to another project or 
 
 test('source filters stay with the project when switching',()=>{
   const {ui}=fixture(async()=>({files:[]}));ui.treeView={};
-  ui.filters.set('ws_A','采购');ui.setSelectedWorkspace('ws_A');assert.match(ui.treeView.message,/采购/);
+  ui.setSelectedWorkspace('ws_A');ui.setFilter('ws_A','采购',{path:['pages','trade'],label:'页面 / 贸易系统'});
+  assert.match(ui.treeView.message,/页面 \/ 贸易系统：采购/);
   ui.setSelectedWorkspace('ws_B');assert.equal(ui.treeView.message,undefined);
-  ui.setSelectedWorkspace('ws_A');assert.match(ui.treeView.message,/采购/);ui.dispose();
+  ui.setSelectedWorkspace('ws_A');assert.match(ui.treeView.message,/页面 \/ 贸易系统：采购/);ui.dispose();
 });

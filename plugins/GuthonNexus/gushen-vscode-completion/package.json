@@ -2,7 +2,7 @@
   "name": "guthon-nexus-vscode",
   "displayName": "Guthon Nexus",
   "description": "Guthon API workspace, source management, database diagnostics, completions, hover documentation, and source navigation.",
-  "version": "2.9.16",
+  "version": "2.9.17",
   "publisher": "gushen-local",
   "icon": "resources/icon.png",
   "private": true,
@@ -139,7 +139,7 @@
       }
     },
     "commands": [
-      {"command":"gushenCompletion.openSvnChangeInNexus","title":"打开 SVN 源码变更","icon":"$(go-to-file)","category":"Guthon Nexus"},
+      {"command":"gushenCompletion.openSvnChangeInNexus","title":"在项目源码中编辑","icon":"$(edit)","category":"Guthon Nexus"},
       {"command":"gushenCompletion.revertSingleSvnChange","title":"审阅并撤回当前 SVN 文件","icon":"$(discard)","category":"Guthon Nexus"},
       {"command":"gushenCompletion.saveSelectedSvnNexusChanges","title":"审阅并提交当前 SVN 文件","icon":"$(check)","category":"Guthon Nexus"},
       {"command":"gushenCompletion.markSvnConflictResolved","title":"标记 SVN 冲突为已解决","icon":"$(check)","category":"Guthon Nexus"},
@@ -242,6 +242,8 @@
       {"command":"gushenCompletion.refreshApiSourceView","title":"Guthon Nexus: 刷新指定 API 项目源码"},
       {"command":"gushenCompletion.refreshApiScm","title":"Guthon Nexus: 更新源码状态","shortTitle":"更新","icon":"$(refresh)"},
       {"command":"gushenCompletion.openApiScmGroupSources","title":"Guthon Nexus: 打开本组全部原始源码","shortTitle":"打开全部原文件","icon":"$(go-to-file)"},
+      {"command":"gushenCompletion.openApiChangeInNexus","title":"在项目源码中编辑","icon":"$(edit)","category":"Guthon Nexus"},
+      {"command":"gushenCompletion.openDatabaseChangeInNexus","title":"在项目源码中编辑","icon":"$(edit)","category":"Guthon Nexus"},
       {"command":"gushenCompletion.stageApiScmChanges","title":"Guthon Nexus: 暂存 API 源码","shortTitle":"暂存","icon":"$(add)"},
       {"command":"gushenCompletion.stageAllApiScmChanges","title":"Guthon Nexus: 暂存全部 API 本地变更","shortTitle":"全部暂存","icon":"$(add)"},
       {"command":"gushenCompletion.unstageApiSource","title":"Guthon Nexus: 取消暂存 API 源码","shortTitle":"取消暂存","icon":"$(remove)"},
@@ -311,6 +313,7 @@
         "title": "Guthon Nexus: 过滤源码树",
         "icon": "$(filter)"
       },
+      {"command":"gushenCompletion.filterSourceNode","title":"Guthon Nexus: 筛选此节点源码"},
       {
         "command": "gushenCompletion.clearApiSourceFilter",
         "title": "Guthon Nexus: 清除源码树过滤",
@@ -370,6 +373,10 @@
     ],
     "menus": {
       "commandPalette": [
+        {"command":"gushenCompletion.openApiChangeInNexus","when":"false"},
+        {"command":"gushenCompletion.openDatabaseChangeInNexus","when":"false"},
+        {"command":"gushenCompletion.openSvnChangeInNexus","when":"false"},
+        {"command":"gushenCompletion.filterSourceNode","when":"false"},
         {"command":"gushenCompletion.openApiScmGroupSources","when":"false"},
         {"command":"gushenCompletion.stageApiScmChanges","when":"false"},
         {"command":"gushenCompletion.unstageApiSource","when":"false"},
@@ -470,6 +477,7 @@
         {"command":"gushenCompletion.exportAiContext","when":"view == gushenCompletion.sourceView && viewItem =~ /^guthonApi\\.(source|system-script|table|view)(\\.conflict)?$/","group":"navigation@10"},
         {"command":"gushenCompletion.refreshApiObject","when":"view == gushenCompletion.sourceView && viewItem =~ /^guthonApi[.](directory|procedurePackage|procedureScope|category[.](pages|procedures|tables|views|system-script|bill-type|dropdown|skills|module-parameters))$/","group":"navigation@11"},
         {"command":"gushenCompletion.syncLegacySourceNode","when":"view == gushenCompletion.sourceView && viewItem =~ /^guthon(Svn|Database)Container$/","group":"navigation@11"},
+        {"command":"gushenCompletion.filterSourceNode","when":"view == gushenCompletion.sourceView && viewItem =~ /^guthon(Api[.](directory|procedurePackage|procedureScope|category[.][a-z-]+)|(Svn|Database)Container|LegacySourceCategory)$/","group":"navigation@12"},
         {"command":"gushenCompletion.exportSchema","when":"view == gushenCompletion.sourceView && viewItem == guthonApi.category.tables","group":"exports@1"},
         {"command":"gushenCompletion.exportSchema","when":"view == gushenCompletion.sourceView && viewItem =~ /^guthonApi\\.table(\\.conflict)?$/","group":"exports@1"},
         {"command":"gushenCompletion.exportViews","when":"view == gushenCompletion.sourceView && viewItem == guthonApi.category.views","group":"exports@1"},
@@ -536,6 +544,7 @@
         {"command":"gushenCompletion.revertDatabaseScm","when":"scmProvider =~ /^guthon-database-/ && scmResourceGroup == database-changes","group":"inline@2"},
         {"command":"gushenCompletion.stageDatabaseScm","when":"scmProvider =~ /^guthon-database-/ && scmResourceGroup == database-changes && scmResourceState =~ /[.]stageable$/","group":"inline@3"},
         {"command":"gushenCompletion.unstageDatabaseScm","when":"scmProvider =~ /^guthon-database-/ && scmResourceGroup == database-staged","group":"inline@2"},
+        {"command":"gushenCompletion.openDatabaseChangeInNexus","when":"scmProvider =~ /^guthon-database-/ && scmResourceGroup =~ /^database-(changes|staged)$/","group":"inline@4"},
         {"command":"gushenCompletion.restageDatabaseScm","when":"scmProvider =~ /^guthon-database-/ && scmResourceGroup == database-staged && scmResourceState =~ /[.]stageable[.]outdated$/","group":"modification@1"},
         {"command":"gushenCompletion.updateAllSvnChanges","when":"scmProvider =~ /^guthon-svn-/ && scmResourceState == guthonSvn.LOCKED","group":"inline@1"},
         {"command":"gushenCompletion.openSvnChangeInNexus","when":"scmProvider =~ /^guthon-svn-/ && scmResourceState =~ /^guthonSvn\\.(LOCAL_MODIFIED|EXTERNAL_MODIFIED)\\.nexus(\\.selectable)?$/","group":"inline@1"},
@@ -551,6 +560,7 @@
         {"command":"gushenCompletion.unstageApiSource","when":"scmProvider =~ /^guthon-api-/ && scmResourceGroup == staged","group":"inline@2"},
         {"command":"gushenCompletion.revertApiSource","when":"scmProvider =~ /^guthon-api-/ && scmResourceGroup == changes && scmResourceState =~ /^guthonApi[.]change([.]stageable)?$/","group":"inline@2"},
         {"command":"gushenCompletion.stageApiScmChanges","when":"scmProvider =~ /^guthon-api-/ && scmResourceGroup == changes && scmResourceState == guthonApi.change.stageable","group":"inline@3"},
+        {"command":"gushenCompletion.openApiChangeInNexus","when":"scmProvider =~ /^guthon-api-/ && scmResourceState =~ /^guthonApi[.](change([.]stageable)?|conflict)$/","group":"inline@4"},
         {"command":"gushenCompletion.openApiOriginalSource","when":"scmProvider =~ /^guthon-api-/ && scmResourceState != guthonApi.unavailable","group":"navigation@1"},
         {"command":"gushenCompletion.openApiSource","when":"scmProvider =~ /^guthon-api-/ && scmResourceState =~ /^guthonApi[.]change([.]stageable)?$/","group":"navigation@2"},
         {"command":"gushenCompletion.showApiDiff","when":"scmProvider =~ /^guthon-api-/","group":"navigation@3"},

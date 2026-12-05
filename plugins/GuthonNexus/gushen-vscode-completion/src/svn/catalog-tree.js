@@ -25,6 +25,7 @@ function groupCatalog(objects, navigationGroups, byName) {
     .map(category => ({
       kind: 'category',
       category,
+      branchKey: category,
       label: MODULE_STYLES[category].label,
       count: grouped.get(category).length,
       children: buildSourceTree(grouped.get(category), category, navigationGroups, byName),
@@ -99,7 +100,7 @@ function buildSourceTree(objects, category, navigationGroups, byName) {
       if (!directory) {
         directory = {
           kind: 'directory', label: depth===0 && ['procedure','table','view'].includes(object.sourceType)?datasourceTreeName(segment):segment,
-          code, datasourceOrderId: depth===0 && !byName ? sourceGroupDatasourceId(navigationGroups,category,code,segment) : undefined,
+          code, branchKey:key, datasourceOrderId: depth===0 && !byName ? sourceGroupDatasourceId(navigationGroups,category,code,segment) : undefined,
           children: [], directories: new Map(), sortOrder: undefined,
         };
         parent.directories.set(key, directory);
@@ -428,7 +429,7 @@ class SvnCatalogTreeProvider {
           const id=fragment.dataSourceId;
           if(element.category==='bill-type' && id) {
             if(!groups.has(id)) {
-              const group={kind:'directory',label:element.datasourceNames.get(id) || id,code:id,icon:'folder',
+              const group={kind:'directory',label:element.datasourceNames.get(id) || id,code:id,branchKey:id,icon:'folder',
                 workspaceKey:element.workspaceKey,parent:element,children:[]};
               groups.set(id,group);children.push(group);
             }

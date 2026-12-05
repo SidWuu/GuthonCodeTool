@@ -113,7 +113,7 @@ function buildCatalogTree(key, workspace, objects, project={}, options={}) {
   const labels=Object.fromEntries(Object.entries(MODULE_STYLES).filter(([category])=>category!=='public')
     .map(([category,style])=>[category,style.label]));
   root.childIndex=new Map();for(const [type,label] of Object.entries(labels)) {
-    const child={label,key,children:[],category:type,icon:MODULE_STYLES[type].icon,sourcePrefixes:new Set(),parent:workspace};root.children.push(child);root.childIndex.set('category:'+type,child);
+    const child={label,key,branchKey:'category:'+type,children:[],category:type,icon:MODULE_STYLES[type].icon,sourcePrefixes:new Set(),parent:workspace};root.children.push(child);root.childIndex.set(child.branchKey,child);
   }
   for(const [type,kind,entries,id] of [['pages','systems',systems,'systemId'],['system-script','systems',systems,'systemId'],['procedures','datasources',dataSources,'dataSourceId'],['tables','datasources',dataSources,'dataSourceId'],['views','datasources',dataSources,'dataSourceId']]) {
     const category=root.childIndex.get('category:'+type);
@@ -123,7 +123,7 @@ function buildCatalogTree(key, workspace, objects, project={}, options={}) {
     let parent=root;
     for(const dir of dirs) {
       parent.childIndex ||= new Map();let child=parent.childIndex.get(dir.key);
-      if(!child) {child={label:dir.label,key,children:[],icon:dir.icon,sourcePrefix:dir.sourcePrefix,description:dir.description,category:dir.category,dataSourceId:dir.dataSourceId,systemId:dir.systemId,order:dir.order,sortKey:dir.sortKey,parent:parent===root?workspace:parent};parent.children.push(child);parent.childIndex.set(dir.key,child);}
+      if(!child) {child={label:dir.label,key,branchKey:dir.key,children:[],icon:dir.icon,sourcePrefix:dir.sourcePrefix,description:dir.description,category:dir.category,dataSourceId:dir.dataSourceId,systemId:dir.systemId,order:dir.order,sortKey:dir.sortKey,parent:parent===root?workspace:parent};parent.children.push(child);parent.childIndex.set(dir.key,child);}
       child.sourcePrefixes ||= new Set();if(dir.affectedPrefix)child.sourcePrefixes.add(dir.affectedPrefix);
       child.refreshPrefixes ||= new Set();if(dir.refreshPrefix)child.refreshPrefixes.add(dir.refreshPrefix);
       parent=child;
@@ -300,9 +300,7 @@ class ApiSourceUI {
     for(const current of this.scmGenerations.keys()) this.scmGenerations.set(current,this.scmGenerations.get(current)+1);
     this.rootItems=null;this.treeVersion++;
     void this.vscode.commands?.executeCommand?.('setContext','gushenCompletion.hasUnknownUpload',false);
-    const query=this.filters.get(this.legacyWorkspace?.workspaceKey || key) || '';
-    if(this.treeView)this.treeView.message=query?`过滤：${query}（仅影响显示）`:undefined;
-    void this.vscode.commands?.executeCommand?.('setContext','gushenCompletion.hasSourceFilter',!!query);
+    this.updateFilterPresentation(this.legacyWorkspace?.workspaceKey || key);
     this.refresh();
   }
   setProjectPresentation(workspace,diagnostic,legacy) {
@@ -314,11 +312,7 @@ class ApiSourceUI {
       ?`此版本尚未接入 ${workspace.sourceMode.toUpperCase()} 源码浏览，请使用原有入口。`:undefined;
     const message=label?{kind:'message',label,key:workspace?.workspaceKey || diagnostic?.workspaceKey || '',command:'gushenCompletion.openProjectConfiguration'}:undefined;
     const changed=previousLegacy!==this.legacyWorkspace || JSON.stringify(message)!==JSON.stringify(this.projectMessage);
-    if(previousLegacy?.workspaceKey!==this.legacyWorkspace?.workspaceKey) {
-      const query=this.filters.get(workspace?.workspaceKey) || '';
-      if(this.treeView)this.treeView.message=query?`过滤：${query}（仅影响显示）`:undefined;
-      void this.vscode.commands?.executeCommand?.('setContext','gushenCompletion.hasSourceFilter',!!query);
-    }
+    if(previousLegacy?.workspaceKey!==this.legacyWorkspace?.workspaceKey) this.updateFilterPresentation(workspace?.workspaceKey);
     this.projectMessage=message;
     if(this.treeView) {
       this.treeView.title=workspace?`项目源码 · ${workspace.name || workspace.displayName}`:'项目源码';
@@ -386,25 +380,36 @@ class ApiSourceUI {
     if(item.object) tree.command={command:isPage || pendingPage ? 'gushenCompletion.openApiPageEditor' : item.object.sourceType==='module-parameter'?'gushenCompletion.editModuleParameter':'gushenCompletion.openApiSource',title:isPage || pendingPage ? '编辑页面' : '打开源码',arguments:[{workspaceKey:item.key,path:item.object.path,lineNumber:item.object.lineNumber,...(pendingPage?{pendingNative:true}:{}),...(item.object.sourceType==='module-parameter' && item.object.referenceFields?.snapshotPath ? {moduleParameter:item.object.referenceFields}:{}),...((isPage || pendingPage) && item.object.name ? {sourceName:item.object.name} : {})}]};
     return tree;
   }
-  setFilter(key,text) {
-    if(text.trim())this.filters.set(key,text.trim());else this.filters.delete(key);
-    if(this.treeView)this.treeView.message=text.trim() ? `过滤：${text.trim()}（仅影响显示）` : undefined;
-    void this.vscode.commands?.executeCommand?.('setContext','gushenCompletion.hasSourceFilter',this.filters.size>0);
-    this.refresh();
+  updateFilterPresentation(key) {
+    const filter=this.filters.get(key);
+    if(this.treeView) this.treeView.message=filter
+      ? `过滤${filter.scope ? ` · ${filter.scope.label}` : ''}：${filter.text}（仅影响显示）` : undefined;
+    void this.vscode.commands?.executeCommand?.('setContext','gushenCompletion.hasSourceFilter',!!filter);
+  }
+  setFilter(key,text,scope) {
+    const query=text.trim();
+    if(query)this.filters.set(key,{text:query,scope});else this.filters.delete(key);
+    const current=this.legacyWorkspace?.workspaceKey || this.selectedWorkspaceKey;
+    if(current===undefined || current===key) {
+      this.updateFilterPresentation(key);
+      this.refresh();
+    }
   }
   async getChildren(item) {
     const version=this.selectionVersion,message=this.projectMessage,legacy=this.legacyWorkspace;
-    const filter=this.filters.get(legacy?.workspaceKey) || '';
-    const values=legacy?await this.legacyProvider.children(legacy,item,filter):await this.unfilteredChildren(item);
+    const values=legacy?await this.legacyProvider.children(legacy,item,this.filters.get(legacy.workspaceKey)):await this.unfilteredChildren(item);
     if(version!==this.selectionVersion || message!==this.projectMessage || legacy!==this.legacyWorkspace)return [];
     if(legacy)return values;
-    if(!item && this.workspaceRoots().length>1)return values;
-    return filterChildren(values,this.filters.get(item?.key || values[0]?.key) || '',item);
+    const roots=item ? undefined : this.workspaceRoots();
+    if(roots?.length>1)return values;
+    const parent=item || roots?.[0];
+    const filter=this.filters.get(parent?.key || values[0]?.key);
+    return filterChildren(values,filter?.text,parent,filter?.scope);
   }
   async unfilteredChildren(item) {
     if(this.projectMessage)return item?[]:[this.projectMessage];
     if(item?.key && this.selectedWorkspaceKey!==undefined && item.key!==this.selectedWorkspaceKey) return [];
-    if (!item) {const roots=this.workspaceRoots();return roots.length===1 ? this.getChildren(roots[0]) : roots;}
+    if (!item) {const roots=this.workspaceRoots();return roots.length===1 ? this.unfilteredChildren(roots[0]) : roots;}
     if (item.workspace) {
       if(this.treeCache.has(item.key)) return this.treeCache.get(item.key);
       const epoch=this.treeEpoch.get(item.key)||0,existing=this.treeLoads.get(item.key);
@@ -436,7 +441,7 @@ class ApiSourceUI {
         if((this.treeEpoch.get(item.key)||0)===epoch) return undefined;
         const roots=this.workspaceRoots();
         const current=roots.find(root=>root.key===item.key);
-        return current ? this.getChildren(current) : [];
+        return current ? this.unfilteredChildren(current) : [];
       };
       const objects=[];let offset=0,generation,partial=0,project;
       for(;;) {
@@ -487,13 +492,47 @@ class ApiSourceUI {
       }
       return root.children;
   }
-  getParent(item) {if(item.svnNode?.parent && item.kind==="legacy-svn")return {kind:"legacy-svn",svnNode:item.svnNode.parent};return item.parent?.workspace && this.workspaceRoots().length===1 ? undefined : item.parent;}
-  async revealSource(key,sourcePath) {
+  getParent(item) {
+    if(item.kind==='legacy-svn') {
+      const parent=item.svnNode.parent;
+      return parent && parent.kind!=='workspace' ? {kind:'legacy-svn',svnNode:parent} : undefined;
+    }
+    return item.parent?.workspace===true && this.workspaceRoots().length===1 ? undefined : item.parent;
+  }
+  async revealSource(key,sourcePath,{edit=false}={}) {
     if(!this.treeView) throw new Error('源码视图不可用');
     const workspace=this.workspaceRoots().find(item=>item.key===key);if(!workspace) throw new Error('当前项目未显示在源码树');
-    const visit=items=>{for(const item of items) {if(item.object?.path===sourcePath)return item;if(Array.isArray(item.children)){const found=visit(item.children);if(found)return found;}}};
-    const found=visit(await this.getChildren(workspace));if(!found) throw new Error(this.filters.has(key) ? '源码被当前过滤条件隐藏，请先清除过滤再定位' : '源码不在当前索引目录，请先重建索引');
+    const filter=this.filters.get(key);
+    const visit=(items,activeFilter)=>{
+      for(const item of items) {
+        if(item.object?.path===sourcePath)return item;
+        if(Array.isArray(item.children)) {
+          const found=visit(filterChildren(item.children,activeFilter?.text,item,activeFilter?.scope),activeFilter);
+          if(found)return found;
+        }
+      }
+    };
+    const found=visit(await this.getChildren(workspace),filter)
+      || (edit && filter ? visit(await this.unfilteredChildren(workspace)) : undefined);
+    if(!found) throw new Error(filter && !edit ? '源码被当前过滤条件隐藏，请先清除过滤再定位' : '源码不在当前索引目录，请先重建索引');
+    if(edit)return this.openSourceNode(key,found);
     await this.treeView.reveal(found,{select:true,focus:true,expand:true});
+  }
+  async openSourceNode(key,item,openFallback) {
+    if(!this.treeView)throw new Error('源码视图不可用');
+    const legacy=this.legacyWorkspace,version=this.selectionVersion,scope=this.scopeGeneration;
+    const selected=legacy?.workspaceKey ?? this.selectedWorkspaceKey;
+    if(this.projectMessage || selected!==undefined && selected!==key)throw new Error('当前项目已切换，请重新选择源码');
+    const command=this.getTreeItem(item).command;
+    if(!command && !openFallback)throw new Error('该源码节点没有打开入口');
+    const node=item.svnNode || item;
+    const filter=this.filters.get(key);
+    if(filter && !filterChildren([node],filter.text,node.parent,filter.scope).length)this.setFilter(key,'');
+    await this.treeView.reveal(item,{select:true,focus:true});
+    if(this.selectionVersion!==version || this.legacyWorkspace!==legacy || this.scopeGeneration!==scope || this.projectMessage)
+      throw new Error('当前项目已切换，请重新选择源码');
+    if(command)return this.vscode.commands.executeCommand(command.command,...(command.arguments || []));
+    return openFallback();
   }
   setIndexResult(key,index) {
     const previous=this.indexDiagnostics.get(key);

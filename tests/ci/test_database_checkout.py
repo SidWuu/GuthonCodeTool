@@ -5,9 +5,9 @@ import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
-from common import database_checkout, database_workcopy_edit, gusen_hub, legacy_source, legacy_source_read
+from common import config_store, database_checkout, database_workcopy_edit, gusen_hub, legacy_source, legacy_source_read
 from common.database_node_sync import sync_verified_source
 from common.database_source_publish import source_identity
 from common.database_sync_receipts import file_stamp, file_version
@@ -56,6 +56,13 @@ class DatabaseCheckoutTest(WorkspaceCase):
 
     def changes(self):
         return self.tool("legacy-source", key=self.key, args=["review-workcopies"])["items"]
+
+    def configure_source_sync(self):
+        document = config_store.read(self.home)
+        document["datasource"]["datasource"]["fixture"] = {"type": "mysql"}
+        document["workspaces"][self.key].update(self.layer_config, systems={"include": {"mappings": {"fixture": "SYS"}}})
+        document["sync"]["lookback_minutes"] = 10
+        config_store.write(self.home, document)
 
     def record_page_readback(self, submitted, actual, paths):
         row, = self.conn.execute("SELECT * FROM gusen_source_record WHERE source_table='page'").fetchall()
@@ -111,6 +118,67 @@ class DatabaseCheckoutTest(WorkspaceCase):
         self.local("revert-confirm", identity, reviewId=revert["reviewId"])
         self.assertEqual("conflict();\ntwo();\nremote();\n", path.read_text(encoding="utf-8"))
         self.assertEqual([], self.changes())
+
+    def test_sync_closes_source_before_indexing_and_keeps_the_read_started_watermark(self):
+        self.configure_source_sync()
+        page = {**self.page, "source_content": json.dumps({"pageId": "PG", "pageType": 1}), "version_mac": "v1"}
+        procedure = {**self.procedure, "source_content": "#return(1)", "version_mac": "v1"}
+        session = MagicMock()
+        cursor = session.__enter__.return_value.cursor.return_value.__enter__.return_value
+        cursor.fetchall.side_effect = [[page], [procedure], [page]]
+        started = "2026-12-05T01:00:00+00:00"
+        watermark_sql = "SELECT state_value FROM gusen_sync_state WHERE state_key='last_success_time'"
+        upsert_source = legacy_source.upsert_source
+
+        def write_and_index(*args, **kwargs):
+            session.__exit__.assert_called_once_with(None, None, None)
+            self.assertEqual(3, cursor.execute.call_count)
+            clock.return_value = "2026-12-05T01:30:00+00:00"
+            return upsert_source(*args, **kwargs)
+
+        with (patch.object(legacy_source, "db_connect", return_value=session),
+              patch.object(legacy_source, "resolve_system_scope", return_value=self.scope),
+              patch.object(legacy_source, "load_model_paths", return_value={}),
+              patch.object(legacy_source, "_now", return_value=started) as clock,
+              patch.object(legacy_source, "upsert_source", side_effect=write_and_index) as upsert):
+            self.tool("sync-source", key=self.key, json_output=False)
+            self.assertEqual(2, upsert.call_count)
+            self.assertEqual(started, self.conn.execute(watermark_sql).fetchone()[0])
+            page_path = self.workspace["checkoutPath"] / self.identity("page")["sourcePath"]
+            original = page_path.read_bytes()
+
+            cursor.reset_mock()
+            upsert.reset_mock()
+            cursor.fetchall.side_effect = [[{**page, "version_mac": "v2"}], [], ConnectionError("inventory connection lost")]
+            with self.assertRaisesRegex(ConnectionError, "inventory connection lost"):
+                self.tool("sync-source", key=self.key, json_output=False)
+            self.assertEqual(("2026-12-05 00:50:00", "2026-12-05 00:50:00"), cursor.execute.call_args_list[0].args[1][:2])
+            upsert.assert_not_called()
+            self.assertEqual(original, page_path.read_bytes())
+            self.assertEqual("v1", self.conn.execute("SELECT version_mac FROM gusen_source_record WHERE source_id='PG'").fetchone()[0])
+            self.assertEqual(started, self.conn.execute(watermark_sql).fetchone()[0])
+
+    def test_node_refresh_closes_source_before_writing_and_indexing(self):
+        self.configure_source_sync()
+        procedure = {**self.procedure, "source_content": "#return(1)", "version_mac": "v1"}
+        self.sync(procedures=[procedure])
+        identity = self.identity("procedure")
+        session = MagicMock()
+        cursor = session.__enter__.return_value.cursor.return_value.__enter__.return_value
+        cursor.fetchall.return_value = [{**procedure, "source_content": "#return(2)", "version_mac": "v2"}]
+        upsert_source = legacy_source.upsert_source
+
+        def write_and_index(*args, **kwargs):
+            session.__exit__.assert_called_once_with(None, None, None)
+            return upsert_source(*args, **kwargs)
+
+        with (patch.object(legacy_source, "db_connect", return_value=session),
+              patch.object(legacy_source, "resolve_system_scope", return_value=self.scope),
+              patch.object(legacy_source, "upsert_source", side_effect=write_and_index)):
+            result = self.tool("legacy-source", key=self.key, args=["sync-node"],
+                               payload={"sourceType": "procedure", "recordId": identity["recordId"]})
+        self.assertEqual((1, 1), (result["matched"], result["changed"]))
+        self.assertEqual("#return(2)", (self.workspace["checkoutPath"] / identity["sourcePath"]).read_text(encoding="utf-8"))
 
     def test_mcp_database_identity_and_local_save_guide(self):
         self.sync(pages=[{**self.page, "version_mac": "v1", "source_content": json.dumps({
