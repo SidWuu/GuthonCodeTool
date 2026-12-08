@@ -460,7 +460,7 @@ jobs:
             gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file original-notes.md
             exit 1
           fi
-          echo "已替换 $RELEASE_TAG 的组件附件和签名元数据；未创建新版本，未重建应用或安装器。" >> "$GITHUB_STEP_SUMMARY"
+          echo "已替换 $RELEASE_TAG 的组件附件和签名元数据，沿用原应用附件。" >> "$GITHUB_STEP_SUMMARY"
 
   dispatch-gitee-mirror:
     needs: [plan, release, refresh-components]
