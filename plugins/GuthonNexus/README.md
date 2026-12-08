@@ -23,6 +23,6 @@ npm run package
 
 修改 CLI 动作协议后执行 `npm run build:bridge`，同步权威动作元数据与 Bridge 副本。贡献、注册与菜单使用仓库根的 `node scripts/check_nexus_commands.mjs` 检查。源码快照、本地更新和标准 VSIX 均须包含运行时依赖和相关许可证。
 
-后端支持源码开发、Python pyz 与独立应用三种入口；运行目录、命令和版本由 runtime descriptor 声明。字段、接口和实现入口见 [AI 代码导航](../../AI_CODE_INDEX.md)，安装与构建边界见 [统一安装器说明](../../docs/UNIFIED_INSTALLER.md)。
+后端支持源码开发、Python pyz 与独立应用三种入口。运行目录、命令和版本由 runtime descriptor 声明。[AI 代码导航](../../AI_CODE_INDEX.md) · [Windows 安装步骤](../../docs/GuthonCodeTool_Windows安装步骤.html)
 
 本地保存、API 上传回读、数据库结构执行及平台业务运行分别核验。写入回执未知时先回读核对，保留操作记录和草稿。

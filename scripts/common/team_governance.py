@@ -52,7 +52,7 @@ def _windows_governance_python() -> str | None:
 
     local = Path(os.environ.get("LOCALAPPDATA", ""))
     if local.is_absolute():
-        # GuthonCodeSetup also registers its private runtime for other workspaces.
+        # Existing Windows installations may have registered a local runtime.
         managed = local / "Guthon"
         try:
             bundle_id = (managed / "python-version.txt").read_text(encoding="utf-8").strip()
@@ -106,7 +106,7 @@ def sync_team_governance(workspace, source):
             raise CommandError(
                 "TEAM_PYTHON_MISSING",
                 "未找到可用的 Python。请安装 Python 3.10 或更新版本，重新打开 IDE 后重试。"
-                "也可以运行 GuthonCodeSetup 安装或修复随附的 Python。",
+                "使用已安装的解释器时，可将 GUTHON_PYTHON 设为其完整路径。",
             )
     else:
         python = os.environ.get("GUTHON_PYTHON") or (

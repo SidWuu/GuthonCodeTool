@@ -21,7 +21,7 @@ class GiteeMirrorWorkflowTest(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.release_dir = root / "release"
         self.release_dir.mkdir()
-        for name in sync.INSTALLER_ASSETS:
+        for name in sync.EXPECTED_ASSETS:
             (self.release_dir / name).write_bytes(b"fixture")
         self.notes = root / "notes.md"
         self.client = self.enterContext(patch.object(sync, "GiteeClient"))
@@ -80,6 +80,15 @@ class GiteeMirrorWorkflowTest(unittest.TestCase):
         self.assertEqual(self.client.call_args.args[2], "")
         self.verify_mirror.assert_called_once()
         self.mirror.assert_not_called()
+
+    def test_installer_assets_are_valid_only_for_historical_releases(self):
+        for name in sync.LEGACY_INSTALLER_ASSETS - sync.EXPECTED_ASSETS:
+            (self.release_dir / name).write_bytes(b"fixture")
+        self.assertEqual(self.run_sync(self.source_sha, "--tag", "v0.4.19"), 1)
+        self.assertIn("正式签名附件清单不匹配", self.errors.getvalue())
+        self.client.assert_not_called()
+        self.assertEqual(self.run_sync(self.source_sha, "--tag", "v0.4.17"), 0)
+        self.mirror.assert_called_once()
 
     def test_verify_only_dispatch_skips_the_write_step(self):
         inputs = self.workflow["on"]["workflow_dispatch"]["inputs"]
@@ -232,15 +241,15 @@ class GiteeQuotaCleanupTest(unittest.TestCase):
     def test_quota_cleanup_keeps_recent_releases_and_requires_github_backup_metadata(self):
         self.enterContext(redirect_stdout(StringIO()))
         name = "guthon-database-query-verify.zip"
-        oldest_tag, target_tag = "v1.2.0", "v1.2.4"
+        oldest_tag, target_tag = "v0.4.15", "v0.4.20"
         base_url = f"https://gitee.com/{sync.GITEE_MIRROR_TARGET}/releases/download"
         releases = [
             {"tag_name": tag, "id": index + 10, "body": "Fixture notes", "prerelease": False,
              "assets": [{"name": asset_name, "browser_download_url": f"{base_url}/{tag}/{asset_name}"}
                         for asset_name in names]}
-            for index, (tag, names) in enumerate(((oldest_tag, [name]), ("v1.2.1", [name]),
-                                                  ("v1.2.2", (sync.INSTALLER_ASSETS - {sync.SKILL_ARCHIVE}) | {sync.LEGACY_SKILL_ARCHIVE}),
-                                                  ("v1.2.3", sync.INSTALLER_ASSETS), (target_tag, [name])))
+            for index, (tag, names) in enumerate(((oldest_tag, [name]), ("v0.4.16", [name]),
+                                                  ("v0.4.17", sync.LEGACY_INSTALLER_ASSETS),
+                                                  ("v0.4.19", sync.EXPECTED_ASSETS), (target_tag, [name])))
         ]
         oldest = releases[0]
         attachment = {name: {"name": name, "id": 101, "size": 200}}

@@ -832,9 +832,10 @@ async function showCallRelations() {
         initial,
         lookup: (request, options) => GuthonBridgePlatformCallRelations.findRelations(reader, request, {
             ...options,
-            async local(target, direction) {
+            async local(target, direction, signal) {
                 const identity = target.kind === "procedure" ? { dataSourceId: target.dataSourceId } : { systemId: target.systemId };
                 const route = await sendWorkspaceRequest("route-workspace", identity, { allowWorkspaceSelection: false });
+                signal.throwIfAborted();
                 if (!route?.ok || route.workspace?.capabilities?.["source.read"] !== true) return null;
                 return sendRuntimeMessage({ type: "query-source-relations", payload: { target, direction,
                     workspaceKey: route.workspaceKey } });

@@ -19,7 +19,7 @@
 
 - [开发规则](AGENTS.md) · [代码导航](AI_CODE_INDEX.md) · [配置参考](config/README.md)
 - [工作空间布局与团队插件调整方案](docs/api-sync/workspace-layout-and-guthon-team-plan.md)
-- [Windows 安装器构建](docs/UNIFIED_INSTALLER.md) · [发行镜像维护](docs/RELEASE_MIRROR.md) · [API 迁移功能矩阵](docs/api-sync/feature-matrix.json)
+- [发行镜像维护](docs/RELEASE_MIRROR.md) · [API 迁移功能矩阵](docs/api-sync/feature-matrix.json)
 - 谷神业务开发从私有工作区的 `AGENTS.md` 进入；数据库排查与验证参见 [谷神数据库只读验证](skills/guthon-database-query-verify/SKILL.md)。
 
 ### 合并前回归

@@ -40,7 +40,7 @@ function escapeHtml(value) {
 function page(snapshot, nonce) {
   const source = snapshot.report?.marketplaceUrl;
   const cards = [
-    ['tool', 'GuthonCodeTool 与 GuthonNexus', '运行入口已由安装器配置。检查当前后端和 Nexus 是否可用。', [['refresh', '检查运行环境']]],
+    ['tool', 'GuthonCodeTool 与 GuthonNexus', '检查当前后端运行入口和 Nexus 是否可用。', [['refresh', '检查运行环境']]],
     ...(source ? [
       ['governance', '同步团队规则和开发门禁', '先连接公司网络。首次使用需开通内网 Git 仓库权限。使用 SSH 时，将公钥添加到个人账号并核对服务器指纹，随后同步规则、Linter 和 Git pre-commit。', [['gitweb', '打开内网 Git 网站'], ['key', '生成或复制 SSH 公钥'], ['authorize', '首次连接授权'], ['repository', '同步团队规范']]],
       ['team', 'Agent 生命周期检查（可选）', '需要在 CodeBuddy 对话中自动检查时，安装 guthon-guard，重载插件并在新聊天中确认 Hook 运行。', [['team', '打开插件市场'], ['reload', '复制重载插件命令'], ['refresh', '检查 Hook 运行']]],
@@ -80,7 +80,7 @@ function createOnboarding({ vscode, context, getTool, client, bridge, spawnProce
 
   async function snapshot() {
     const tool = getTool();
-    if (!tool) throw new Error('请先使用 GuthonCodeSetup 安装，或在 Nexus 设置运行入口');
+    if (!tool) throw new Error('请先在 Nexus 设置 GuthonCodeTool 运行入口与本地数据目录');
     if (!vscode.workspace.isTrusted) throw new Error('请先确认工作区信任，再继续配置');
     writeRuntimeDescriptor(tool);
     const report = readObject(path.join(workspaceRoot(tool.toolHome), 'nexus', 'setup-result.json'));
@@ -116,9 +116,7 @@ function createOnboarding({ vscode, context, getTool, client, bridge, spawnProce
         name = nextAction(last);
       }
       if (name === 'tutorial') {
-        const file = last.report?.tutorialPath;
-        if (!file || path.basename(file) !== 'GuthonCodeTool_Windows安装步骤.html' || !fs.existsSync(file)) throw new Error('Windows 安装手册尚未就位，请重新运行安装器');
-        await vscode.env.openExternal(vscode.Uri.file(file).with({ fragment: 'one-click' }));
+        await vscode.env.openExternal(vscode.Uri.parse('https://sidwuu.github.io/GuthonCodeTool/GuthonCodeTool_Windows安装步骤.html'));
       } else if (name === 'workspace') {
         await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(workspaceRoot(tool.toolHome)));
       } else if (name === 'repository') {
@@ -157,7 +155,7 @@ function createOnboarding({ vscode, context, getTool, client, bridge, spawnProce
         bridge.start(tool);
         await bridge.waitForReady(tool.toolHome);
         const chrome = managedChrome(updateRoot(tool.toolHome));
-        if (!chrome.installId) throw new Error('缺少托管浏览器扩展，请重新运行安装器');
+        if (!chrome.installId) throw new Error('缺少托管浏览器扩展，请在 Nexus 检查更新并安装 Chrome Guthon Bridge');
         if (name === 'token') {
           await vscode.env.clipboard.writeText(bridge.pairingToken(tool.toolHome));
           await vscode.window.showInformationMessage('配对令牌已复制。打开 Chrome 的 GuthonBridge，在“本机 Bridge 配对”粘贴后点击“保存并连接”。');
