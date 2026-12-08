@@ -127,5 +127,5 @@ if not args.dry_run:
                 team_governance.sync_team_governance(self.root, str(self.root))
             self.assertEqual(failure.exception.error_code, "TEAM_PYTHON_MISSING")
             self.assertIn("请安装 Python 3.10 或更新版本，重新打开 IDE 后重试", str(failure.exception))
-            self.assertIn("GuthonCodeSetup", str(failure.exception))
+            self.assertIn("GUTHON_PYTHON", str(failure.exception))
             run.assert_not_called()

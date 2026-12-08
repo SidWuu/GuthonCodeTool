@@ -45,7 +45,7 @@ def main():
         refresh_checksums(args.release_dir)
     notes = MARKER.sub('', args.notes.read_text()).rstrip()
     if args.components:
-        notes += '\n\n组件更新：' + args.components + '（应用和安装器保持原附件）。'
+        notes += '\n\n组件更新：' + args.components + '（应用沿用原附件）。'
     args.notes.write_text(notes + '\n\n<!-- guthon-release-source: ' + args.sha + ' -->\n')
 
 

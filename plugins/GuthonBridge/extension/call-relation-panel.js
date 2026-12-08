@@ -60,11 +60,12 @@
             list.replaceChildren();
             status.textContent = current.result
                 ? resultStatus(current)
-                : "上级扫描当前账号可见的系统与数据源。下级读取所选对象的脚本。";
+                : "查上级使用已配对的 Nexus 源码索引。查下级读取当前平台脚本。";
             if (current.result) renderRows(current);
         }
 
         async function search(direction) {
+            if (controller && current.direction === direction) return;
             cancel();
             const abort = new AbortController();
             controller = abort;
@@ -75,16 +76,16 @@
             try {
                 const result = await lookup({ target: current.target, direction }, {
                     signal: abort.signal, progress(update) {
-                        lastProgress = { ...lastProgress, ...update };
-                        if (abort.signal.aborted || frame !== undefined) return;
+                        if (abort.signal.aborted) return;
+                        lastProgress = update;
+                        if (frame !== undefined) return;
                         frame = requestAnimationFrame(() => {
                             frame = undefined;
                             if (abort.signal.aborted) return;
-                            const { systems, dataSources, catalogDone, read, total, failed, local, candidates } = lastProgress;
-                            status.textContent = `平台 ${systems} 个系统 · ${dataSources} 个数据源 · 已读 ${read}/${total} · ${failed} 项待核对`
-                                + (catalogDone < systems + dataSources ? ` · 正在读取目录 ${catalogDone}/${systems + dataSources}` : "")
-                                + (candidates ? ` · 已发现 ${candidates} 处待核对调用` : "")
-                                + (local ? ` · Nexus 候选 ${local} 个对象` : "");
+                            const { stage, total, checked } = lastProgress;
+                            status.textContent = stage === "index" ? "正在查询 Nexus 源码索引…"
+                                : stage === "callers" ? `正在核对索引候选 ${checked}/${total}…`
+                                    : `正在定位下级目标 ${checked}/${total}…`;
                         });
                     },
                 });
@@ -106,15 +107,18 @@
 
         function resultStatus({ direction, result }) {
             const { stats, complete, local, hits, unresolved } = result;
+            const upstream = direction === "up";
             const platformHits = hits.filter(row => row.evidence !== "nexus").length;
             const nexusHits = hits.filter(row => row.evidence === "nexus").length;
             return [
-                direction === "up" ? `已查 ${stats.systems} 个可见系统 · ${stats.dataSources} 个数据源 · ${stats.read}/${stats.total} 个源码对象`
+                upstream ? local ? `Nexus 索引范围 · ${stats.candidates} 个候选调用方`
+                    : "Nexus 索引不可用，请配对 Bridge 并在 Nexus 同步当前工作区源码"
                     : "已读取当前平台源码",
-                platformHits ? `${platformHits} 处平台静态调用` : complete ? "范围内未发现可确认的平台静态调用" : "平台覆盖不完整",
+                platformHits ? `${platformHits} 处平台静态调用` : upstream ? local ? "已核对对象中未发现可确认调用" : ""
+                    : complete ? "未发现可确认的静态调用" : "目标核对不完整",
                 stats.failed ? `${stats.failed} 项未完整读取或解析` : "",
                 unresolved.length ? `${unresolved.length} 处待解析` : "",
-                direction === "up" && stats.dynamic ? `范围内 ${stats.dynamic} 处调用含动态目标或路由` : "",
+                stats.skipped ? `达到本次核对上限，${stats.skipped} 个${upstream ? "索引候选" : "下级目标"}未核对` : "",
                 nexusHits ? `Nexus 另有 ${nexusHits} 处` : "",
                 local?.truncated ? "Nexus 快照结果已截断" : "",
             ].filter(Boolean).join(" · ");

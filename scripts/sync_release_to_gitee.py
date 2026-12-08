@@ -35,14 +35,13 @@ EXPECTED_ASSETS = frozenset((
     "GuthonCodeTool-release.json", "GuthonCodeTool-checksums.txt",
     "GuthonCodeTool-checksums.signature.json",
 ))
-CORE_ASSETS = EXPECTED_ASSETS - {"GuthonCodeTool-release.json"}
-INSTALLER_ASSETS = EXPECTED_ASSETS | {"GuthonCodeSetup.exe", "GuthonCodeSetup.sha256"}
-# Historical releases must still count as complete and support signed re-verification.
-CURRENT_ASSET_SETS = (CORE_ASSETS, EXPECTED_ASSETS, INSTALLER_ASSETS)
-ASSET_SETS = CURRENT_ASSET_SETS + tuple(
-    (names - {SKILL_ARCHIVE}) | {LEGACY_SKILL_ARCHIVE} for names in CURRENT_ASSET_SETS
+INSTALLER_RETIREMENT_VERSION = (0, 4, 19)
+LEGACY_INSTALLER_ASSETS = EXPECTED_ASSETS | {"GuthonCodeSetup.exe", "GuthonCodeSetup.sha256"}
+LEGACY_BASE_SETS = (EXPECTED_ASSETS - {"GuthonCodeTool-release.json"}, EXPECTED_ASSETS, LEGACY_INSTALLER_ASSETS)
+LEGACY_ASSET_SETS = LEGACY_BASE_SETS + tuple(
+    (names - {SKILL_ARCHIVE}) | {LEGACY_SKILL_ARCHIVE} for names in LEGACY_BASE_SETS
 )
-KNOWN_ASSETS = INSTALLER_ASSETS | {LEGACY_SKILL_ARCHIVE}
+KNOWN_ASSETS = LEGACY_INSTALLER_ASSETS | {LEGACY_SKILL_ARCHIVE}
 RELEASE_SOURCE = re.compile(r"^<!-- guthon-release-source: ([a-f0-9]{40}) -->$", re.M)
 
 
@@ -137,11 +136,17 @@ def run_command(command: list[str], *, timeout: int = 300) -> str:
     return result.stdout
 
 
+def release_asset_sets(tag: str) -> tuple[frozenset[str], ...]:
+    if version_key(tag) >= INSTALLER_RETIREMENT_VERSION:
+        return (EXPECTED_ASSETS,)
+    return LEGACY_ASSET_SETS
+
+
 def verify_assets(directory: Path, tag: str) -> dict[str, str]:
     files = list(directory.iterdir())
     names = {file.name for file in files}
-    if names not in ASSET_SETS:
-        raise MirrorError("发行目录必须包含完整签名附件（9/10 个，含统一安装器时为 12 个），不接受缺失或额外文件")
+    if names not in release_asset_sets(tag):
+        raise MirrorError(f"发行目录与 {tag} 的正式签名附件清单不匹配")
     for file in files:
         if file.is_symlink() or not file.is_file() or not 0 < file.stat().st_size <= MAX_ASSET_BYTES:
             raise MirrorError(f"发行附件类型或大小无效：{file.name}")
@@ -430,7 +435,8 @@ def prune_attachments(client: GiteeClient, github: str, target: str, *,
                        if release.get("prerelease") is False and not release.get("draft")
                        and re.fullmatch(r"v\d+\.\d+\.\d+", release["tag_name"])),
                       key=lambda release: version_key(release["tag_name"]))
-    complete = [release["tag_name"] for release in releases if frozenset(asset_map(release)) in ASSET_SETS]
+    complete = [release["tag_name"] for release in releases
+                if frozenset(asset_map(release)) in release_asset_sets(release["tag_name"])]
     protected = {target, *complete[-2:]}
     cutoff = version_key(before or target)
     plan = []
@@ -633,8 +639,8 @@ def main(argv: list[str] | None = None) -> int:
                 if args.release_dir.is_symlink():
                     raise MirrorError("附件目录不能是符号链接")
                 source = args.release_dir.resolve(strict=True)
-                if {file.name for file in source.iterdir()} not in ASSET_SETS:
-                    raise MirrorError("输入目录必须只包含完整的 9/10/12 个正式签名附件")
+                if {file.name for file in source.iterdir()} not in release_asset_sets(tag):
+                    raise MirrorError(f"输入目录与 {tag} 的正式签名附件清单不匹配")
                 for file in source.iterdir():
                     if file.is_symlink() or not file.is_file() or not 0 < file.stat().st_size <= MAX_ASSET_BYTES:
                         raise MirrorError("输入附件类型或大小无效")
@@ -647,7 +653,7 @@ def main(argv: list[str] | None = None) -> int:
                 names = {asset.get("name") for asset in assets}
                 if (metadata.get("tagName") != tag or metadata.get("isDraft") is not False
                         or metadata.get("isPrerelease") is not False or len(assets) != len(names)
-                        or names not in ASSET_SETS
+                        or names not in release_asset_sets(tag)
                         or any(type(asset.get("size")) is not int or not 0 < asset["size"] <= MAX_ASSET_BYTES for asset in assets)):
                     raise MirrorError("GitHub 目标不是包含完整签名附件的稳定发行")
                 run_command(["gh", "release", "download", tag, "--repo", github, "--dir", str(directory)])

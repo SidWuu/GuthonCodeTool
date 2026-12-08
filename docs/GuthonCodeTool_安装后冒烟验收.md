@@ -23,6 +23,8 @@ python scripts/check_release_smoke.py --entry /path/to/GuthonCodeTool
 
 ## 实机检查矩阵
 
+Windows 从零部署时，在实际 IDE 中按 [Windows 安装步骤](GuthonCodeTool_Windows安装步骤.html#downloads) 完成后端和 VSIX 配置，再执行下列检查。
+
 | 检查点 | 操作与通过标准 | 证据 |
 | --- | --- | --- |
 | 应用和 ToolHost | 在 Nexus 选择该发行应用和独立数据目录，执行“检查本地环境”；运行模式、入口路径、数据目录可在工作区树中核对，输出包含成功阶段。连续执行两次只读查询，ToolHost 保持可用。 | 入口路径、版本、输出首尾和 ToolHost 状态 |
@@ -42,12 +44,3 @@ python scripts/check_release_smoke.py --entry /path/to/GuthonCodeTool
 ## 本次执行记录
 
 此文件是验收模板。实际安装、真实页面、数据库和 API 的结果需在每次发行时另行填写，不能由源码测试推断。
-
-## 统一安装器额外验收
-
-候选 GuthonCodeSetup 额外核验：Inno 编译、干净电脑依赖安装、无系统 Python、中文用户目录、
-内网授权后直接同步规范和门禁、可选的实际 SessionStart、MCP 握手、已有配置保护、中途失败后重试、在 IDE 中打开 Guthon 工作区并进入 Nexus、覆盖安装清理旧快捷方式、卸载保留数据。
-员工步骤见 [Windows 安装步骤第一章](GuthonCodeTool_Windows安装步骤.html#one-click)，
-维护者构建见 [统一安装器构建说明](UNIFIED_INSTALLER.md)。这些 Windows 实机检查尚未执行。
-
-安装器专项验收须使用没有业务工作区的新目录：确认未创建产品／项目、未收集业务平台密码、未拉取源码或建立业务索引，仍可完成工具与插件环境安装；完成后再次启动不得重新弹出安装助手。

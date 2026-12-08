@@ -74,7 +74,6 @@ runtimeVar                   = <toolHome>/<workspaceDirectory>  私有谷神工�
 | Bridge 服务端与持久异步任务 | `plugins/GuthonBridge/bridge/server.js` | `plugins/GuthonNexus/gushen-vscode-completion/src/bridge-process.js` | `plugins/GuthonBridge/bridge/server.test.js` |
 | 原生平台接口与回读 | `plugins/GuthonBridge/bridge/native-metadata.js`（身份绑定、持久请求及回执） | `plugins/GuthonBridge/bridge/native-step-registry.js`（显式冻结的服务步骤）、`plugins/GuthonBridge/bridge/native-source-plan.js`（显式冻结的开发函数、MCP登记及隐藏保存字段）、`plugins/GuthonBridge/bridge/page-context.js`、`plugins/GuthonBridge/bridge/server.js`、`plugins/GuthonBridge/extension/native-metadata.js`、`plugins/GuthonBridge/extension/background.js` | `plugins/GuthonBridge/bridge/native-metadata.test.js`、`plugins/GuthonBridge/bridge/native-step-registry.test.js`、`plugins/GuthonBridge/bridge/native-source-plan.test.js`、`plugins/GuthonBridge/extension/native-metadata.test.js`、`plugins/GuthonBridge/bridge/navigation-server.test.js` |
 | 发行构建 | `scripts/build_guthon_tool.py`（macOS 与 Windows 单文件） | `.github/workflows/release.yml`、`GuthonCodeTool.spec` | `tests/ci/test_build_guthon_tool_layout.py` |
-| Windows 统一安装器、IDE 探测与 Git 下载 | `scripts/installer/engine.py`（安装扩展、生成 IDE 工作区与安装结果）、`scripts/installer/ide.py` | `scripts/build_windows_installer.py`、`scripts/build_installer_components.py`、`scripts/fetch_installer_inputs.py`、`scripts/common/installer_downloads.py`（构建/运行时共享的固定 HTTPS 下载与校验）、`scripts/check_installer_runtime.py`、`scripts/check_windows_installer.py`、`installer/windows/GuthonCodeSetup.iss`、`.github/workflows/build-installer.yml` | `tests/ci/test_windows_installer_ides.py`、`tests/ci/test_installer_rules_optional.py` |
 | Nexus API 补全合并与重载去重 | `plugins/GuthonNexus/gushen-vscode-completion/src/api-completion.js` | `plugins/GuthonNexus/gushen-vscode-completion/src/extension.js`、`plugins/GuthonNexus/gushen-vscode-completion/src/api/platform-reference.js` | `plugins/GuthonNexus/gushen-vscode-completion/test/api-completion.test.js` |
 | 谷神 API 补全数据 | `scripts/sync_guthon_api.mjs` | `plugins/GuthonNexus/gushen-vscode-completion/scripts/build-data.mjs` | 两个脚本的 `--self-test` |
 | 三组件更新 | `plugins/GuthonNexus/gushen-vscode-completion/src/update-center.js` | `plugins/GuthonNexus/gushen-vscode-completion/src/component-update.js`、`plugins/GuthonNexus/gushen-vscode-completion/src/release-catalog.js`、`plugins/GuthonNexus/gushen-vscode-completion/src/update-archive.js`、`plugins/GuthonNexus/gushen-vscode-completion/src/tool-updater.js`、`scripts/build_release_catalog.mjs` | `plugins/GuthonNexus/gushen-vscode-completion/test/component-update.test.js`、`plugins/GuthonNexus/gushen-vscode-completion/test/update-center.test.js` |
@@ -187,7 +186,7 @@ API：`scripts/providers/api/` 提供项目身份、下载、基线、同步、�
 
 ## Guthon Nexus
 
-`plugins/GuthonNexus/gushen-vscode-completion/src/onboarding.js` 和 `plugins/GuthonNexus/gushen-vscode-completion/src/onboarding-team.js` 负责从零安装后的工具和插件确认。配置团队地址时引导仓库授权与同步，公开包留空时可直接完成基础确认并打开开发目录放入部门规则。
+`plugins/GuthonNexus/gushen-vscode-completion/src/onboarding.js` 和 `plugins/GuthonNexus/gushen-vscode-completion/src/onboarding-team.js` 读取已有安装的首次配置记录，提供工具和插件确认。配置团队地址时引导仓库授权与同步，公开包留空时可直接完成基础确认并打开开发目录放入部门规则。
 
 `plugins/GuthonNexus/gushen-vscode-completion/src/extension.js` 是命令与视图注册入口；`tool-runtime.js` 决定 source-development/script/packaged 命令并写入 runtime descriptor；`tool-process-client.js` 复用 ToolHost，写入期间的读取可使用独立只读进程，不重放写入；`script-runtime.js` 校验本地 Python 与 pyz；`tool-workspace.js` 负责设置/切换及接入已有工作空间；`workspace-registry.js` 与 `workspace-assistant.js` 维护工作区列表；`bridge-process.js` 启停 Bridge；`definition.js`、`selector.js`、`rules.js`、`tool-json-client.js`、`source-mode.js`、`database-config.js`、`tool-updater.js` 分别承担跳转、选择器、补全规则、ToolHost JSON 调用、API 模式识别、数据库配置与发行应用自更新。
 
@@ -215,7 +214,7 @@ Bridge `plugins/GuthonBridge/extension/tab-sorter.js` 由 `content.js` 启停，
 
 Bridge `plugins/GuthonBridge/extension/task-client.js`、`background.js` 和 `task-history.js` 提供 API 定向刷新任务、轮询恢复及按平台来源隔离的历史；`host-config.js` 维护主机范围。
 
-Bridge 调用关系由 `plugins/GuthonBridge/extension/platform-call-relations.js` 在已登录页签内读取应用、数据源、过程目录及 PAGE 源码，`call-relation-core.js` 解析静态调用、继承及精确身份，`call-relation-panel.js` 展示范围、结果和待解析项。已配对的可选增强经本地 Bridge 的 `/querySourceRelations` 与 `scripts/common/source_relation_index.py` 只读检索同工作区的源码片段，结果标明平台或本地快照来源。
+Bridge 查上级经 `/querySourceRelations` 和 `scripts/common/source_relation_index.py` 只读检索已配对工作区的源码片段（API GSS 可匹配已索引的继承层），由 `plugins/GuthonBridge/extension/platform-call-relations.js` 在当前谷神会话中定向核对有限候选。查下级读取所选对象的原生正文并去重定位目标。`call-relation-core.js` 解析静态调用和继承，`call-relation-panel.js` 展示索引范围、来源和核对上限。请求数回归见 `plugins/GuthonBridge/extension/platform-call-relations.test.js`。
 
 
 `plugins/GuthonNexus/gushen-vscode-completion/src/ai-context-export.js` 验证对象/快照并以0600新文件写入当前私有context/ai；`database-config.js` 提供full目标向导与精确ID预检。
@@ -228,7 +227,7 @@ Bridge 调用关系由 `plugins/GuthonBridge/extension/platform-call-relations.j
 - `scripts/check_release_smoke.py`：用临时 toolHome 检查源码、zipapp 或应用的版本、自检、初始化、doctor 必需资源与 MCP 工具发现（应用可直接传 macOS onedir 目录）；`scripts/check_public_docs.mjs` 校验四份公开 HTML 的脚本、链接、图片、章节目录、页脚内容位置及 QA 数据后再部署 Pages。
 - `GuthonCodeTool.spec`：打包配置。
 - `scripts/sync_guthon_api.mjs`：从单一 `<toolHome>/config/guthon.json` 读取谷神版本，更新 `<toolHome>/var/nexus/api-reference/谷神方言API/` 与插件补全数据。
-- `.github/workflows/release.yml`：按 `[build]` 发布；`.github/scripts/release_plan.py` 按最后发布源码选择全量构建或同版本组件替换，`release_metadata.py` 更新完整附件摘要和发布基线。组件更新保留应用/安装器，只替换受影响附件及签名元数据；不等待 Gitee 镜像。
+- `.github/workflows/release.yml`：按 `[build]` 发布；`.github/scripts/release_plan.py` 按最后发布源码选择全量构建或同版本组件替换，`release_metadata.py` 更新完整附件摘要和发布基线。完整发行汇集独立后端和组件附件。组件更新替换受影响附件及签名元数据。Gitee 由独立任务同步。
 - 发行说明源文件保存在本机忽略的 `<sourceRoot>/docs/private/releases/`（本机私有资料，不随 Git worktree 分发），仅作为提交和发行正文来源；CI 使用提交说明或手动传入的 `release_notes`，不读取私有目录。开发生成的 `*.vsix` 不跟踪，正式包在 Release 分发；Windows 指南配图继续跟踪，额外原始截图仅保存在忽略的私有目录。
 - `.github/workflows/release.yml` 在 GitHub 发行成功后按标签和来源提交触发独立的 `.github/workflows/sync-gitee-release.yml`。常规同步复用 `scripts/sync_release_to_gitee.py` 核对 Gitee 发行说明和附件清单，配额不足时从最老的可清理镜像开始。手动触发 `verify_only` 时单独执行只读 SHA-256 回验。本机可通过系统钥匙串令牌手动补同步。流程见 `docs/RELEASE_MIRROR.md`。
 - `plugins/GuthonNexus/gushen-vscode-completion/scripts/build-data.mjs`：从 API 文档目录生成 `plugins/GuthonNexus/gushen-vscode-completion/data/index.json`。

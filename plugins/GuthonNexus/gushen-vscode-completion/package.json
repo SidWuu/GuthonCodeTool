@@ -2,7 +2,7 @@
   "name": "guthon-nexus-vscode",
   "displayName": "Guthon Nexus",
   "description": "Guthon API workspace, source management, database diagnostics, completions, hover documentation, and source navigation.",
-  "version": "2.9.18",
+  "version": "2.9.19",
   "publisher": "gushen-local",
   "icon": "resources/icon.png",
   "private": true,
@@ -64,7 +64,7 @@
         "gushenCompletion.autoStartBridge": {
           "type": "boolean",
           "default": false,
-          "description": "在已信任的 Guthon 工作区自动启动本机 Bridge；统一安装器配置的工作区默认启用。"
+          "description": "在已信任的 Guthon 工作区自动启动本机 Bridge。"
         },
         "gushenCompletion.bridgePort": {
           "type": "integer",

@@ -2,8 +2,9 @@
     const core = root.GuthonBridgeCallRelationCore
         || (typeof module === "object" && require("./call-relation-core"));
     const admin = "/develop/procedure/admin/";
-    const download = "/develop/vscode/source/download/";
     const maxConcurrentReads = 4;
+    const maxCallerChecks = 8;
+    const maxCalleeLookups = 16;
 
     function records(data) {
         const list = Array.isArray(data) ? data : data?.list;
@@ -44,15 +45,14 @@
     }
 
     function createReader({ origin = location.origin, fetcher = fetch } = {}) {
-        async function read(path, params, signal, method = "POST", headers) {
+        async function read(path, params, signal, method = "POST") {
             signal.throwIfAborted();
             const url = new URL(path, origin);
             const form = new URLSearchParams(params);
             if (method === "GET") url.search = form.toString();
             const response = await fetcher(url.href, {
                 method, credentials: "same-origin", mode: "same-origin", redirect: "error",
-                headers: method === "POST" ? { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" } : headers,
-                ...(method === "POST" ? { body: form } : {}),
+                ...(method === "POST" ? { body: form, headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" } } : {}),
                 signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
             });
             if (!response.ok) throw new Error("平台返回 HTTP " + response.status);
@@ -63,10 +63,6 @@
             if (data.code === 2) throw new Error("平台登录已失效或接口需要独立登录");
             if (data.code !== 0 || data.data == null) throw new Error("平台拒绝读取 " + url.pathname.split("/").at(-1));
             return data.data;
-        }
-
-        function bulk(endpoint, params, signal) {
-            return read(download + endpoint + ".htm", params, signal, "GET", { "plugin-version": "1.0.10" });
         }
 
         async function session(signal) {
@@ -90,92 +86,27 @@
                 systemDirectory.set(systemId, { systemId, name: text(item.systemName), alias: text(item.systemAliasId || item.systemAlias || item.systemCode),
                     dataSourceId: visibleSources.has(candidate) ? candidate : "" });
             }
-            return { userId, systems: [...systemDirectory.values()], dataSources: [...visibleSources] };
+            return { userId, systems: [...systemDirectory.values()], dataSources: [...visibleSources], directoryReads: new Map() };
         }
 
-        async function parents(dataSourceId, signal) {
-            return records(await read(admin + "getProcTree.htm", { dataSourceId }, signal));
+        function readDirectory(scope, path, parameters, signal) {
+            const key = JSON.stringify([path, parameters]);
+            if (!scope.directoryReads.has(key)) scope.directoryReads.set(key, read(path, parameters, signal));
+            return scope.directoryReads.get(key);
         }
 
         async function functionSource(node, signal) {
             const { bean } = await read(admin + "getFunInfo.htm", { procedureId: node.procedureId, funId: node.funId }, signal);
             if (bean?.funId !== node.funId) throw new Error("平台函数正文与对象身份不一致");
-            return procedureDocument(procedureNode(bean, node.dataSourceId, {
+            const current = procedureNode(bean, node.dataSourceId, {
                 procedureId: node.procedureId, procedureAliasId: node.alias,
-            }), bean);
-        }
-
-        function procedureDocument(node, bean) {
-            if (typeof bean.funScript !== "string" || !node.version) throw new Error("平台未返回过程函数正文版本");
-            const fragments = [{ path: "", label: node.funId, text: bean.funScript, product: bean.prodScript }];
-            return { node, fragments };
-        }
-
-        async function* iterateProcedures(dataSourceId, signal, onError) {
-            let batch;
-            try {
-                const first = await bulk("getProcedures", { dataSourceId }, signal);
-                records(first);
-                batch = first;
-            } catch {
-                signal.throwIfAborted();
-            }
-            if (batch) {
-                const seen = new Set();
-                while (true) {
-                    for (const parent of records(batch)) {
-                        if (parent.dataSourceId && text(parent.dataSourceId) !== dataSourceId) {
-                            onError();
-                            continue;
-                        }
-                        let functions;
-                        try {
-                            functions = records(parent.funs);
-                        } catch {
-                            onError();
-                            continue;
-                        }
-                        for (const bean of functions) {
-                            let node;
-                            try {
-                                node = procedureNode(bean, dataSourceId, parent);
-                            } catch {
-                                onError();
-                                continue;
-                            }
-                            yield { node, document: typeof bean.funScript === "string" && node.version ? procedureDocument(node, bean) : undefined };
-                        }
-                    }
-                    if (!batch.guid) return;
-                    if (typeof batch.guid !== "string" || seen.has(batch.guid)) throw new Error("平台过程目录游标重复或无效");
-                    seen.add(batch.guid);
-                    batch = await bulk("getNextPage", { guid: batch.guid }, signal);
-                }
-            }
-            for (const parent of await parents(dataSourceId, signal)) {
-                try {
-                    if (!core.procedureId.test(text(parent.procedureId)) ||
-                        (parent.dataSourceId && text(parent.dataSourceId) !== dataSourceId)) throw new Error("无效过程包");
-                    const data = await read(admin + "getFunList.htm", { procedureId: parent.procedureId }, signal);
-                    for (const bean of records(data)) {
-                        let node;
-                        try {
-                            node = procedureNode(bean, dataSourceId, parent);
-                        } catch {
-                            onError();
-                            continue;
-                        }
-                        yield { node };
-                    }
-                } catch {
-                    signal.throwIfAborted();
-                    onError();
-                }
-            }
+            });
+            if (typeof bean.funScript !== "string" || !current.version) throw new Error("平台未返回过程函数正文版本");
+            return { node: current, fragments: [{ path: "", label: current.funId, text: bean.funScript, product: bean.prodScript }] };
         }
 
         async function proceduresNamed(reference, currentScope, signal) {
-            const result = await read(admin + "search.htm", { keyword: reference.funId }, signal);
+            const result = await readDirectory(currentScope, admin + "search.htm", { keyword: reference.funId }, signal);
             const candidates = new Map();
             for (const value of records(result)) {
                 if (value.funId !== reference.funId) continue;
@@ -190,8 +121,8 @@
             return [...candidates.values()];
         }
 
-        async function pages(system, signal) {
-            const root = records(await read("/develop/dev/models/list.htm", { systemId: system.systemId }, signal));
+        async function pages(system, currentScope, signal) {
+            const root = records(await readDirectory(currentScope, "/develop/dev/models/list.htm", { systemId: system.systemId }, signal));
             const pending = [...root];
             const found = new Map();
             while (pending.length) {
@@ -216,6 +147,7 @@
         async function pageSource(node, signal) {
             const { bean, version } = await read("/develop/dev/pages/getPageModuleXml.htm", { pageId: node.pageId }, signal);
             if (bean?.pageId !== node.pageId || version == null || version === "" ||
+                (bean.systemId && text(bean.systemId) !== node.systemId) ||
                 (node.pageType && bean.pageType != null && text(bean.pageType) !== node.pageType)) {
                 throw new Error("平台 PAGE 正文与对象或版本不一致");
             }
@@ -231,21 +163,18 @@
         async function pageIdentity(id, currentScope, signal, preferredSystem = "") {
             let info;
             try {
-                info = (await read("/develop/dev/pages/getPageBaseInfo.htm", { pageId: id }, signal)).page;
-            } catch {
+                info = (await readDirectory(currentScope, "/develop/dev/pages/getPageBaseInfo.htm", { pageId: id }, signal)).page;
+            } catch (error) {
                 signal.throwIfAborted();
+                if (!preferredSystem) throw error;
             }
             if (info?.pageId === id && info.systemId && info.pageType != null) {
-                const system = currentScope.systems.find(item => item.systemId === info.systemId);
+                const system = currentScope.systems.find(item => item.systemId === text(info.systemId));
                 if (!system || (preferredSystem && system.systemId !== preferredSystem)) throw new Error("PAGE 不属于当前平台的所选系统");
                 return [pageNode(info, system)];
             }
-            const systems = currentScope.systems.filter(system => !preferredSystem || system.systemId === preferredSystem);
-            const found = [];
-            await forEachLimited(systems, async system => {
-                found.push(...(await pages(system, signal)).filter(item => item.pageId === id));
-            }, signal);
-            return found;
+            const system = currentScope.systems.find(item => item.systemId === preferredSystem);
+            return system ? (await pages(system, currentScope, signal)).filter(item => item.pageId === id) : [];
         }
 
         async function source(node, signal) {
@@ -259,12 +188,13 @@
                 return nodes[0];
             }
             if (!currentScope.dataSources.includes(target.dataSourceId)) throw new Error("过程函数不在当前账号的数据源范围");
-            const matches = (await parents(target.dataSourceId, signal)).filter(item => item.procedureId === target.procedureId);
+            const parents = records(await readDirectory(currentScope, admin + "getProcTree.htm", { dataSourceId: target.dataSourceId }, signal));
+            const matches = parents.filter(item => item.procedureId === target.procedureId);
             if (matches.length !== 1) throw new Error("平台未返回唯一的过程包身份");
             return procedureNode({ funId: target.funId }, target.dataSourceId, matches[0]);
         }
 
-        return { session, scope, describe, source, iterateProcedures, pages, proceduresNamed, pageIdentity };
+        return { session, scope, describe, source, proceduresNamed, pageIdentity };
     }
 
     async function forEachLimited(items, visit, signal) {
@@ -298,177 +228,155 @@
 
     async function findRelations(reader, request, { signal, local, progress = () => {} }) {
         const seed = core.validateTarget(request.target);
-        if (!["up", "down"].includes(request.direction)) throw new Error("无效调用查询方向");
+        const { direction } = request;
+        if (!["up", "down"].includes(direction)) throw new Error("无效调用查询方向");
         const scope = await reader.scope(signal);
         const exact = await reader.describe(seed, scope, signal);
+        if (exact.kind === "page" && exact.pageType && exact.pageType !== "0") {
+            throw new Error("当前 PAGE 不是服务组件，请选择服务组件或过程函数");
+        }
         const initial = await reader.source(exact, signal);
         const target = initial.node;
         if (target.kind === "page" && target.pageType !== "0") throw new Error("当前 PAGE 不是服务组件，请选择服务组件或过程函数");
-        const stats = { systems: scope.systems.length, dataSources: scope.dataSources.length, catalogDone: 0, read: 0, total: 0, failed: 0, dynamic: 0 };
+        const targetKey = core.identity(target);
+        const stats = { failed: 0, skipped: 0, candidates: 0 };
         const issues = [];
-        const recordFailure = (node, problem) => {
-            stats.failed++;
-            const label = node.pageId ? [node.systemId, node.pageId].join(" / ")
-                : [node.systemId || node.dataSourceId, node.alias, node.funId].filter(Boolean).join(" / ");
-            if (issues.length < 30) issues.push({ label, problem });
-        };
         const hits = [];
         const unresolved = [];
-        const catalog = new Map([[core.identity(target), target]]);
-        const inspected = new Set();
-        const broken = new Set();
-        let indexResult;
-        const indexTask = Promise.resolve().then(() => local?.(target, request.direction)).catch(() => null).then(result => {
-            if (signal.aborted || !result?.ok || !Array.isArray(result.documents)) return;
-            indexResult = result;
-            progress({ ...stats, local: result.documents.length });
-        });
-        if (request.direction === "down") {
-            const lookups = new Map();
-            const search = async reference => {
-                const key = JSON.stringify(reference);
-                if (!lookups.has(key)) lookups.set(key, reference.kind === "page"
-                    ? reader.pageIdentity(reference.pageId, scope, signal)
-                    : reader.proceduresNamed(reference, scope, signal));
-                return lookups.get(key);
-            };
-            const collect = async (from, parsed, evidence) => {
-                const rows = [];
-                await forEachLimited(parsed.calls, async call => {
-                    let resolved;
-                    try {
-                        const candidates = call.problem ? [] : (await search(call.target))
-                            .filter(node => node.kind !== "page" || node.pageType === "0");
-                        resolved = core.resolveCall(call, candidates, scope, from);
-                    } catch {
-                        signal.throwIfAborted();
-                        resolved = { problem: "平台目标目录读取失败" };
-                    }
-                    rows.push({ from, to: resolved.node, reference: call.target, location: call.location,
-                        method: call.method, evidence, problem: resolved.problem, candidates: resolved.candidates });
-                }, signal);
-                return rows;
-            };
-            const parsed = callsIn(initial);
-            inspected.add(core.identity(target));
-            stats.read = stats.total = 1;
-            if (parsed.incomplete) recordFailure(target, "产品继承脚本未完整解析");
-            stats.catalogDone = stats.systems + stats.dataSources;
-            progress(stats);
-            const online = await collect(target, parsed, "platform");
-            for (const row of online.filter(row => row.problem === "平台目标目录读取失败")) recordFailure(row.from, row.problem);
-            hits.push(...online.filter(row => row.to));
-            unresolved.push(...online.filter(row => !row.to));
-            await indexTask;
-            const indexed = [];
-            for (const document of indexResult?.documents || []) {
-                if (core.identity(document.node) !== core.identity(target)) continue;
-                indexed.push(...await collect({ ...target, version: document.node.version }, callsIn(document), "nexus"));
-            }
-            mergeIndex(hits, unresolved, indexed, inspected);
-            await checkSession();
-            return { target, hits, unresolved, stats, issues, local: indexResult && { truncated: indexResult.truncated }, complete: !stats.failed };
-        }
-
-        const possible = [];
-        const pending = new Map();
-        const groups = [...scope.dataSources.map(id => ({ key: "procedure:" + id, dataSourceId: id })),
-            ...scope.systems.map(system => ({ key: "page:" + system.systemId, system }))];
-        const progressNow = () => progress({ ...stats, candidates: possible.length });
-        function accept(document) {
-            const key = core.identity(document.node);
-            if (inspected.has(key)) return;
-            catalog.set(key, document.node);
-            inspected.add(key);
-            stats.read++;
+        const recordFailure = (node, problem) => {
+            stats.failed++;
+            const label = (node.kind === "page" ? [node.systemId, node.pageId]
+                : [node.dataSourceId, node.alias, node.funId]).filter(Boolean).join(" / ");
+            if (issues.length < 30) issues.push({ label, problem });
+        };
+        const parse = document => {
             const parsed = callsIn(document);
             if (parsed.incomplete) recordFailure(document.node, "产品继承脚本未完整解析");
-            for (const call of parsed.calls) {
-                if (call.problem) stats.dynamic++;
-                if (core.matchesTarget(call.target, target)) possible.push({ from: document.node, call });
-            }
-        }
-        accept(initial);
-        await forEachLimited(groups, async group => {
-            const failed = () => {
-                if (!broken.has(group.key)) recordFailure(group.system || group, "平台目录读取不完整");
-                broken.add(group.key);
-            };
-            try {
-                if (group.system) {
-                    for (const node of await reader.pages(group.system, signal)) {
-                        const key = core.identity(node);
-                        if (inspected.has(key)) continue;
-                        catalog.set(key, node);
-                        pending.set(key, node);
-                    }
-                } else {
-                    for await (const { node, document } of reader.iterateProcedures(group.dataSourceId, signal, failed)) {
-                        const key = core.identity(node);
-                        if (inspected.has(key)) continue;
-                        catalog.set(key, node);
-                        if (document) accept(document);
-                        else pending.set(key, node);
-                    }
-                }
-            } catch {
-                signal.throwIfAborted();
-                failed();
-            }
-            stats.catalogDone++;
-            stats.total = catalog.size;
-            progressNow();
-        }, signal);
-
-        const preferred = new Set((indexResult?.documents || []).map(document => core.identity(document.node)));
-        const remaining = [...pending.values()].filter(node => !inspected.has(core.identity(node)));
-        remaining.sort((left, right) => Number(preferred.has(core.identity(right))) - Number(preferred.has(core.identity(left))));
-        await forEachLimited(remaining, async node => {
-            try {
-                accept(await reader.source(node, signal));
-            } catch {
-                signal.throwIfAborted();
-                recordFailure(node, "平台正文未完整读取");
-            }
-            progressNow();
-        }, signal);
-
-        const upperCandidates = [...catalog.values()].filter(node => core.matchesTarget(target, node));
-        const targetCatalogIncomplete = call => {
-            if (target.kind === "page") {
-                return [...broken].some(group => group.startsWith("page:"));
-            }
-            const system = call.target.system && scope.systems.find(item => item.systemId === call.target.system || item.alias === call.target.system);
-            return system?.dataSourceId ? broken.has("procedure:" + system.dataSourceId)
-                : [...broken].some(group => group.startsWith("procedure:"));
+            return parsed.calls;
         };
-        const upperRows = (candidates, evidence) => candidates.flatMap(({ from, call }) => {
-            const resolved = core.resolveCall(call, upperCandidates, scope, from, targetCatalogIncomplete(call));
-            if (resolved.node && core.identity(resolved.node) !== core.identity(target)) return [];
-            return [{ from, to: resolved.node, reference: call.target, location: call.location, method: call.method,
-                evidence, problem: resolved.problem, candidates: resolved.candidates }];
+        const row = (from, call, resolved, evidence) => ({
+            from, to: resolved.node, reference: call.target, location: call.location,
+            method: call.method, evidence, problem: resolved.problem, candidates: resolved.candidates,
         });
-        const online = upperRows(possible, "platform");
-        hits.push(...online.filter(row => row.to));
-        unresolved.push(...online.filter(row => !row.to));
-        await indexTask;
-        const indexed = [];
-        for (const document of indexResult?.documents || []) {
-            const node = catalog.get(core.identity(document.node));
-            if (!node) continue;
-            const parsed = callsIn(document);
-            for (const call of parsed.calls.filter(call => core.matchesTarget(call.target, target))) {
-                indexed.push({ from: { ...node, version: document.node.version }, call });
+        let indexResult;
+        const initialCalls = parse(initial);
+        if (direction === "down") {
+            const keyFor = reference => reference.kind === "page" ? reference.pageId : `${reference.alias}:${reference.funId}`;
+            const references = new Map();
+            for (const call of initialCalls) {
+                if (!call.problem) references.set(keyFor(call.target), call.target);
             }
-        }
-        mergeIndex(hits, unresolved, upperRows(indexed, "nexus"), inspected);
-        await checkSession();
-        return { target, hits, unresolved, stats, issues, local: indexResult && { truncated: indexResult.truncated }, complete: !stats.failed };
-
-        async function checkSession() {
+            const lookups = [...references.entries()].slice(0, maxCalleeLookups);
+            const resolvedLookups = new Map();
+            stats.skipped = references.size - lookups.length;
+            progress({ stage: "lookups", total: lookups.length, checked: 0 });
+            await forEachLimited(lookups, async ([key, reference]) => {
+                try {
+                    const candidates = reference.kind === "page"
+                        ? (await reader.pageIdentity(reference.pageId, scope, signal)).filter(node => node.pageType === "0")
+                        : await reader.proceduresNamed(reference, scope, signal);
+                    resolvedLookups.set(key, { candidates });
+                } catch {
+                    signal.throwIfAborted();
+                    const problem = "平台目标目录读取失败";
+                    recordFailure(reference, problem);
+                    resolvedLookups.set(key, { problem });
+                }
+                progress({ stage: "lookups", total: lookups.length, checked: resolvedLookups.size });
+            }, signal);
+            for (const call of initialCalls) {
+                const lookup = resolvedLookups.get(keyFor(call.target));
+                const resolved = call.problem ? { problem: call.problem }
+                    : !lookup ? { problem: "达到本次目标核对上限" }
+                        : lookup.problem ? lookup : core.resolveCall(call, lookup.candidates, scope, target);
+                (resolved.node ? hits : unresolved).push(row(target, call, resolved, "platform"));
+            }
+        } else {
+            progress({ stage: "index" });
+            // A missing index must never trigger a platform-wide source scan.
+            const result = await Promise.resolve().then(() => local?.(target, direction, signal)).catch(() => null);
             signal.throwIfAborted();
-            if (await reader.session(signal) !== scope.userId) throw new Error("平台登录身份已变化，请重新查询");
+            if (result?.ok && Array.isArray(result.documents)) indexResult = result;
+            const systems = new Set(scope.systems.map(system => system.systemId));
+            const dataSources = new Set(scope.dataSources);
+            const indexed = new Map();
+            const matches = calls => calls.filter(call => core.matchesTarget(call.target, target));
+            for (const document of indexResult?.documents || []) {
+                const node = document.node;
+                if (node.kind === "page" ? !systems.has(node.systemId) : !dataSources.has(node.dataSourceId)) continue;
+                const calls = matches(callsIn(document).calls);
+                if (!calls.length) continue;
+                const key = node.kind === "procedure" && !core.procedureId.test(node.procedureId)
+                    ? JSON.stringify([node.dataSourceId, node.alias, node.funId]) : core.identity(node);
+                if (!indexed.has(key)) indexed.set(key, []);
+                indexed.get(key).push({ node, calls });
+            }
+            const candidates = [...indexed.entries()].filter(([key]) => key !== targetKey);
+            const selected = candidates.slice(0, maxCallerChecks);
+            stats.candidates = candidates.length;
+            stats.skipped = candidates.length - selected.length;
+            const confirmed = new Map([[targetKey, target]]);
+            const online = new Map([[targetKey, { from: target, calls: matches(initialCalls) }]]);
+            let checked = 0;
+            progress({ stage: "callers", total: selected.length, checked });
+            await forEachLimited(selected, async ([key, snapshots]) => {
+                const { node } = snapshots[0];
+                try {
+                    let identity;
+                    if (node.kind === "procedure" && !core.procedureId.test(node.procedureId)) {
+                        // SVN indexes identify procedures by package and function instead of a platform PR ID.
+                        if (!core.alias.test(node.alias) || !core.funId.test(node.funId)) throw new Error("缺少有效的过程函数名");
+                        const found = (await reader.proceduresNamed(node, scope, signal))
+                            .filter(item => item.dataSourceId === node.dataSourceId);
+                        if (found.length !== 1) throw new Error("无法确认唯一的索引过程函数");
+                        identity = found[0];
+                    } else {
+                        identity = await reader.describe(core.validateTarget(node), scope, signal);
+                        if (core.identity(identity) !== key) throw new Error("索引候选的平台身份不一致");
+                    }
+                    const platformKey = core.identity(identity);
+                    const existing = online.get(platformKey);
+                    if (existing) {
+                        confirmed.set(key, existing.from);
+                    } else {
+                        const document = await reader.source(identity, signal);
+                        confirmed.set(key, document.node);
+                        online.set(platformKey, { from: document.node, calls: matches(parse(document)) });
+                    }
+                } catch {
+                    signal.throwIfAborted();
+                    recordFailure(node, "索引候选的平台身份或正文未能核对");
+                }
+                progress({ stage: "callers", total: selected.length, checked: ++checked });
+            }, signal);
+            const snapshots = [...confirmed].flatMap(([key, node]) => (indexed.get(key) || []).map(snapshot => ({
+                from: { ...node, version: snapshot.node.version }, calls: snapshot.calls,
+            })));
+            let targets = [target];
+            let targetIncomplete = false;
+            if (target.kind === "procedure" && [...online.values(), ...snapshots].some(group => group.calls.some(call => !call.problem))) {
+                try {
+                    targets = await reader.proceduresNamed(target, scope, signal);
+                    if (!targets.some(node => core.identity(node) === targetKey)) throw new Error("平台搜索未返回当前过程函数");
+                } catch {
+                    signal.throwIfAborted();
+                    targetIncomplete = true;
+                    recordFailure(target, "平台目标目录读取失败");
+                }
+            }
+            const upperRows = (groups, evidence) => groups.flatMap(({ from, calls }) => calls.flatMap(call => {
+                const resolved = core.resolveCall(call, targets, scope, from, targetIncomplete);
+                if (resolved.node && core.identity(resolved.node) !== targetKey) return [];
+                return [row(from, call, resolved, evidence)];
+            }));
+            for (const item of upperRows([...online.values()], "platform")) (item.to ? hits : unresolved).push(item);
+            mergeIndex(hits, unresolved, upperRows(snapshots, "nexus"), online);
         }
+
+        signal.throwIfAborted();
+        if (await reader.session(signal) !== scope.userId) throw new Error("平台登录身份已变化，请重新查询");
+        return { target, hits, unresolved, stats, issues, local: indexResult && { truncated: indexResult.truncated },
+            complete: direction === "down" && !stats.failed && !stats.skipped };
     }
 
     function mergeIndex(hits, unresolved, indexed, inspected) {

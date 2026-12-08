@@ -1,4 +1,4 @@
-"""Run the Bridge's optional source snapshot query through the shared CLI."""
+"""Run the Bridge's source snapshot query through the shared CLI."""
 
 from contextlib import closing
 from pathlib import Path
@@ -69,3 +69,31 @@ class SourceRelationIndexTest(WorkspaceCase):
                     limited = self.tool("source-relations", key=workspace["workspaceKey"], payload={**req, "direction": "down"})
                     self.assertEqual(limited, {"ok": True, "documents": [], "truncated": True})
                 self.assertEqual(path.read_bytes(), before)
+
+    def test_api_upstream_finds_calls_bound_across_indexed_inheritance_layers(self):
+        import sqlite3
+
+        workspace = self.register("api")
+        path = self.seed(workspace)
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute(
+                """INSERT INTO gusen_source_record
+                   SELECT 4,scope_id,'procedure-inherit',source_id,source_alias_id,fun_id,source_name,
+                          'fixture/caller.inherit.gss',local_path,source_hash,provider,system_id,data_source_id,
+                          source_format,status,diagnostic,metadata_json,1
+                   FROM gusen_source_record WHERE record_id=2"""
+            )
+            child = "@inherit();\n$target.run()"
+            product = '#set($target=$vs.proc.find("fixture.caller"))\n$vs.proc.runServiceComp("PG-SERVICE", $args)'
+            source_text_search.index_body(conn, 2, "", child, "")
+            source_text_search.index_body(conn, 4, "", product, "")
+            conn.commit()
+        for target in (
+            {"kind": "page", "pageId": "PG-SERVICE", "systemId": "SYS-SERVICE"},
+            {"kind": "procedure", "procedureId": "PR-CALLER", "dataSourceId": "D1", "alias": "fixture.caller", "funId": "run"},
+        ):
+            with self.subTest(target=target["kind"]):
+                result = self.tool("source-relations", key=workspace["workspaceKey"],
+                                   payload={"target": target, "direction": "up"})
+                caller = next(item for item in result["documents"] if item["node"].get("procedureId") == "PR-CALLER")
+                self.assertEqual(caller["fragments"], [{"path": "", "label": "", "text": child, "product": product}])

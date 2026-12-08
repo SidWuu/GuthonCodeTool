@@ -358,9 +358,9 @@ printf '%s' '{"input":"/absolute/private/changes.json","apply":true,"planHash":"
 <h3 id="8-1-页面能力">8.1 页面能力</h3><p>Chrome 扩展提供字段平移、列表滚动、页签排序和网页导航。模块开发的字段复制和粘贴可直接使用。浮动工具栏支持拖动，位置仅在当前网页内保留。配对并匹配项目后，浮动工具栏按同步方式和当前页签提供源码操作。API 支持定向刷新 PAGE、过程函数、数据表、视图和系统脚本。DATABASE 支持定向刷新 PAGE 和过程函数，并在模块开发中提供“粘贴本地改动”。SVN 在 Nexus 中更新工作副本。API、SVN 和 DATABASE 项目均可用“定位本地源码”打开已同步并索引的 PAGE 或过程函数。Bridge 已匹配项目时，定位请求携带该项目标识。Chrome 弹窗可将已保存的过程函数导出到独立目录，已有不同内容的同名文件会保留。</p>
 <p id="bridge-field-transfer"><strong>字段平移</strong> 字段事件中的 <code>inherit()</code> 或 <code>@inherit()</code> 按同一字段的产品脚本展开。若当前字段缺少产品脚本，扩展通过谷神设计器的 PAGE 读取接口核对当前页面版本、组件和字段身份，取回对应的产品脚本，并保留设计器中未保存的项目脚本。可确认的空产品脚本按空处理。无法取得或展开时，复制弹窗显示字段编码和事件名，整批复制中止。<a href="GuthonCodeTool_QA.html?q=%E7%BC%BA%E5%B0%91%E4%BA%A7%E5%93%81%E7%BB%A7%E6%89%BF%E6%BA%90%E7%A0%81">复制失败排查</a>。</p>
 <h4 id="bridge-call-relations-reference">服务组件与过程函数调用关系</h4>
-<p>在支持谷神 1.5 与 2.0 原生读取接口的环境中，Chrome 扩展使用当前平台登录态查询调用关系。查上级扫描账号可见的系统与数据源，读取过程函数、服务组件和 PAGE 脚本。查下级读取所选对象的已保存脚本。结果带对象身份、调用位置和可用的源码版本。平台查询可独立使用。</p>
-<p>静态分析识别 <code>proc.invoke</code>、<code>proc.find</code> 绑定、<code>thread</code> 异步调用和 <code>runServiceComp</code> 等，按源脚本继承关系读取有效正文。重名、动态参数、分系统路由和源文件读取失败会在结果中提示。查询范围以当前账号的开发目录权限为准。服务组件的原生调用受数据源约束。</p>
-<p>配对且匹配唯一有权读源码的 Nexus 工作区时，本地已索引的源码片段可以补充两种方向，并优先回读上级候选。浮层标明“谷神平台”“谷神平台 · Nexus”或“Nexus 索引快照”。快照反映最近一次索引，对尚未同步的源码以平台回读结果为准。<a href="GuthonCodeTool_使用手册.html#bridge-call-relations">查看操作步骤</a>。</p>
+<p>查上级先在已配对的 Nexus 工作区索引中匹配过程函数、服务组件与 PAGE 脚本，再使用当前谷神登录态定向核对最多 8 个候选调用方。查询范围取决于工作区已索引源码与当前账号可读的对象，可能漏掉尚未同步或未成功索引的调用方。索引不可用时提示配对和同步。查询动作只读取已有索引和指定对象。</p>
+<p>查下级可独立使用。扩展读取当前对象的已保存脚本，按不同的目标身份去重，再定向定位最多 16 个目标。服务组件基本信息按 PAGE ID 查询；已知归属的 PAGE 可通过该子系统的模块目录核对。动态目标、重名、分系统路由、读取失败和超过上限的项目均会提示。服务组件调用受数据源约束。</p>
+<p>静态分析识别 <code>proc.invoke</code>、<code>proc.find</code> 绑定、<code>thread</code> 异步调用和 <code>runServiceComp</code> 等。可取得产品层正文时，分析会展开继承标记。结果显示对象身份、调用位置、可用版本及证据来源。“Nexus 索引快照”反映最近一次索引，当前平台调用以回读为准。<a href="GuthonCodeTool_使用手册.html#bridge-call-relations">查看操作步骤</a>。</p>
 <h4 id="bridge-tab-sort">标签排序</h4><p>拖动顶部功能标签或 PAGE、过程函数编辑标签可调整同一行内顺序，首页和菜单固定。上层顺序按平台来源保存在扩展中，下层仅保留本次页面会话；只移动标签头，不重建编辑器。仅支持已识别的标签栏。</p><h3 id="8-2-路由与安全边界">8.2 路由与安全边界</h3><p>服务使用本机 Bearer 配对；浏览器扩展校验来源，页面上下文和工作区路由需匹配。PAGE ID、过程包名和函数名通过 Nexus URI 传递，多个候选由当前项目目录消歧。未知或未匹配对象不扩大刷新范围。</p>
 </section>
 
@@ -388,7 +388,7 @@ printf '%s' '{"input":"/absolute/private/changes.json","apply":true,"planHash":"
 <p>Nexus 初始化从团队内网仓库的 <code>main</code> 获取发布载荷，使用 guthon-team 独立安装器预检并同步根 <code>AGENTS.md</code>、规范、API 索引、Linter 和 Git pre-commit。全新开发根使用 <code>rules/</code>。已有根缺少 <code>rules/</code> 时继续使用原 <code>docs/</code>。文件或现有 Git Hook 配置冲突会暂停同步，保留原有内容。手动同步使用相同的安装器，作用于当前连接的统一工作空间。Nexus 优先使用该空间已记住的地址，其次使用 <code>GUTHON_TEAM_MARKETPLACE_URL</code> 或 Windows 安装助手配置的地址。后台同步通过 Git 现有凭据访问仓库。需要交互认证时，可在 IDE 终端运行同一次同步，由 Git 处理凭据。</p>
 <p>CLI <code>setup</code> 可通过 <code>--team-source</code> 指定团队 Git URL 或本地 Git 仓库的绝对路径，也可以使用上述环境变量。团队同步使用 Git 和 Python 3。单独准备目录时可用 <code>--no-team-sync</code>。部署 <code>guthon-guard</code> 并信任其 Hook 后，可以启用 Agent 生命周期检查和会话启动时的规范维护。初始化步骤见<a href="GuthonCodeTool_使用手册.html#1-4-设置工作空间">使用手册</a>。</p>
 <p>初始化在创建或核对本地 Git 仓库前检查开发目录和 Git 元数据。空的 <code>.git</code>、Git 根路径不符或配置目录被文件占用时，工具报告对应路径。<code>setup</code> 逐阶段记录配置锁、本地 Git、团队仓库克隆、规则预检及最终配置写入。Nexus 在写入等待超时时显示本次请求最后收到的阶段，并使用同一运行入口只读回查该数据目录的配置。回读只反映配置是否可用，团队规则的安装结果仍以同步结果为准。</p>
-<p id="windows-governance-python">Windows 发行模式同步团队规范时，优先验证已配置的 Python 或 GuthonCodeSetup 登记的运行时，再从 PATH 和 Python Launcher 查找已安装的 Python 3.10 或更新版本。探测跳过 <code>WindowsApps</code> 下的 <code>python.exe</code> 和 <code>python3.exe</code> 别名，通过验证的解释器用于预检和安装。找不到可用解释器时返回 <code>TEAM_PYTHON_MISSING</code>。</p>
+<p id="windows-governance-python">Windows 发行模式同步团队规范时，优先验证已配置的 Python 或本机已登记的运行时，再从 PATH 和 Python Launcher 查找已安装的 Python 3.10 或更新版本。探测跳过 <code>WindowsApps</code> 下的 <code>python.exe</code> 和 <code>python3.exe</code> 别名，通过验证的解释器用于预检和安装。找不到可用解释器时返回 <code>TEAM_PYTHON_MISSING</code>。</p>
 <p>Release 中的 <code>guthon-database-query-verify.zip</code> 可单独安装到客户端 Skills 目录；普通用户可使用工具内置只读连接器，无需为此安装 DBX/MCP。首次在 Nexus 为目标工作区配置专用只读数据库账号，Skill 安装不代替连接与环境身份配置。其源码与适用范围见 <a href="https://github.com/SidWuu/GuthonCodeTool/tree/main/skills/guthon-database-query-verify">谷神数据库只读验证</a>。</p>
 <h3 id="10-2-规范门禁">10.2 规范门禁</h3>
 <div class="plugin-highlight">
@@ -405,7 +405,7 @@ printf '%s' '{"input":"/absolute/private/changes.json","apply":true,"planHash":"
 <section class="section">
 <h2 id="11-构建发布与验证">11. 构建、发布与验证</h2>
 <h3 id="11-1-发行物">11.1 发行物</h3>
-<p>Windows 一键安装器内置后端、Nexus、Bridge、独立 Python 和安装指南。安装器通过 Windows 注册表、常见安装目录和 PATH 查找可用的 VSIX 安装入口，支持 VS Code、CodeBuddy 国内版和国际版、Trae、Qoder。安装时逐一核对所选 IDE 的 Nexus 版本，并生成配置好后端与数据目录的 <code>Guthon.code-workspace</code>。找不到可用 IDE 时，安装向导提供 CodeBuddy 国内版官网下载入口。缺少 Git 时从固定官方 HTTPS 地址下载并校验 SHA-256，离线构建可以内置 Git 安装包。公开包的团队地址可留空，已放入开发根的部门规则会保留。安装步骤和手动修复入口见 <a href="GuthonCodeTool_Windows安装步骤.html#one-click">Windows 安装步骤</a>。</p>
+<p>Windows 从同一 Release 分发独立后端与 Nexus 扩展，Chrome Bridge 可按需单独安装。首次选择已有数据目录时，Nexus 沿用该目录的工作区配置。<a href="GuthonCodeTool_Windows安装步骤.html#downloads">Windows 安装步骤</a></p>
 <p>Python 应用使用 PyInstaller 构建，并内置公开配置模板与版本信息。Windows 发行单文件 EXE，macOS ARM64 的发行 ZIP 内只有一个自包含的 <code>GuthonCodeTool</code>。Nexus 可从开发目录的上一级识别可执行文件。构建在对应的目标系统执行。发布流程同时完成：</p>
 <ul>
 <li>运行 Python、Nexus 与 Bridge 的相关测试。</li>
@@ -421,7 +421,7 @@ printf '%s' '{"input":"/absolute/private/changes.json","apply":true,"planHash":"
 <p>更新仅允许 HTTPS 和受约束重定向，下载与哈希流式处理，核对 API digest、checksum 和实际文件。Nexus 从 <code>data/release-trust.json</code> 加载固定 Ed25519 公钥（当前 key ID 为 <code>guthon-release-20261004</code>），员工无需配置。签名缺失、伪造或哈希不一致时阻止新候选执行，保留已有安装；维护者的本机 <code>globalStorage/release-trust.json</code> 信任文件只能增加明确公钥，不可替换已有 key ID 或放宽包内强制策略。后端没有配置公钥的独立校验路径须明确报告“签名未验证”，不能冒充 Nexus 强制验签。</p>
 <p>签名 CI 使用 <code>GUTHON_RELEASE_SIGNING_PRIVATE_KEY</code> 与 <code>GUTHON_RELEASE_SIGNING_KEY_ID</code>，私钥与包内公钥不匹配、或强制策略所需密钥缺失时拒绝发行。签名覆盖应用、pyz、VSIX、Chrome 扩展和 Skill；<code>scripts/verify_release.mjs</code> 可用从可信渠道取得的公钥离线验收。首次安装仍需可信分发渠道，发行签名不等同于 macOS/Windows 系统代码签名，也不能证明程序无漏洞。</p>
 <p>发行清单包含 Nexus 与 Chrome Bridge 的构建标识。同一组件版本有新构建时，支持该清单的 Nexus 会提示更新。Nexus 重载及托管 Chrome 重载后分别核对实际运行的构建；较旧的发行清单沿用版本比较。</p>
-<p>GitHub Release 发布后自动触发独立的 Gitee 镜像任务。镜像任务逐项回验附件与发行说明，并单独报告结果。补同步、配额和重试流程见<a href="https://github.com/SidWuu/GuthonCodeTool/blob/main/docs/RELEASE_MIRROR.md">镜像同步说明</a>，Windows 构建入口见<a href="https://github.com/SidWuu/GuthonCodeTool/blob/main/docs/UNIFIED_INSTALLER.md">统一安装器构建说明</a>。</p>
+<p>GitHub Release 发布后自动触发独立的 Gitee 镜像任务。镜像任务逐项回验附件与发行说明，并单独报告结果。补同步、配额和重试流程见<a href="https://github.com/SidWuu/GuthonCodeTool/blob/main/docs/RELEASE_MIRROR.md">镜像同步说明</a>。</p>
 <h3 id="11-2-验证边界">11.2 验证边界</h3>
 <table class="comparison-table">
 <thead><tr><th>验证证据</th><th>能够证明的范围</th></tr></thead>

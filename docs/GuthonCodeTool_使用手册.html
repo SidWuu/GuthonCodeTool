@@ -206,7 +206,7 @@ p code,li code,h3 code,h4 code{overflow-wrap:anywhere;word-break:break-word}
 <section class="wiki-section">
 <h2 id="1-安装">1. 安装</h2>
 <h3 id="1-1-准备与下载">1.1 准备与下载</h3>
-<p>Windows 的 GuthonCodeSetup 下载清单与首次配置统一见 <a href="GuthonCodeTool_Windows安装步骤.html#one-click">Windows 安装步骤第一章：一键安装配置</a>。使用统一安装器的用户先完成该页向导；本章后续步骤用于 macOS 或手动安装。</p>
+<p>Windows 使用独立的 x64 后端与同版 Nexus VSIX。CodeBuddy 图文流程见<a href="GuthonCodeTool_Windows安装步骤.html#downloads">Windows 安装步骤</a>。</p>
 <p>下载前确认：</p>
 <ul>
 <li>手动安装需准备 VS Code 或 CodeBuddy，以及对应系统的应用；需要网页辅助时再准备 Chrome。</li>
@@ -352,7 +352,7 @@ p code,li code,h3 code,h4 code{overflow-wrap:anywhere;word-break:break-word}
 <p>Nexus 初始化会把团队规则和本地开发门禁同步到工作区。需要 Agent 在新对话中自动准备和检查工作区时，在对应客户端安装团队市场里的 <code>guthon-guard</code>，然后审阅并信任 Hook。</p>
 
 <h3 id="3-1-安装治理插件">3.1 从插件市场安装</h3>
-<p>从公司网络或 VPN 访问团队市场。首次添加时使用团队提供的 Marketplace 地址和个人仓库权限。Windows 可先按<a href="GuthonCodeTool_Windows安装步骤.html#one-click-team">首次连接授权</a>完成 Git 认证。</p>
+<p>从公司网络或 VPN 访问团队市场。首次添加时使用团队提供的 Marketplace 地址和个人仓库权限。Windows 可先按<a href="GuthonCodeTool_Windows安装步骤.html#team">首次连接授权</a>完成 Git 认证。</p>
 
 <h4 id="guthon-codex-market">Codex 安装</h4>
 <ol>
@@ -441,10 +441,10 @@ p code,li code,h3 code,h4 code{overflow-wrap:anywhere;word-break:break-word}
 
 <section class="wiki-section">
 <h2 id="4-bridge">4. Bridge 网页辅助</h2>
-<h3 id="4-1-安装-chrome-扩展">4.1 安装 Chrome 扩展</h3><p>需要网页辅助时加载 GuthonBridge 扩展；Windows 首次加载见<a href="GuthonCodeTool_Windows安装步骤.html#one-click-bridge">安装步骤</a>。日常源码同步、编辑和检查可以直接在 Nexus 完成。需要已登录页签的操作会指明当前动作；按下节完成配对后继续。</p><h3 id="4-2-启动与验证">4.2 启动与配对</h3><ol><li>更换本地数据目录前，在持有旧 Bridge 服务的 Nexus 窗口点击“项目总览 → … → 停止浏览器增强”，等待停止；同一端口不能同时监听两套数据目录。端口仍被占用时，按<a href="GuthonCodeTool_QA.html?q=EADDRINUSE">端口占用问答</a>核对原窗口和进程。</li><li>在目标数据目录对应的 Nexus 窗口点击“项目总览 → … → 启动浏览器增强”（命令面板名称为“Guthon Nexus: 启动 Guthon Bridge”），等待启动成功，再点击“复制配对令牌”。</li><li>打开 Chrome 扩展弹窗后，“Bridge 配对设置”默认展开。填写与 Nexus 相同的端口，粘贴配对令牌，再点击“保存并连接”。确认显示“Bridge 配对成功”后，可点击标题收起配对设置。</li><li>更新或重新加载 Chrome 扩展后，先保存平台编辑再刷新平台页面；执行一次所需的只读定位，核对返回工作区与对象。</li></ol><h3 id="4-3-使用网页辅助">4.3 使用网页辅助</h3>
+<h3 id="4-1-安装-chrome-扩展">4.1 安装 Chrome 扩展</h3><p>需要网页辅助时加载 GuthonBridge 扩展；Windows 首次加载见<a href="GuthonCodeTool_Windows安装步骤.html#bridge">安装步骤</a>。日常源码同步、编辑和检查可以直接在 Nexus 完成。需要已登录页签的操作会指明当前动作；按下节完成配对后继续。</p><h3 id="4-2-启动与验证">4.2 启动与配对</h3><ol><li>更换本地数据目录前，在持有旧 Bridge 服务的 Nexus 窗口点击“项目总览 → … → 停止浏览器增强”，等待停止；同一端口不能同时监听两套数据目录。端口仍被占用时，按<a href="GuthonCodeTool_QA.html?q=EADDRINUSE">端口占用问答</a>核对原窗口和进程。</li><li>在目标数据目录对应的 Nexus 窗口点击“项目总览 → … → 启动浏览器增强”（命令面板名称为“Guthon Nexus: 启动 Guthon Bridge”），等待启动成功，再点击“复制配对令牌”。</li><li>打开 Chrome 扩展弹窗后，“Bridge 配对设置”默认展开。填写与 Nexus 相同的端口，粘贴配对令牌，再点击“保存并连接”。确认显示“Bridge 配对成功”后，可点击标题收起配对设置。</li><li>更新或重新加载 Chrome 扩展后，先保存平台编辑再刷新平台页面；执行一次所需的只读定位，核对返回工作区与对象。</li></ol><h3 id="4-3-使用网页辅助">4.3 使用网页辅助</h3>
 <p>在受支持的谷神页面，可以复制字段、滚动列表和<span id="bridge-tab-sort">拖动标签排序</span>。单击谷神页面左下角的“Bridge”标题可收起或展开工具栏。按住标题可将工具栏拖到合适的位置，刷新页面后回到左下角。与 Nexus 配对并匹配项目后，工具栏显示该同步方式和页签支持的操作。模块开发中的“字段平移”包含“复制字段”和“粘贴字段”。在“IDE联动”中，点击“定位本地源码”在 Nexus 打开当前 PAGE 或过程函数。DATABASE 项目在模块开发打开目标 PAGE 并选中组件后，可点击“粘贴本地改动”。弹窗中的“源码刷新与导出”默认收起。打开过程函数后可导出已保存的正文，并查看导出目录。适用范围见<a href="GuthonCodeTool_全功能说明.html#8-1-页面能力">Bridge 功能说明</a>。</p>
 <p id="bridge-procedure-navigation">在模块开发的页面后台脚本中，按住 Ctrl（macOS 为 Cmd）点击可识别的过程函数调用。过程函数打开后，点击页面顶部浮条的“返回页面”，回到发起跳转的 PAGE。</p>
-<p id="bridge-call-relations">在谷神打开服务组件或过程函数，在 Bridge 工具栏的“页面工具”中点击“调用关系”。选择“查上级”查看当前账号在多个系统中可见的调用方，或选择“查下级”查看该对象调用的服务组件和过程函数。选择结果可在平台打开对象，点击“查看调用关系”可继续查下一层。扫描期间可取消。<a href="GuthonCodeTool_全功能说明.html#bridge-call-relations-reference">查询范围和结果来源</a>。</p>
+<p id="bridge-call-relations">在谷神打开服务组件或过程函数，在 Bridge 工具栏的“页面工具”中点击“调用关系”。选择“查下级”，查看该对象调用的服务组件和过程函数。需要“查上级”时，先配对 Bridge 并在匹配的 Nexus 工作区更新需要纳入查询的源码，再点击“查上级”查看候选调用方及核对结果。选择结果可在平台打开对象，点击“查看调用关系”可继续查下一层。查询期间可取消。<a href="GuthonCodeTool_全功能说明.html#bridge-call-relations-reference">查询范围和结果来源</a>。</p>
 </section>
 
 <section class="wiki-section">
@@ -553,7 +553,7 @@ codex mcp get guthon-source-helper</code></pre></div>
 </ol>
 <p>完整输入、核对范围和恢复机制见<a href="GuthonCodeTool_全功能说明.html#svn-api-migration-reference">SVN 切换参考</a>。</p>
 <h4 id="workspace-move-delete">移动本地数据目录或删除工作区</h4>
-<p>移动已有 API 环境时，先完成运行中的操作并关闭相关窗口。将原 <code>config/</code> 和完整开发目录复制到新的本地数据根，保留项目源码、API 基线和本地修改。所需的凭据迁移材料保存在私有位置。核对项目登记中的自定义绝对路径，指向相应的新位置，再<a href="#api-project-data-directory">重新连接</a>。确认原项目可以查看源码和修改后，再处理旧目录。升级后如 AI 客户端仍保留失效的旧源码服务配置，先核对该客户端的实际配置再移除。安装器保留已有人工配置。删除工作区前先审阅范围与保留内容。</p>
+<p>移动已有 API 环境时，先完成运行中的操作并关闭相关窗口。将原 <code>config/</code> 和完整开发目录复制到新的本地数据根，保留项目源码、API 基线和本地修改。所需的凭据迁移材料保存在私有位置。核对项目登记中的自定义绝对路径，指向相应的新位置，再<a href="#api-project-data-directory">重新连接</a>。确认原项目可以查看源码和修改后，再处理旧目录。升级后如 AI 客户端仍保留失效的旧源码服务配置，先核对该客户端的实际配置再移除。删除工作区前先审阅范围与保留内容。</p>
 <h4 id="index-storage">索引空间</h4><p>索引是派生数据；整理前核对项目并保留源码和基线。</p><h3 id="7-3-常见问题">7.3 遇到问题</h3><p>查看当前构建、首条错误及目标身份，在<a href="GuthonCodeTool_QA.html">问题解决中心</a>按关键词搜索。</p><h3 id="7-4-验收清单">7.4 首次使用检查</h3><p>分别确认工具启动、项目登录、范围、拉取与索引、编辑上传回读以及平台业务结果；各项互不替代。</p>
 </section>
 

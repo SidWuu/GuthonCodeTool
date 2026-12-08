@@ -2,14 +2,12 @@
 
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
-
-from build_installer_components import archive_directory
-
 
 class DatabaseQueryVerifySkillTest(unittest.TestCase):
     def test_packaged_plan_validates_from_shared_development_root(self):
@@ -23,8 +21,7 @@ class DatabaseQueryVerifySkillTest(unittest.TestCase):
                                cwd=workspace_root, capture_output=True, text=True)
         self.assertEqual(setup.returncode, 0, setup.stderr)
 
-        archive = home / f"{name}.zip"
-        archive_directory(repo / "skills" / name, archive, name)
+        archive = shutil.make_archive(str(home / name), "zip", root_dir=repo / "skills", base_dir=name)
         with zipfile.ZipFile(archive) as bundle:
             self.assertIn(f"{name}/SKILL.md", bundle.namelist())
             sample = home / "sample-plan.json"
