@@ -81,6 +81,46 @@ test('DATABASE PAGE sends the designer JSON form and preserves an explicit save 
     assert.equal(f.calls.length, 3);
 });
 
+test('a first DATABASE PAGE save rechecks the native body and empty version before posting', async () => {
+    const f = fixture();
+    const payload = {systemId:'SYS-1', pageId:'PG-1', pageAlias:'demo.source', pageType:'2'};
+    let bean = f.page, version = null;
+    f.box.TextEncoder = TextEncoder;
+    f.box.fetch = async (url, options) => {
+        const body = Object.fromEntries(options.body);
+        f.calls.push({url, body});
+        let data;
+        if (url.endsWith('/models/list.htm')) data = {list:[f.page]};
+        else if (url.endsWith('/getPageModuleXml.htm')) data = {bean, version};
+        else data = {version:'first-version'};
+        return {ok:true, text:async () => JSON.stringify({code:0, data})};
+    };
+    const original = await f.run({...payload, action:'database-read'});
+    assert.equal(original.version, '');
+    const evidence = {operationId:'a'.repeat(64), expectedVersion:original.version,
+        expectedContent:original.content, content:JSON.stringify({...f.page, title:'Candidate'})};
+    const save = () => f.run({...payload, action:'database-save', evidence});
+    bean = {...f.page, title:'Unversioned remote edit'};
+    assert.equal((await save()).rejected, 'PLATFORM_CONTENT_CHANGED');
+    bean = f.page;
+    version = 'generated-after-read';
+    assert.equal((await save()).rejected, 'PLATFORM_VERSION_CHANGED');
+    version = false;
+    assert.match((await f.run({...payload, action:'database-read'})).message, /未返回可核对的 PAGE 源码版本字段/);
+    version = undefined;
+    bean = undefined;
+    assert.match((await f.run({...payload, action:'database-read'})).message, /PAGE 原生源码与已核对的页面身份不一致/);
+    assert.equal(f.calls.some(call => call.url.endsWith('/savePageModuleXml.htm')), false);
+
+    bean = f.page;
+    assert.equal((await f.run({...payload, action:'database-read'})).version, '');
+    assert.equal((await save()).version, 'first-version');
+    const saves = f.calls.filter(call => call.url.endsWith('/savePageModuleXml.htm'));
+    assert.equal(saves.length, 1);
+    assert.equal(saves[0].body.pageVersion, '');
+    assert.equal(saves[0].body.json, evidence.content);
+});
+
 
 test('delete reads back explicit absence and sends the mutation only once', async () => {
   const f=fixture();const inspected=await f.run({action:'inspect',pageId:'PG-1'});f.calls.length=0;

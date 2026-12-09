@@ -155,7 +155,7 @@ test('new and initialized projects save scope without pulling or indexing',async
     assert.ok(messages.every(message=>/同步范围已保存.*更新源码/.test(message)));
   } finally {await api.dispose();}
 });
-function scopeFixture(t,{cancelAt,scopeFailure,scopeResult,statusFailure=false,partial=false,dirty=false,noIndex=false,watchEvents=false,viewScm=false}={}) {
+function scopeFixture(t,{cancelAt,scopeFailure,scopeResult,statusFailure=false,partial=false,dirty=false,noIndex=false,watchEvents=false,viewScm=false,beforeIndex}={}) {
   const events=[],errors=[],warnings=[],reports=[],logs=[],handlers=new Map(),documents=dirty?[{uri:{scheme:'file',fsPath:'/checkout/systems/OLD/pages/main/P/p.xml'},isDirty:true,version:3}]:[];
   let picks=0,releaseScope,changeHandler;const settings={allSystems:false,systemIds:['OLD'],dataSourceIds:[],serverUrl:'https://fixture.invalid'};
   const pendingScope={allSystems:false,systemIds:['NEW'],dataSourceIds:[]};
@@ -179,7 +179,14 @@ function scopeFixture(t,{cancelAt,scopeFailure,scopeResult,statusFailure=false,p
     window:{showQuickPick:async items=>{picks++;if(cancelAt===picks)return undefined;return picks===1?items.filter(x=>x.systemId==='NEW'):[];},
       withProgress:async(_options,fn)=>{events.push({action:'progress'});return fn();},showTextDocument:async()=>{},showErrorMessage:async message=>errors.push(message),showWarningMessage:async(message,options)=>(warnings.push({message,options}),viewScm?'查看本地修改':undefined)}};
   if(watchEvents) {vscode.RelativePattern=class{};vscode.workspace.createFileSystemWatcher=()=>({onDidChange:fn=>{changeHandler=fn;},onDidCreate(){},onDidDelete(){},dispose(){}});}
-  const primary={request:async(_tool,_command,args,_key,input)=>{events.push({action:args[0],input});if(watchEvents && args[0]==='index')return {ok:true,updatedPaths:input.paths.filter(p=>p.endsWith('changed.xml')),indexGeneration:'pulled',unchanged:false,complete:true};throw Error(args[0]);}};
+  const primary={request:async(_tool,_command,args,key,input)=>{
+    events.push({action:args[0],key,input});
+    if(watchEvents && args[0]==='index') {
+      await beforeIndex?.(input);
+      return {ok:true,updatedPaths:input.paths.filter(p=>p.endsWith('changed.xml')),indexGeneration:'pulled',unchanged:false,complete:true};
+    }
+    throw Error(args[0]);
+  }};
   const api=activateApi({vscode,context:{subscriptions:[]},getTool:async()=>({toolPath:'/fake',toolHome:'/data'}),processClient:primary,onUpdated:()=>events.push({action:'card'}),
     getOutput:()=>({show(){},appendLine:line=>logs.push(line),showResult:(title,lines)=>reports.push([title,...lines].join('\n'))})});
   api.sourceTree.syncWorkspaces([{workspaceKey:'projects.A',checkoutPath:'/checkout'}]);
@@ -243,6 +250,55 @@ test('scope events are replayed after both successful and rejected publication',
     assert.deepEqual(indexes[1].input.paths,[changed]);
     if(failed)assert.match(f.warnings[0].message,/已保留这些文件/);else assert.deepEqual(f.errors,[]);await f.api.dispose();t.mock.restoreAll();
   }
+});
+test('an already queued file event waits for a single source update before checking the index',async t=>{
+  const f=scopeFixture(t,{watchEvents:true});
+  const key='projects.A', changed='systems/NEW/pages/main/PG/changed.xml';
+  await f.api.sourceTree.ensureWorkspace(key);
+  f.change(changed);
+  const pending=f.handlers.get('gushenCompletion.pullApiSource')(key);
+  while(!f.events.some(x=>x.action==='pull')) await new Promise(resolve=>setImmediate(resolve));
+  try {
+    await new Promise(resolve=>setTimeout(resolve,350));
+    const other=await f.api.run('projects.B','index',{paths:[changed]});
+    assert.deepEqual(other.updatedPaths,[changed]);
+    assert.equal(f.events.some(x=>x.action==='index' && x.key===key),false);
+  } finally {
+    f.releaseScope();
+    await pending;
+    await f.api.dispose();
+  }
+  assert.deepEqual(f.events.filter(x=>x.action==='index' && x.key===key).map(x=>x.input),[
+    {paths:[changed],checkOnly:true,compareIndex:true},
+    {paths:[changed]},
+  ]);
+  assert.deepEqual(f.errors,[]);
+});
+test('a single source update starts after an in-flight background index write',async t=>{
+  let started, release;
+  const writing=new Promise(resolve=>{started=resolve;});
+  const finishWrite=new Promise(resolve=>{release=resolve;});
+  const f=scopeFixture(t,{watchEvents:true,beforeIndex:input=>{
+    if(!input.checkOnly) {started();return finishWrite;}
+  }});
+  const key='projects.A';
+  await f.api.sourceTree.ensureWorkspace(key);
+  f.change('systems/NEW/pages/main/PG/changed.xml');
+  await writing;
+  const pending=f.handlers.get('gushenCompletion.pullApiSource')(key);
+  while(!f.events.some(x=>x.action==='progress')) await new Promise(resolve=>setImmediate(resolve));
+  try {
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(f.events.some(x=>x.action==='pull'),false);
+  } finally {
+    release();
+    while(!f.events.some(x=>x.action==='pull')) await new Promise(resolve=>setImmediate(resolve));
+    f.releaseScope();
+    await pending;
+    await f.api.dispose();
+  }
+  assert.equal(f.events.filter(x=>x.action==='pull').length,1);
+  assert.deepEqual(f.errors,[]);
 });
 test('post-save scope failure preserves backend message and refreshes current state',async t=>{
   const f=scopeFixture(t,{scopeFailure:{code:'API_SCOPE_APPLY_PARTIAL',message:'范围可能已保存，索引尚未更新'}});await f.handlers.get('gushenCompletion.pullApiSource')('projects.A');

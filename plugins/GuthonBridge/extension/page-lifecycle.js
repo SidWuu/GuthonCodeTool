@@ -92,8 +92,16 @@ async function runPageLifecycle(payload) {
         }
         if (page?.pageId !== payload.pageId || !systems.has(page.systemId)) throw new Error('PAGE 不属于当前平台系统上下文');
         const source = await checked('/develop/dev/pages/getPageModuleXml.htm', {pageId:payload.pageId});
-        if (source.version === undefined || source.version === null) throw new Error('平台未返回 PAGE 源码版本，不能取得生命周期租约');
-        sourceVersion = String(source.version);
+        if (databasePage) {
+          if (source.version != null && !['string', 'number'].includes(typeof source.version)) {
+            throw new Error('谷神未返回可核对的 PAGE 源码版本字段。请保留本地改动，在谷神原生设计器核对当前页面和版本。');
+          }
+          // Some deployments omit a null version from the response.
+          sourceVersion = String(source.version ?? '');
+        } else {
+          if (source.version === undefined || source.version === null) throw new Error('平台未返回 PAGE 源码版本，不能取得生命周期租约');
+          sourceVersion = String(source.version);
+        }
         nativeModel = source.bean;
         if (recoveredPageInfo || pointer || databasePage) {
           const bean = source.bean;
@@ -129,6 +137,11 @@ async function runPageLifecycle(payload) {
         if (hasDraft) return {operationId:evidence.operationId, rejected:'PAGE_DRAFT_PENDING'};
         if (sourceVersion !== evidence.expectedVersion) {
           return {operationId:evidence.operationId, rejected:'PLATFORM_VERSION_CHANGED'};
+        }
+        // The original designer posts pageVersion= when its native version is null.
+        // Compare another read from the same endpoint immediately before that save.
+        if (sourceVersion === '' && JSON.stringify(nativeModel) !== evidence.expectedContent) {
+          return {operationId:evidence.operationId, rejected:'PLATFORM_CONTENT_CHANGED'};
         }
         const candidate = JSON.parse(evidence.content);
         if (candidate?.pageId !== pageId || String(candidate.pageType) !== pageType

@@ -172,9 +172,11 @@ def open_document(workspace, path, ttl_seconds=1800):
         }
 
 
-def preview(workspace, lease_id, content=None, operations=None):
+def preview(workspace, lease_id, content=None, operations=None, *, inheritance=None):
     if (content is None) == (operations is None):
         raise ValueError("provide exactly one of content or operations")
+    if inheritance is not None and operations is None:
+        raise ValueError("PAGE inheritance requires one text operation")
     directory = _directory(workspace)
     with file_lock(directory / "documents.lock"):
         lease = _lease(workspace, lease_id)
@@ -193,7 +195,11 @@ def preview(workspace, lease_id, content=None, operations=None):
         if operations is not None:
             if not is_page:
                 raise ValueError("PAGE operations require a PAGE source")
-            if fmt == "native-xml":
+            if inheritance is not None:
+                from .page import candidate_for
+
+                candidate = candidate_for(workspace, item, {"operations": operations, "inheritance": inheritance})
+            elif fmt == "native-xml":
                 from . import native_page
 
                 candidate = native_page.apply_operations(item["content"], operations)
@@ -206,6 +212,8 @@ def preview(workspace, lease_id, content=None, operations=None):
             ):
                 raise ValueError("content exceeds the document limit")
             candidate = content
+        before_source, after_source = item["content"], candidate
+        diff_pointer = ""
         if is_page:
             if fmt == "native-xml":
                 from . import native_page
@@ -221,6 +229,12 @@ def preview(workspace, lease_id, content=None, operations=None):
                 raise ApiError(
                     "API_PAGE_PARENT_READONLY", "PAGE 身份和继承父节点不可修改"
                 )
+            if inheritance is not None:
+                from common.page_projection import pointer_value
+
+                diff_pointer = inheritance["jsonPointer"]
+                before_source = pointer_value(before, diff_pointer)
+                after_source = pointer_value(after, diff_pointer)
         if item["metadata"].get("sourceType") == "module-parameter":
             from .content import validate_candidate
             validate_candidate(item["path"],item["metadata"],ApiStore(workspace).baseline(item["path"]),candidate)
@@ -228,10 +242,10 @@ def preview(workspace, lease_id, content=None, operations=None):
         preview_id = uuid.uuid4().hex
         diff = "".join(
             difflib.unified_diff(
-                item["content"].splitlines(keepends=True),
-                candidate.splitlines(keepends=True),
-                fromfile="before",
-                tofile="after",
+                before_source.splitlines(keepends=True),
+                after_source.splitlines(keepends=True),
+                fromfile="before" + diff_pointer,
+                tofile="after" + diff_pointer,
             )
         )
         record = {

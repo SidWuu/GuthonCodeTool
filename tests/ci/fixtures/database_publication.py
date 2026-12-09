@@ -13,7 +13,7 @@ from common.database_node_sync import sync_verified_source
 from common.runtime_paths import runtime_home_context
 
 
-def setup(home, ordinary_page_alias=None, empty_procedure=False):
+def setup(home, ordinary_page_alias=None, empty_procedure=False, first_page_type=None):
     for args in (["setup", "--no-team-sync"], ["workspace-create"]):
         with patch("sys.stdin") as stdin:
             stdin.read.return_value = json.dumps({"id": "database-fixture", "name": "Fixture", "sourceMode": "database"})
@@ -45,7 +45,7 @@ def setup(home, ordinary_page_alias=None, empty_procedure=False):
     with closing(legacy_source.connect_index_for_workspace(workspace)) as conn, conn:
         legacy_source.upsert_source(conn, row, workspace["layer"], workspace["scopeId"],
                                     workspace["projectId"], workspace["config"], scope, workspace=workspace)
-        for page_id, page_type in (("PG-FORM", 1), ("PG-SERVICE", 0)):
+        for page_id, page_type in (("PG-FORM", first_page_type or 1), ("PG-SERVICE", 0)):
             model = {"pageId": page_id, "pageType": page_type,
                      "compScript": "#return('old')", "runInTran": 1}
             if page_type:
@@ -57,10 +57,14 @@ def setup(home, ordinary_page_alias=None, empty_procedure=False):
                 }}]}
             else:
                 model["pageAliasId"] = page_id
+            if page_type == 3:
+                model["modalSaveBnt"] = {"name": "Save"}
+                model["views"]["rows"][0]["component"]["datasource"]["pks"] = [{"fieldId": "FORM_PK"}]
             page = {"source_table": "page", "source_id": page_id, "fun_id": "",
                     "source_alias_id": ordinary_page_alias if page_type else model.get("pageAliasId"),
                     "source_name": page_id, "system_id": "SYS-1",
-                    "source_content": json.dumps(model), "version_mac": "page-v1"}
+                    "source_content": json.dumps(model),
+                    "version_mac": None if page_type and first_page_type else "page-v1"}
             legacy_source.upsert_source(conn, page, workspace["layer"], workspace["scopeId"],
                                         workspace["projectId"], workspace["config"], scope, workspace=workspace)
             (home / f"{page_id}.json").write_text(json.dumps(page), encoding="utf-8")
@@ -103,6 +107,9 @@ def refresh(home):
         assert "COALESCE(NULLIF(p.PAGE_ALIAS_ID, ''), p.PAGE_ID)" in cursor.execute.call_args.args[0]
     with closing(legacy_source.connect_index_for_workspace(workspace)) as conn:
         assert conn.execute("SELECT state_value FROM gusen_sync_state WHERE state_key='last_success_time'").fetchone()[0] == "unchanged"
+        if is_page and result["verified"]:
+            indexed = conn.execute("SELECT version_mac FROM gusen_source_record WHERE source_id=?", (identity["source_id"],)).fetchone()
+            assert indexed["version_mac"] == version
     print(json.dumps(result))
 
 
@@ -114,5 +121,7 @@ if __name__ == "__main__":
             setup(home, ordinary_page_alias="fixture.form")
         elif action == "setup-empty-procedure":
             setup(home, empty_procedure=True)
+        elif action in {"setup-first-form", "setup-first-dialog"}:
+            setup(home, first_page_type=3 if action == "setup-first-dialog" else 1)
         else:
             {"setup": setup, "refresh": refresh}[action](home)

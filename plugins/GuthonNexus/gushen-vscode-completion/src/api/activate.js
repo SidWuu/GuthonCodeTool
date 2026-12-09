@@ -67,6 +67,7 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
   const statusEpochs = new Map();
   const sessionRequests = new Map();
   const lastStatus = new Map();
+  const sourceIndexRequests = new Map();
   let requestLifecycle=0;
   const authentications=new Map();
   const credentialStore=loginStore || new ApiLoginStore(context.globalStorageUri?.fsPath);
@@ -183,11 +184,21 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
       const request=invoke().finally(()=>{if(sessionRequests.get(sessionKey)===request) sessionRequests.delete(sessionKey);});
       sessionRequests.set(sessionKey,request);return request;
     }
-    if(action==='pull' || action==='scope-apply') {
-      sourceUpdate=invoke();
-      try {return await sourceUpdate;} finally {sourceUpdate=undefined;}
+    const updatesSource=action==='pull' || action==='scope-apply';
+    if(!updatesSource && action!=='index' && action!=='index-repair') return invoke();
+
+    // Pull and local index commands run in separate ToolHosts but share the checkout lock.
+    const queueKey=JSON.stringify([current.tool.toolHome,key]);
+    const previous=sourceIndexRequests.get(queueKey);
+    const request=previous ? previous.then(invoke,invoke) : invoke();
+    sourceIndexRequests.set(queueKey,request);
+    if(updatesSource) sourceUpdate=request;
+    try {
+      return await request;
+    } finally {
+      if(sourceIndexRequests.get(queueKey)===request) sourceIndexRequests.delete(queueKey);
+      if(sourceUpdate===request) sourceUpdate=undefined;
     }
-    return invoke();
   };
   let mcpSessionHost=new (require('./mcp-session-host').McpSessionHost)({run});
   const editorState = new ApiEditorState({vscode,run:(key,_action,input)=>stateClient.run(key,'api',['editor-state','--stdin'],input),onError:error=>vscode.window.showErrorMessage(`编辑状态登记失败：${error.message}`)});

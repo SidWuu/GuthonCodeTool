@@ -1001,7 +1001,7 @@ class DatabaseWorkcopyBaselineTest(LegacyDatabaseWorkspaceCase):
         with closing(legacy_source.connect_index_for_workspace(workspace)) as conn:
             self.assertEqual("unchanged", conn.execute("SELECT state_value FROM gusen_sync_state WHERE state_key='last_success_time'").fetchone()[0])
 
-    def test_verified_page_refresh_equates_only_root_dialog_save_button_defaults(self):
+    def test_verified_page_refresh_equates_scoped_dialog_button_and_datasource_key_defaults(self):
         from unittest.mock import MagicMock
 
         workspace = self.register("database")
@@ -1019,9 +1019,11 @@ class DatabaseWorkcopyBaselineTest(LegacyDatabaseWorkspaceCase):
         original = mirror.read_bytes()
         source_model = {**old_model, "modalSaveBnt": {
             "name": "After", "serviceEvents": {"beforeSaveScript": "#return(true)"},
-        }}
-        flags = ("isDisDbClick", "isDisabled", "isHide", "isMoreBnt", "pcAndH5")
-        native_model = {**source_model, "modalSaveBnt": {**source_model["modalSaveBnt"], **dict.fromkeys(flags, 0)}}
+        }, "views": {"rows": [{"component": {"datasource": {"pks": [{"fieldId": "pk"}]}}}]}}
+        flags = ("isDisDbClick", "isDisabled", "isHide", "isMoreBnt", "isProduct", "pcAndH5")
+        native_model = deepcopy(source_model)
+        native_model["modalSaveBnt"].update(dict.fromkeys(flags, 0))
+        native_model["views"]["rows"][0]["component"]["datasource"]["pks"][0]["isPick"] = 0
         identity = {"workspaceKey": key, **{name: row[name] for name in
                     ("source_table", "source_id", "fun_id", "source_alias_id", "system_id")}}
         remote = MagicMock()
@@ -1038,17 +1040,18 @@ class DatabaseWorkcopyBaselineTest(LegacyDatabaseWorkspaceCase):
               patch.object(legacy_source, "db_connect", return_value=nullcontext(remote)),
               patch.object(legacy_source, "resolve_system_scope", return_value={"system_ids": ["SYS-FIXTURE"]}),
               patch.object(legacy_source, "load_model_paths", return_value={})):
-            for value in (1, "0", False, None):
-                with self.subTest(value=value):
-                    modified = deepcopy(native_model)
-                    modified["modalSaveBnt"]["isDisabled"] = value
-                    self.assertFalse(refresh(modified)["verified"])
+            for field in ("isDisabled", "isProduct", "isPick"):
+                for value in (1, "0", False, None):
+                    with self.subTest(field=field, value=value):
+                        modified = deepcopy(native_model)
+                        node = (modified["views"]["rows"][0]["component"]["datasource"]["pks"][0]
+                                if field == "isPick" else modified["modalSaveBnt"])
+                        node[field] = value
+                        self.assertFalse(refresh(modified)["verified"])
             self.assertFalse(refresh({**native_model, "isDisabled": 0})["verified"])
             self.assertFalse(refresh({**native_model, "modalCancelBnt": {"isDisabled": 0}})["verified"])
+            self.assertFalse(refresh({**native_model, "datasource": {"pks": [{"isPick": 0}]}})["verified"])
             modified = deepcopy(native_model)
-            modified["modalSaveBnt"]["isProduct"] = 0
-            self.assertFalse(refresh(modified)["verified"])
-            del modified["modalSaveBnt"]["isProduct"]
             modified["modalSaveBnt"]["serviceEvents"]["beforeSaveScript"] = "#return(false)"
             self.assertFalse(refresh(modified)["verified"])
             self.assertEqual(original, mirror.read_bytes())

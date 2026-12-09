@@ -189,7 +189,7 @@ TOOLS = [
     ),
     _tool(
         "read_inheritance",
-        "读取当前源码的继承投影及父层哈希。",
+        "读取当前源码的继承投影及父层版本。PAGE 传入项目代码节点 jsonPointer，同页父层以返回的 parentPointer 和整页 sourceHash 绑定。按 nextOffset 读完有效源码并核对版本。",
         {**P, "jsonPointer": S, "offset": OFFSET, "maxChars": CHARS},
         ["workspaceKey", "path"],
     ),
@@ -269,16 +269,25 @@ WRITE_TOOLS = [
     ),
     _tool(
         "preview_document",
-        "预览全文或 PAGE 字段、按钮、事件、布局、数据源和节点结构操作；不会写源码。",
+        "预览全文或 PAGE 结构操作，不写源码。修改继承 PAGE 代码时，先用 read_inheritance 读完有效源码，再传单条 text 操作与 inheritance；materialized 为 true 时提交移除继承标记后的完整片段，为 false 时保留活动标记。",
         {
             **W,
             "leaseId": PATH,
             "content": {"type": "string", "maxLength": 500000},
-            "operations": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": 500,
-                "items": {"type": "object"},
+            "operations": PAGE_OPERATIONS,
+            "inheritance": {
+                "description": "仅配合单条 PAGE text 操作。jsonPointer 与操作相同，parentPointer 和 sourceHash 取继承读取结果，同页 parentHash 使用该 sourceHash。涉及 return inherit() 时核对控制流后才可确认。",
+                "type": "object",
+                "properties": {
+                    "jsonPointer": PATH,
+                    "parentPointer": PATH,
+                    "sourceHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                    "parentHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                    "materialized": {"type": "boolean"},
+                    "controlFlowConfirmed": {"type": "boolean"},
+                },
+                "required": ["jsonPointer", "parentPointer", "sourceHash", "parentHash", "materialized"],
+                "additionalProperties": False,
             },
         },
         ["workspaceKey", "leaseId"],
@@ -804,6 +813,7 @@ class ApiMcpServer:
                     args["leaseId"],
                     args.get("content"),
                     args.get("operations"),
+                    inheritance=args.get("inheritance"),
                 )
             if name == "write_document":
                 return documents.write(

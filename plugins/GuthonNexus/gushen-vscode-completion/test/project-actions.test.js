@@ -1,5 +1,29 @@
 const test=require('node:test'),assert=require('node:assert/strict');
-const {showProjectActions,showProjectIndex,projectMenuHandler,projectToolHandler,projectDiagnosisHandler}=require('../src/api/project-actions');
+const {showProjectActions,showProjectIndex,projectMenuHandler,projectSourceHandler,projectToolHandler,projectDiagnosisHandler}=require('../src/api/project-actions');
+
+test('overview source actions dispatch the clicked project without switching or falling back',async()=>{
+  const workspaces=['api','database','svn'].map(sourceMode=>({workspaceKey:'ws_'+sourceMode,sourceMode}));
+  const {WindowWorkspaceSelection}=require('../src/tool-workspace');
+  const calls=[],errors=[];
+  const current={workspaceKey:'ws_current',sourceMode:'api'};
+  const selection=new WindowWorkspaceSelection({getWorkspaces:async()=>[current,...workspaces],getFolders:()=>[],window:{},
+    onChange:()=>assert.fail('the source actions must preserve the selection')});
+  selection.syncScope();
+  selection.key=current.workspaceKey;
+  const vscode={commands:{executeCommand:async(...args)=>calls.push(args)},window:{showErrorMessage:message=>errors.push(message)}};
+  for(const [legacyAction,apiCommand] of [['pull','pullApiSource'],['upload','uploadApiSource']]) {
+    const handler=projectSourceHandler({vscode,selectWorkspace:selection.select.bind(selection),legacyAction,apiCommand,
+      fromOverview:true,onLegacyAction:async(workspace,action)=>calls.push([action,workspace.workspaceKey])});
+    await handler();
+    for(const workspace of workspaces) await handler({kind:'project',key:workspace.workspaceKey});
+  }
+  assert.deepEqual(calls,[
+    ['gushenCompletion.pullApiSource','ws_api'],['pull','ws_database'],['pull','ws_svn'],
+    ['gushenCompletion.uploadApiSource','ws_api'],['upload','ws_database'],['upload','ws_svn'],
+  ]);
+  assert.equal((await selection.current()).workspaceKey,current.workspaceKey);
+  assert.equal(errors.length,2);
+});
 
 test('keyboard fallback presents searchable actions in one grouped picker',async()=>{
   const calls=[],menus=[],p={workspaceKey:'products.A',name:'A'};
@@ -100,7 +124,8 @@ test('all three headers use native title actions with global and project submenu
     'view == gushenCompletion.projectDetails && gushenCompletion.hasCurrentProject');
   const wrappers=[...commands.keys()].filter(command=>command.startsWith('gushenCompletion.projectMenu'));
   assert.deepEqual(contributes.menus.commandPalette.map(x=>x.command).sort(),
-    [...wrappers,'gushenCompletion.exportApiChanges','gushenCompletion.importApiChanges','gushenCompletion.repairApiIndex',
+    [...wrappers,'gushenCompletion.updateOverviewProjectSource','gushenCompletion.uploadOverviewProjectSource',
+      'gushenCompletion.exportApiChanges','gushenCompletion.importApiChanges','gushenCompletion.repairApiIndex',
       'gushenCompletion.filterSourceNode','gushenCompletion.openApiScmGroupSources','gushenCompletion.stageApiScmChanges',
       'gushenCompletion.unstageApiSource','gushenCompletion.openApiChangeInNexus','gushenCompletion.openDatabaseChangeInNexus',
       'gushenCompletion.openSvnChangeInNexus'].sort());

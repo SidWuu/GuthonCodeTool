@@ -155,6 +155,34 @@ test('the synchronized empty version remains available when checking an interrup
     assert.equal(saves, 1);
 });
 
+test('an empty-version PAGE with a lost save response can only be checked on its original receipt', async t => {
+    const directory = fixture(t);
+    const target = {origin:request.target.origin, systemId:'SYS-1', pageId:'PG-FORM',
+        pageAlias:'PG-FORM', pageType:'1', sourceId:'PG-FORM'};
+    const model = title => JSON.stringify({pageId:target.pageId, pageType:1, title});
+    const input = {...request, target, databaseBaseVersion:'', expectedVersion:'', expectedContent:model('original'),
+        content:model('candidate'), reviewedContent:model('candidate'), reviewedWorkcopyHash:'b'.repeat(64)};
+    let saves = 0;
+    const transport = {
+        readPlatform:async () => ({...target, version:'', content:input.expectedContent, canSave:true}),
+        savePlatform:async (_target, evidence) => {
+            assert.equal(evidence.expectedVersion, '');
+            assert.equal(evidence.expectedContent, input.expectedContent);
+            saves++;
+            throw new Error('native response lost');
+        },
+        refreshMirror:async () => assert.fail('an empty platform version cannot advance the mirror'),
+    };
+    assert.equal((await createDatabasePublishJournal(directory, transport).publish(input)).state, 'PLATFORM_UNKNOWN');
+    const restarted = createDatabasePublishJournal(directory, transport);
+    const blocked = await restarted.publish({...input, operationId:'c'.repeat(64)});
+    assert.equal(blocked.reason, 'VERSION_RESERVED');
+    assert.equal(blocked.originalOperationId, input.operationId);
+    assert.equal((await restarted.verify(input.workspaceKey, input.operationId)).reason, 'PLATFORM_BASE_UNCHANGED');
+    assert.equal((await restarted.verify(input.workspaceKey, input.operationId, true)).state, 'CLOSED_UNCHANGED');
+    assert.equal(saves, 1);
+});
+
 test('a new request based on the latest version cannot resend a rebased operation', async t => {
   const directory = fixture(t);
   let writes = 0;

@@ -126,7 +126,8 @@ def candidate_for(workspace, current, payload):
     operations = payload.get("operations")
     inheritance = payload.get("inheritance")
     if (
-        isinstance(operations, list)
+        inheritance is None
+        and isinstance(operations, list)
         and len(operations) == 1
         and isinstance(operations[0], dict)
         and operations[0].get("kind") == "collection"
@@ -224,16 +225,24 @@ def candidate_for(workspace, current, payload):
             raise ApiError("API_INHERITANCE_INVALID", "继承编辑身份或当前源码版本无效")
         pointer = inheritance.get("jsonPointer")
         if (
-            not isinstance(operations, list)
+            not isinstance(pointer, str)
+            or not pointer.startswith("/")
+            or not isinstance(inheritance.get("parentPointer"), str)
+            or not inheritance["parentPointer"].startswith("/")
+            or not isinstance(operations, list)
             or len(operations) != 1
             or not isinstance(operations[0], dict)
+            or set(operations[0]) != {"kind", "jsonPointer", "content"}
             or operations[0].get("kind") != "text"
             or operations[0].get("jsonPointer") != pointer
         ):
             raise ApiError(
                 "API_INHERITANCE_INVALID", "继承编辑必须绑定一个明确的代码节点"
             )
-        projection = read_inheritance(workspace, current["path"], pointer, 0, 1)
+        try:
+            projection = read_inheritance(workspace, current["path"], pointer, 0, 1)
+        except KeyError as error:
+            raise ApiError("API_INHERITANCE_INVALID", "当前 PAGE 没有该项目代码节点") from error
         if (
             projection.get("status") != "ACTIVE"
             or projection.get("sourceHash") != current["sourceHash"]

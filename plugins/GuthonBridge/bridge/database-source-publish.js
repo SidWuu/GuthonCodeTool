@@ -180,7 +180,8 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
               && publicationFingerprint(record, actualHash) === record.fingerprint) {
             if (fs.existsSync(`${file}.native-rejection`)) {
               const rejection = JSON.parse(fs.readFileSync(`${file}.native-rejection`, 'utf8'));
-              return recordUnwritten(file, record, {state:'NOT_WRITTEN', reason:'PLATFORM_SAVE_REJECTED', ...rejection});
+              return recordUnwritten(file, record, {state:'NOT_WRITTEN',
+                reason:record.expectedVersion === '' ? 'PAGE_FIRST_SAVE_REJECTED' : 'PLATFORM_SAVE_REJECTED', ...rejection});
             }
             if (closeUnchanged) {
               return recordUnwritten(file, record, {state:'CLOSED_UNCHANGED', reason:'PLATFORM_BASE_UNCHANGED'});
@@ -188,7 +189,8 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
             return {...read(file), reason:'PLATFORM_BASE_UNCHANGED'};
           }
           if (closeUnchanged) throw new Error('谷神已返回保存回执，或源码与上传前不一致。请重新检查上传结果。');
-          if (!actualHash || !actual.version || actual.version === record.expectedVersion) return statusWithReceipt(file);
+          if (!actualHash || typeof actual.version !== 'string' || !actual.version || actual.version.length > 128
+              || actual.version === record.expectedVersion) return statusWithReceipt(file);
           const provenByVersion = !!accepted?.version && actual.version === accepted.version;
           if (accepted?.version ? !provenByVersion
             : accepted?.acknowledged !== true && actual.appliedOperationId !== record.operationId) {
@@ -242,8 +244,11 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
       const file = location(workspaceKey, operationId);
       const target = Object.fromEntries([...identityFields(requested), 'sourceId'].map(key => [key, requested?.[key]]));
       const maxBytes = target.pageId ? MAX_PAGE_BYTES : 196608;
+      const emptyPageBase = target.pageId && reviewedContent !== undefined && reviewedWorkcopyHash
+          && (databaseBaseVersion === '' || databaseBaseVersion === null);
       if (Object.values(target).some(value => typeof value !== 'string' || !value || value.length > 256)
-          || [databaseBaseVersion, expectedVersion].some(value => typeof value !== 'string' || !value || value.length > 128)
+          || (!emptyPageBase && (typeof databaseBaseVersion !== 'string' || !databaseBaseVersion || databaseBaseVersion.length > 128))
+          || typeof expectedVersion !== 'string' || expectedVersion.length > 128 || (!expectedVersion && !emptyPageBase)
           || [expectedContent, content, ...(reviewedContent === undefined ? [] : [reviewedContent])]
             .some(value => typeof value !== 'string' || Buffer.byteLength(value) > maxBytes)) {
         throw new Error('源码上传需要明确目标、版本及符合大小限制的正文');
@@ -271,12 +276,14 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
         ? {emptyBaseVersion} : undefined;
       const before = await publicationStep({workspaceKey, operationId, target}, '保存前回读', () => readPlatform(target, emptyBase));
       verifyIdentity(target, before);
-      if (typeof before.version !== 'string' || !before.version || before.version.length > 128
+      if (typeof before.version !== 'string' || (!before.version && !target.pageId) || before.version.length > 128
           || typeof before.content !== 'string' || Buffer.byteLength(before.content) > maxBytes) {
         throw new Error('谷神回读缺少可核对的版本，或正文为空或超过大小限制');
       }
       let reason;
-      if (sourceHash(target, before.content) !== expectedHash) {
+      if (before.version !== expectedVersion && (!expectedVersion || !before.version)) {
+          reason = 'PLATFORM_VERSION_CHANGED';
+      } else if (sourceHash(target, before.content) !== expectedHash) {
           reason = before.version !== expectedVersion ? 'PLATFORM_VERSION_CHANGED' : 'PLATFORM_CONTENT_CHANGED';
       } else if (before.canSave !== true) {
           reason = target.pageId ? 'PAGE_DRAFT_PENDING'
@@ -311,7 +318,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
       try {
         const receipt = await publicationStep(record, '平台保存', () => savePlatform(target, {
           operationId, expectedVersion:dispatchVersion, content: target.pageId ? content : content.replaceAll('\r\n', '\n'),
-          ...(!target.pageId ? {expectedContent:before.content} : {}),
+          ...(!target.pageId || dispatchVersion === '' ? {expectedContent:before.content} : {}),
           ...(record.emptyBaseVersion ? {emptyBaseVersion:record.emptyBaseVersion} : {}),
         }));
         if (receipt?.operationId === operationId) {

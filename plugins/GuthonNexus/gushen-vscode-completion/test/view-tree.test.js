@@ -131,8 +131,8 @@ test('context commands preserve the API layout condition and project capabilitie
   assert(source.includes('gushenCompletion.showApiProcedureFlat'));
   assert(!source.includes('gushenCompletion.showApiProcedureTree'));
   for(const mode of ['api','svn','database']) {
-    assert.deepEqual(contextCommands('gushenCompletion.projectOverview','guthonProject.project.'+mode,vscode).map(action=>action.command),
-      ['gushenCompletion.deleteWorkspace']);
+    assert.deepEqual(contextCommands('gushenCompletion.projectOverview','guthonProject.project.'+mode,vscode).map(action=>action.label),
+      ['更新源码','上传源码','删除工作区']);
   }
   assert.deepEqual(contextCommands('gushenCompletion.projectOverview','guthonProject.project',vscode),[]);
 });

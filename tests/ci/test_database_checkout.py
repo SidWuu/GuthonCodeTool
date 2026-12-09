@@ -282,6 +282,30 @@ class DatabaseCheckoutTest(WorkspaceCase):
                 self.assertIn("当前项目 → 上传源码", saved["nextStep"])
                 self.assertEqual(saved["sourceHash"], call("database_read_workcopy", **identity)["data"]["sourceHash"])
 
+    def test_first_page_upload_requires_a_synchronized_body_separate_from_the_local_edit(self):
+        model = {"pageId": "PG", "pageType": 1, "label": "original"}
+        self.sync(pages=[{**self.page, "source_content": json.dumps(model), "version_mac": None}])
+        identity = self.identity("page")
+        original = self.local("edit-read", identity)
+        saved = self.local("edit-save", identity, sourceHash=original["sourceHash"],
+                           content=json.dumps({**model, "label": "local"}))
+        request = {**identity, "compareMirror": True}
+        reviewed = self.local("publish-preview", identity, compareMirror=True)
+        self.assertEqual("", reviewed["databaseBaseVersion"])
+        self.assertEqual(saved["sourceHash"], reviewed["sourceHash"])
+        self.assertEqual(model, json.loads(reviewed["baseContent"]))
+
+        row, = self.conn.execute("SELECT * FROM gusen_source_record WHERE source_table='page'").fetchall()
+        baseline = database_checkout._path(self.workspace, row)
+        baseline.unlink()
+        with self.assertRaisesRegex(ValueError, "缺少与索引版本一致的 DATABASE 基线"):
+            database_workcopy_edit.run(self.workspace, self.config, "publish-preview", request)
+        target = self.workspace["checkoutPath"] / identity["sourcePath"]
+        self.assertEqual(saved["sourceHash"], hashlib.sha256(target.read_bytes()).hexdigest())
+        target.rename(target.with_name("draft.json"))
+        with self.assertRaisesRegex(ValueError, "checkout 文件缺失"):
+            database_workcopy_edit.run(self.workspace, self.config, "publish-preview", request)
+
     def test_changed_page_readback_accepts_actual_source_and_keeps_edits_since_review(self):
         base = json.dumps({"pageId": "PG", "pageType": 1, "first": 0, "second": 0, "third": 0})
         row = {**self.page, "source_content": base, "version_mac": "v1"}
@@ -332,6 +356,26 @@ class DatabaseCheckoutTest(WorkspaceCase):
         upload = self.local("publish-preview", identity, compareMirror=True)
         self.assertEqual(json.loads(changed["content"]), json.loads(upload["content"]))
         self.assertEqual("CLEAN", self.local("reapply-preview", identity, **selected)["state"])
+
+    def test_adopt_page_mirror_accepts_hydrated_project_flag_only(self):
+        base = {"pageId": "PG", "pageType": 1, "title": "Before"}
+        self.sync(pages=[{**self.page, "source_content": json.dumps(base), "version_mac": "v1"}])
+        identity = self.identity("page")
+        path = self.workspace["checkoutPath"] / identity["sourcePath"]
+        draft = {**base, "title": "Local", "isProduct": 0}
+        path.write_text(json.dumps(draft), encoding="utf-8")
+        latest = {**base, "title": "Latest"}
+        self.sync(pages=[{**self.page, "source_content": json.dumps(latest), "version_mac": "v2"}])
+        path.write_text(json.dumps({**draft, "isProduct": 1}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "平台身份不一致"):
+            database_workcopy_edit.run(self.workspace, self.config, "merge-preview", {**identity, "resolution": "mirror"})
+        path.write_text(json.dumps(draft), encoding="utf-8")
+        reviewed = self.local("merge-preview", identity, resolution="mirror")
+        self.assertEqual("READY", reviewed["state"])
+        result = self.local("merge-confirm", identity, resolution="mirror", reviewId=reviewed["reviewId"])
+        self.assertEqual("MERGED", result["state"])
+        self.assertEqual(latest, json.loads(path.read_text(encoding="utf-8")))
+        self.assertEqual([], self.changes())
 
     def test_direct_edit_replaces_old_search_hits_and_static_calls(self):
         before = "$vs.proc.invoke('old.call','run');"

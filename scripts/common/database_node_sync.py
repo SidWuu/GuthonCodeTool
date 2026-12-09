@@ -87,15 +87,7 @@ def _page_readback_model(content, source_id, alias):
     from common.database_source_publish import page_publication_model
     from common.database_workcopy_edit import _page
 
-    model = page_publication_model(_page(content, source_id)[1], page_alias=alias)
-    # Native readback fills these defaults even when the stored dialog button omits them.
-    button = model.get("modalSaveBnt")
-    if isinstance(button, dict):
-        for key in ("isDisDbClick", "isDisabled", "isHide", "isMoreBnt", "pcAndH5"):
-            value = button.get(key)
-            if type(value) in (int, float) and value == 0:
-                del button[key]
-    return model
+    return page_publication_model(_page(content, source_id)[1], page_alias=alias, readback=True)
 
 
 def sync_verified_source(workspace, config, identity, *, base_version, database_version, content,

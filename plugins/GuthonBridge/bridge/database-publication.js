@@ -46,13 +46,20 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
         ...(readOnly ? {} : {procedureId:native.procedureId}), sourceId};
     }
     const route = await authorizeTarget(workspaceKey, target, identity.workspaceBinding);
-    return {approval, candidate, identity, context, target, databaseCheckout:route?.workspace?.databaseCheckout === true};
+    const databaseCheckout = route?.workspace?.databaseCheckout === true;
+    const allowEmptyPageVersion = isPage && databaseCheckout && candidate.compareMirror
+      && (candidate.databaseBaseVersion === '' || candidate.databaseBaseVersion === null);
+    return {approval, candidate, identity, context, target, databaseCheckout, allowEmptyPageVersion};
   }
 
-  function checkReadback(target, actual) {
-    if (typeof actual?.version !== 'string' || !actual.version || actual.version.length > 128
-        || Object.keys(target).filter(key => key !== 'sourceId').some(key => target[key] !== actual[key])) {
+  function checkReadback(target, actual, allowEmptyPageVersion) {
+    if (typeof actual?.version !== 'string' || actual.version.length > 128
+        || Object.keys(target).some(key => key !== 'sourceId' && target[key] !== actual[key])) {
       throw new Error('谷神返回的对象身份或版本与上传目标不符。请核对当前项目和源码对象。');
+    }
+    if (actual.version === '' && !allowEmptyPageVersion) {
+      throw new Error(target.pageId ? '谷神当前 PAGE 版本为空，与同步基线不一致。请保留本地改动，同步该节点后重新审阅。'
+        : '谷神未返回可核对的过程函数版本。');
     }
     if (target.pageId && actual.canSave !== true) {
       throw new Error('谷神页面设计器里还有未保存的编辑。请先处理设计器中的草稿，再同步并审阅。');
@@ -84,10 +91,10 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
 
   return {
     async inspectSource(input) {
-      const {approval, candidate, context, target} = await reviewedTarget(input, true);
+      const {approval, candidate, context, target, allowEmptyPageVersion} = await reviewedTarget(input, true);
       const evidence = candidate.emptyBaseVersion ? {emptyBaseVersion:candidate.emptyBaseVersion} : undefined;
       const actual = await browserRequest(context, 'read', target, evidence);
-      checkReadback(target, actual);
+      checkReadback(target, actual, allowEmptyPageVersion);
       if (actual.blockedReason === 'PROCEDURE_INHERITED') throw new Error('谷神当前的过程函数为继承源码，只能查看');
       const native = {...target, ...(target.pageId ? {} : {procedureId:actual.procedureId}), version:actual.version};
       const merge = input.threeWay === true && candidate.compareMirror
@@ -105,7 +112,10 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
           || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(confirmationId))) {
           throw new Error('DATABASE 上传需要有效的确认标识');
       }
-      const {approval, candidate, identity, context, target, databaseCheckout} = await reviewedTarget(input);
+      const {approval, candidate, identity, context, target, databaseCheckout, allowEmptyPageVersion} = await reviewedTarget(input);
+      if (native.version === '' && !allowEmptyPageVersion) {
+        throw new Error('当前同步基线不支持空版本 PAGE 上传，请同步该节点后重新审阅');
+      }
       const operationId = createHash('sha256').update(JSON.stringify(
         [workspaceKey, reviewId, target, native.version, ...(confirmationId ? [confirmationId] : []),
           ...(mergeReviewId === undefined ? [] : [mergeReviewId])])).digest('hex');
@@ -123,7 +133,7 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
         if (recorded) return recorded;
         const evidence = candidate.emptyBaseVersion ? {emptyBaseVersion:candidate.emptyBaseVersion} : undefined;
         const actual = await browserRequest(context, 'read', target, evidence);
-        checkReadback(target, actual);
+        checkReadback(target, actual, allowEmptyPageVersion);
         const merge = await mergeReview(approval, candidate, target, actual);
         if (merge?.state !== 'READY' || merge.reviewId !== mergeReviewId) {
           throw new Error('谷神源码或合并结果已变化，请重新审阅三方合并');

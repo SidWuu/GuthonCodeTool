@@ -924,6 +924,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
       PLATFORM_VERSION_CHANGED:'谷神上的源码版本与审阅时不同。请在源码树右键文件所在分组，选择「同步此节点源码」后再查看差异',
       PLATFORM_CONTENT_CHANGED:'谷神上的源码正文与审阅时不同。请同步此节点并重新比较',
       PLATFORM_SAVE_REJECTED:`谷神拒绝保存${result.platformCode === undefined ? '' : `（返回码 ${result.platformCode}）`}，且回读确认源码未变。请核对${result.target.pageId ? '页面保存权限和页面配置' : '谷神中的签出和保存权限'}后再上传`,
+      PAGE_FIRST_SAVE_REJECTED:`谷神拒绝空版本 PAGE 的首次保存${result.platformCode === undefined ? '' : `（返回码 ${result.platformCode}）`}，且回读确认源码未变。请保留本地修改，在谷神原生设计器核对保存权限。若该环境要求先生成版本，请用原生设计器保存当前平台正文，确认版本已生成后同步该节点，再审阅本地差异`,
       PLATFORM_BASE_UNCHANGED:result.state === 'CLOSED_UNCHANGED'
           ? '可从「上传源码」重新审阅' : '已回读谷神，当前版本和正文仍与上传前一致',
       PAGE_DRAFT_PENDING:'谷神页面设计器里还有未保存的编辑。请先处理设计器中的草稿，再同步并审阅',
@@ -1332,7 +1333,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
       const canEdit = paths.length === 1 && !ready[0].merge && (ready[0].record.needsMerge || ready[0].record.needsReview);
       const details = ready.flatMap(({identity, record, native, merge}) => [
           [identity.documentName, native.origin, native.dataSourceId && `数据源 ${native.dataSourceId}`,
-              databaseTargetLabel(native), `谷神源码版本 ${native.version}`].filter(Boolean).join(' · '),
+              databaseTargetLabel(native), native.version === '' ? '谷神源码版本为空（首次保存）' : `谷神源码版本 ${native.version}`].filter(Boolean).join(' · '),
           ...(paths.length > 1 ? [identity.sourcePath] : []),
           ...(identity.sourceType === 'procedure' ? ['未签出的函数会先由当前配对账号签出。'] : []),
           ...(merge?.state === 'READY' ? [`使用共同基线 ${merge.baseVersion} 生成的三方合并候选。`]
