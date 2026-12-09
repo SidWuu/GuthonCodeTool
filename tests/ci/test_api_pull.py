@@ -156,6 +156,90 @@ class ApiFullPullTest(WorkspaceCase):
                 self.assertEqual({**model["pageSetup"]["pageEvents"], "onOpenScript": "projectOpen();",
                                   "onShowScript": "projectEvent();"}, setup["pageEvents"])
 
+    def test_mcp_previews_and_saves_nonempty_inherited_page_events(self):
+        server = SourceHelperMcpServer(self.home, "fixture", enable_writes=True, enable_platform_tools=False)
+        server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                       "params": {"protocolVersion": "2025-06-18"}})
+        server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        pointer = "/modalSaveBnt/serviceEvents/beforeSaveScript"
+        returning_pointer = "/modalSaveBnt/serviceEvents/afterSaveScript"
+        for suffix, encode, decode in (("json", json.dumps, json.loads),
+                                        ("xml", native_page.encode, native_page.decode)):
+            with self.subTest(format=suffix):
+                page_id = "PG-INHERITED-EVENT-" + suffix
+                path = f"systems/S1/pages/main/{page_id}/{page_id}.{suffix}"
+                model = {"pageId": page_id, "pageType": 1, "notes": "x" * 659_000, "modalSaveBnt": {
+                    "id": "save-button", "name": "保存", "bntType": "save", "bntSubType": 2,
+                    "serviceEvents": {"beforeSaveScript": "before();\n@inherit();\nafter();",
+                                      "afterSaveScript": "return @inherit();"},
+                    "superServiceEvents": {"beforeSaveScript": "product();",
+                                           "afterSaveScript": "return value();"},
+                }}
+                original = encode(model)
+                self.store.publish([source_file(path, original, "page", {
+                    "pageId": page_id, "pageType": 1, "systemId": "S1", "pageSubId": "main"})])
+                lease = self.mcp_tool(server, "api_open_document", path=path)["data"]
+                self.assertGreater(lease["totalChars"], 650_000)
+
+                projection = self.mcp_tool(server, "api_read_inheritance", path=path, jsonPointer=pointer)["data"]
+                self.assertEqual("before();\nproduct();\nafter();", projection["effective"])
+                content = projection["effective"].replace("product();", "projectChange();")
+                inheritance = {"jsonPointer": pointer, "parentPointer": projection["parentPointer"],
+                               "sourceHash": projection["sourceHash"], "parentHash": projection["sourceHash"],
+                               "materialized": True}
+                operation = {"kind": "text", "jsonPointer": pointer, "content": content}
+                args = {"leaseId": lease["leaseId"], "operations": [operation]}
+                rejected = self.mcp_tool(server, "api_preview_document", **args)
+                self.assertIn("unavailable or inherited", rejected["error"]["message"])
+                rejected = self.mcp_tool(server, "api_preview_document", **args,
+                                         inheritance={**inheritance, "parentHash": "0" * 64})
+                self.assertEqual("API_SOURCE_STALE", rejected["error"]["code"])
+                rejected = self.mcp_tool(server, "api_preview_document", **args,
+                                         inheritance={**inheritance, "materialized": False})
+                self.assertEqual("API_INHERITANCE_INVALID", rejected["error"]["code"])
+                rejected = self.mcp_tool(server, "api_preview_document", leaseId=lease["leaseId"],
+                                         operations=[operation, operation], inheritance=inheritance)
+                self.assertEqual("API_INHERITANCE_INVALID", rejected["error"]["code"])
+                retained = self.mcp_tool(server, "api_preview_document", leaseId=lease["leaseId"],
+                                         operations=[{**operation, "content": "projectBefore();\n@inherit();\nafter();"}],
+                                         inheritance={**inheritance, "materialized": False})["data"]
+                self.assertIn("+projectBefore();\n @inherit();", retained["diff"])
+
+                preview = self.mcp_tool(server, "api_preview_document", **args, inheritance=inheritance)["data"]
+                self.assertEqual(original, self.store.read(path)["content"])
+                self.assertIn(pointer, preview["diff"])
+                self.assertIn("-@inherit();\n+projectChange();", preview["diff"])
+                self.assertFalse(preview["diffTruncated"])
+                write_args = {"leaseId": lease["leaseId"], "previewId": preview["previewId"],
+                              "idempotencyKey": "materialize-" + suffix}
+                saved = self.mcp_tool(server, "api_write_document", **write_args)["data"]
+                self.assertEqual(saved["operationId"], self.mcp_tool(server, "api_write_document", **write_args)["data"]["operationId"])
+                actual = self.store.read(path)
+                self.assertEqual(preview["candidateHash"], saved["afterHash"])
+                self.assertEqual(preview["candidateHash"], actual["sourceHash"])
+                expected = deepcopy(model)
+                expected["modalSaveBnt"]["serviceEvents"]["beforeSaveScript"] = content
+                self.assertEqual(expected, decode(actual["content"]))
+
+                lease = self.mcp_tool(server, "api_open_document", path=path)["data"]
+                projection = self.mcp_tool(server, "api_read_inheritance", path=path, jsonPointer=returning_pointer)["data"]
+                args = {"leaseId": lease["leaseId"], "operations": [{"kind": "text", "jsonPointer": returning_pointer,
+                                                                     "content": "return projectValue();"}]}
+                inheritance = {"jsonPointer": returning_pointer, "parentPointer": projection["parentPointer"],
+                               "sourceHash": projection["sourceHash"], "parentHash": projection["sourceHash"],
+                               "materialized": True}
+                rejected = self.mcp_tool(server, "api_preview_document", **args, inheritance=inheritance)
+                self.assertEqual("API_INHERITANCE_REVIEW_REQUIRED", rejected["error"]["code"])
+                preview = self.mcp_tool(server, "api_preview_document", **args,
+                                        inheritance={**inheritance, "controlFlowConfirmed": True})["data"]
+                expected["modalSaveBnt"]["serviceEvents"]["afterSaveScript"] = "unrelatedEdit();"
+                self.store.write(path, encode(expected), actual["sourceHash"])
+                rejected = self.mcp_tool(server, "api_write_document", leaseId=lease["leaseId"],
+                                         previewId=preview["previewId"], idempotencyKey="stale-" + suffix)
+                self.assertEqual("API_SOURCE_STALE", rejected["error"]["code"])
+                self.assertEqual(expected, decode(self.store.read(path)["content"]))
+
     def prepare_page_fixture(self):
         path = "systems/S1/pages/main/PG-EDIT/PG-EDIT.xml"
         model = {"pageId": "PG-EDIT", "pageType": 1, "title": "Native model"}

@@ -17,6 +17,14 @@ _FIELDS = ("source_layer", "scope_id", "project_id", "system_id", "data_source_i
 
 _PAGE_DEFAULTS = json.loads(files("common").joinpath("database_page_defaults.json").read_text(encoding="utf-8"))
 
+# These defaults are hydrated by the native PAGE read endpoint. Keep them
+# local to source database verification so existing publication hashes still match.
+_PAGE_READBACK_DEFAULTS = {
+    **_PAGE_DEFAULTS,
+    "modalSaveBnt": dict.fromkeys(("isDisDbClick", "isDisabled", "isHide", "isMoreBnt", "isProduct", "pcAndH5"), 0),
+    "datasource/pks[]": {**_PAGE_DEFAULTS["datasource/pks[]"], "isPick": 0},
+}
+
 
 def source_identity(workspace, row):
     return {"workspaceKey": workspace["workspaceKey"], **{key: row[key] for key in _FIELDS}}
@@ -28,15 +36,17 @@ def without_verified_page_alias(value, page_alias):
     return value
 
 
-def page_publication_model(value, *, comparable=True, page_alias=None):
+def page_publication_model(value, *, comparable=True, page_alias=None, readback=False):
     native_comparison = comparable and page_alias is not None
+    defaults_by_node = _PAGE_READBACK_DEFAULTS if readback else _PAGE_DEFAULTS
     if native_comparison:
         value = without_verified_page_alias(value, page_alias)
 
     def project(node, location=()):
         if isinstance(node, dict):
-            defaults = (_PAGE_DEFAULTS.get("/".join(location[-2:]), {})
-                        if native_comparison and (not location or location[0] == "views") else {})
+            defaults = {}
+            if native_comparison and (not location or location[0] == "views" or (readback and location == ("modalSaveBnt",))):
+                defaults = defaults_by_node.get("/".join(location[-2:]), {})
             result = {}
             for key, item in node.items():
                 if comparable:

@@ -33,7 +33,8 @@ function fixtureCommand(home, action) {
   return JSON.parse(result.stdout.trim().split('\n').at(-1));
 }
 
-for (const sourceType of ['procedure', 'procedure-empty', 'form', 'form-with-alias', 'service', 'form-with-differences', 'form-merge', 'form-merge-later-edit']) {
+for (const sourceType of ['procedure', 'procedure-empty', 'form', 'form-with-alias', 'service', 'form-with-differences',
+  'form-merge', 'form-merge-later-edit', 'first-form', 'first-dialog']) {
 test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired browser and precise refresh`, {timeout:45000}, async t => {
   const isPage = !sourceType.startsWith('procedure');
   const emptyProcedure = sourceType === 'procedure-empty';
@@ -42,6 +43,8 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
   const differs = sourceType === 'form-with-differences';
   const merges = sourceType.startsWith('form-merge');
   const laterDuringMerge = sourceType === 'form-merge-later-edit';
+  const firstPageSave = sourceType.startsWith('first-');
+  const pageType = isService ? 0 : sourceType === 'first-dialog' ? 3 : 1;
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'db-publish-e2e-')));
   const client = new ToolProcessClient();
   let server, worker;
@@ -56,7 +59,8 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
     await client.stop();
     fs.rmSync(home, {recursive:true, force:true});
   });
-  const workspace = fixtureCommand(home, emptyProcedure ? 'setup-empty-procedure' : aliasedForm ? 'setup-aliased' : 'setup');
+  const workspace = fixtureCommand(home, firstPageSave ? `setup-${sourceType}`
+    : emptyProcedure ? 'setup-empty-procedure' : aliasedForm ? 'setup-aliased' : 'setup');
   const {workspaceKey:key} = workspace;
   const tool = {toolPath:python, toolEntry:entry, toolHome:home, mode:'packaged', env:{PYTHONDONTWRITEBYTECODE:'1'}};
   const call = (command, args, input) => client.request(tool, command, args, key, input);
@@ -100,9 +104,10 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
 
   let port, pairingToken, writes = 0, readbacks = 0, appliedOperationId, letReadProveOperation = false;
   let missingProcedureBody = false;
-  const oldVersion = isPage ? 'page-v1' : 'native-v1';
+  const oldVersion = firstPageSave ? null : isPage ? 'page-v1' : 'native-v1';
   const newVersion = isPage ? 'page-v2' : 'native-v2';
   let platform = {version:oldVersion, content:baseline.content};
+  let rejectFirstSave = false, holdPageReadback = false;
   let checkoutOwner;
   let browserContextId, simulateConfirm = false, confirmHook, choice = 'candidate';
   const preflightReceipts = [];
@@ -161,21 +166,26 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
           let data;
           if (url.endsWith('/models/list.htm')) {
             assert.equal(body.get('systemId'), 'SYS-1');
-            data = {list:[{pages:[{pageId:sourceId, pageType:isService ? 0 : 1, pageAliasId:isService || aliasedForm ? pageAlias : null}]}]};
+            data = {list:[{pages:[{pageId:sourceId, pageType, pageAliasId:isService || aliasedForm ? pageAlias : null}]}]};
           } else if (url.endsWith('getPageModuleXml.htm')) {
             if (writes) readbacks++;
+            if (writes && holdPageReadback) throw new Error('Native PAGE readback unavailable');
             const bean = {isProduct:0, pageAliasId:pageAlias, ...JSON.parse(platform.content)};
             if (!isService) {
                 const row = bean.views.rows[0];
                 row.style.showBorder = 0;
                 Object.assign(row.component.fields[0], {isDefaultLike:1, sortable:1, isDisAdvSearch:0});
                 Object.assign(row.component.datasource.fields[0], {isPk:0, isJoinTable:0});
+                if (pageType === 3 && writes) {
+                  row.component.datasource.pks[0].isPick = 0;
+                  bean.modalSaveBnt.isProduct = 0;
+                }
             }
-            data = {bean,version:platform.version};
+            data = sourceType === 'first-dialog' && platform.version === null ? {bean} : {bean,version:platform.version};
           } else {
             assert.equal(url, '/develop/dev/models/savePageModuleXml.htm');
             assert.equal(body.get('pageId'), sourceId);
-            assert.equal(body.get('pageVersion'), platform.version);
+            assert.equal(body.get('pageVersion'), platform.version ?? '');
             assert.equal(body.get('flag'), '0');
             assert.equal(body.get('isAutoCompile'), isService ? null : '1');
             assert.equal(body.has('isBase64'), false);
@@ -188,6 +198,7 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
             } else {
               assert.deepEqual(JSON.parse(content), isService ? {isProduct:0, ...submitted} : submitted);
             }
+            if (rejectFirstSave) return {ok:true,text:async () => JSON.stringify({code:17})};
             writes++;
             platform = {version:newVersion, content:differs ? persisted : content};
             data = {version:newVersion};
@@ -366,6 +377,7 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
         },
         async showWarningMessage(_message, options, confirm) {
           if (!isPage && confirm === '保存到谷神平台') assert.match(options.detail, /数据源 0001 · pkg\.fixture\/sample/);
+          if (firstPageSave && confirm === '保存到谷神平台') assert.match(options.detail, /谷神源码版本为空（首次保存）/);
           await confirmHook?.();
           return simulateConfirm ? confirm : undefined;
         },
@@ -518,6 +530,65 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
     }
     assert.equal(writes, 1);
     assert.equal(readbacks, priorReadbacks);
+    return;
+  }
+  if (firstPageSave) {
+    const review = await edit('publish-preview', {compareMirror:true});
+    assert.equal(review.databaseBaseVersion, '');
+    assert.equal(review.sourceHash, saved.sourceHash);
+    assert.equal(review.pageType, String(pageType));
+    const originalDraft = fs.readFileSync(workcopy, 'utf8');
+    simulateConfirm = true;
+    if (sourceType === 'first-form') {
+      confirmHook = () => edit('edit-save', {sourceHash:saved.sourceHash, content:later});
+      await openChanges();
+      assert.match(errors.pop(), /源码已发生变化/);
+      assert.deepEqual((await list()).operations, []);
+      await edit('edit-save', {sourceHash:(await edit('edit-read')).sourceHash, content:frozen});
+      confirmHook = () => {platform.version = 'created-after-review';};
+      await openChanges();
+      assert.match(messages.at(-1), /源码版本与审阅时不同/);
+      platform.version = oldVersion;
+      confirmHook = () => {platform.content = editPage(JSON.parse(baseline.content), 'Changed after review');};
+      await openChanges();
+      assert.match(messages.at(-1), /源码正文与审阅时不同/);
+      platform.content = baseline.content;
+      confirmHook = undefined;
+      rejectFirstSave = true;
+      await openChanges();
+      assert.match(messages.at(-1), /拒绝空版本 PAGE 的首次保存.*保留本地修改/);
+      rejectFirstSave = false;
+      assert.equal(writes, 0);
+      assert.equal(fs.readFileSync(workcopy, 'utf8'), originalDraft);
+    }
+    holdPageReadback = true;
+    await openChanges();
+    assert.deepEqual(errors, []);
+    assert.equal(writes, 1);
+    const operation = (await list()).operations.find(item => item.state === 'PLATFORM_UNKNOWN');
+    assert.equal(operation.platformVersion, newVersion);
+    assert.equal((await edit('publish-preview', {compareMirror:true})).databaseBaseVersion, '');
+    assert.equal(fs.readFileSync(workcopy, 'utf8'), originalDraft);
+
+    holdPageReadback = false;
+    const pending = await verify(operation.operationId);
+    assert.equal(pending.state, 'MIRROR_PENDING');
+    assert.equal(pending.operationId, operation.operationId);
+    if (pageType === 3) assert.equal(pending.platformDiffers, true);
+    const dbRowFile = path.join(home, `${sourceId}.json`);
+    const dbRow = JSON.parse(fs.readFileSync(dbRowFile, 'utf8'));
+    fs.writeFileSync(dbRowFile, JSON.stringify({...dbRow, source_content:persisted, version_mac:newVersion}));
+    await stopBridge();
+    await startBridge(true, false);
+    choice = 'verify';
+    await openChanges();
+    assert.deepEqual(errors, []);
+    const verified = (await list()).operations.find(item => item.operationId === operation.operationId);
+    assert.equal(verified.state, pageType === 3 ? 'SAVED_WITH_DIFFERENCES' : 'VERIFIED');
+    assert.equal(verified.platformVersion, newVersion);
+    assert.equal(verified.workcopyState, 'CLEAN');
+    assert.equal(writes, 1);
+    assert.deepEqual((await call('legacy-source', ['review-workcopies'])).items, []);
     return;
   }
   if (isPage) {

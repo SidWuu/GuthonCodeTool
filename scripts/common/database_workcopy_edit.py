@@ -258,7 +258,7 @@ def _merge_workcopy(workspace, row, source_path, source, target, action, payload
         local, draft, wrapped = _page(local, source_id)
         remote, live, _ = _page(remote, source_id)
         page_type = str(live.get("pageType", ""))
-        before, after = (page_publication_model(without_verified_page_alias(model, row["source_alias_id"]))
+        before, after = (page_publication_model(model, page_alias=row["source_alias_id"])
                          for model in (live, draft))
         if not page_type or any(not same_database_page_value(before.get(key), after.get(key))
                                 for key in PAGE_IDENTITY_FIELDS):
@@ -470,8 +470,10 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                 raise ValueError("上传需要有精确身份的既有源码工作副本")
             compare_mirror = payload.get("compareMirror") is True
             if compare_mirror:
-                if not row["version_mac"] or not source.is_file():
-                    raise ValueError("当前同步镜像缺少源码或版本，请先同步该节点")
+                if not source.is_file():
+                    raise ValueError("当前同步镜像缺少源码，请先同步该节点")
+                if not row["version_mac"] and not (checkout and is_page):
+                    raise ValueError("当前同步镜像缺少版本，请先同步该节点")
                 with hub.index_connection(workspace, action="workcopy-publish-target") as conn:
                     latest = conn.execute("SELECT * FROM gusen_source_record WHERE record_id=?", (row["record_id"],)).fetchone()
                 if latest is None or dict(latest) != dict(row):

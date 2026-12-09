@@ -728,22 +728,15 @@ function activate(context) {
   const refreshLocalWorkspaceViews = async () => {refreshToolData();apiServices.sourceTree.refresh();await refreshApiWorkspaces();projectCard.refresh();};
   const assistantClient = new ToolJsonClient({getTool:async()=>configuredToolFromSettings(),processClient});
   const selectWorkspace = (workspaceKey,options) => selection.select(workspaceKey || '',options);
-  const {workspaceKeyFrom,projectMenuHandler,projectToolHandler,projectDiagnosisHandler}=require('./api/project-actions');
+  const {workspaceKeyFrom,projectMenuHandler,projectSourceHandler,projectToolHandler,projectDiagnosisHandler}=require('./api/project-actions');
   const {assertWorkspaceSaved,deleteWorkspace}=require('./workspace-delete');
   const selectedToolCommand = command => projectToolHandler({vscode,selectWorkspace,runTool,command});
   const projectMenu = command => projectMenuHandler({vscode,selectWorkspace,command});
   const projectAction=require('./api/project-actions');
-  const sourceMenuAction = (legacyAction,apiCommand) => async value=>{
-    try {
-      const workspace=await selectWorkspace(workspaceKeyFrom(value));
-      if(!workspace)return;
-      if(!workspace.sourceMode || workspace.sourceMode==='api') {
-        if(apiCommand)return await vscode.commands.executeCommand(`gushenCompletion.${apiCommand}`,workspace.workspaceKey);
-        return;
-      }
-      return await loadLegacyProjects().action(workspace,legacyAction);
-    } catch(error) {return vscode.window.showErrorMessage(`项目操作失败：${error.message}`);}
-  };
+  const sourceMenuAction = (legacyAction,apiCommand,fromOverview) => projectSourceHandler({
+    vscode,selectWorkspace,legacyAction,apiCommand,fromOverview,
+    onLegacyAction:(workspace,action)=>loadLegacyProjects().action(workspace,action),
+  });
   context.subscriptions.push(
     ...['showProjectChecks','showProjectHistory','showProjectIndex'].map(command=>vscode.commands.registerCommand(`gushenCompletion.${command}`,async value=>{
       const workspace=await selectWorkspace(workspaceKeyFrom(value));
@@ -909,6 +902,8 @@ function activate(context) {
     vscode.commands.registerCommand('gushenCompletion.projectMenuOpenCheckout',projectMenu('openApiCheckout')),
     vscode.commands.registerCommand('gushenCompletion.projectMenuSourceConnection',sourceMenuAction('connection','configureApiSource')),
     vscode.commands.registerCommand('gushenCompletion.projectMenuSourceScope',sourceMenuAction('scope','selectApiSystems')),
+    vscode.commands.registerCommand('gushenCompletion.updateOverviewProjectSource',sourceMenuAction('pull','pullApiSource',true)),
+    vscode.commands.registerCommand('gushenCompletion.uploadOverviewProjectSource',sourceMenuAction('upload','uploadApiSource',true)),
     vscode.commands.registerCommand('gushenCompletion.configureSourceUpload', async () => {
       try {
         const tool = configuredToolFromSettings();

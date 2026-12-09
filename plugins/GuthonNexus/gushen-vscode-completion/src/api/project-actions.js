@@ -65,6 +65,22 @@ function projectMenuHandler({vscode,selectWorkspace,command}) {
   };
 }
 
+function projectSourceHandler({vscode,selectWorkspace,onLegacyAction,legacyAction,apiCommand,fromOverview=false}) {
+  return async value=>{
+    try {
+      const key=workspaceKeyFrom(value);
+      if(fromOverview && (value?.kind!=='project' || !key)) throw new Error('请从项目总览的项目行执行操作');
+      const workspace=await selectWorkspace(key);
+      if(!workspace)return;
+      if(!workspace.sourceMode || workspace.sourceMode==='api') {
+        if(apiCommand)return await vscode.commands.executeCommand('gushenCompletion.'+apiCommand,workspace.workspaceKey);
+        return;
+      }
+      return await onLegacyAction(workspace,legacyAction);
+    } catch(error) {return vscode.window.showErrorMessage(`项目操作失败：${error.message}`);}
+  };
+}
+
 function sourceExportArgs(command,value) {
   if(!value || typeof value==='string' || (!value.object && !value.category))return [];
   const object=value.object || {},category=value.category;
@@ -131,4 +147,4 @@ async function showConfiguration({vscode,client,workspace}) {
   return vscode.window.showTextDocument(doc,{preview:true});
 }
 
-module.exports={showProjectActions,showConfiguration,sourceExportArgs,showProjectIndex,showProjectHistory,workspaceKeyFrom,projectMenuHandler,projectToolHandler,projectDiagnosisHandler};
+module.exports={showProjectActions,showConfiguration,sourceExportArgs,showProjectIndex,showProjectHistory,workspaceKeyFrom,projectMenuHandler,projectSourceHandler,projectToolHandler,projectDiagnosisHandler};

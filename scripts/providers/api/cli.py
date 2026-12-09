@@ -220,7 +220,10 @@ def _execute(workspace, action, payload):
         if operation == "open":
             return documents.open_document(workspace, payload.get("path"), payload.get("ttlSeconds", 1800))
         if operation == "preview":
-            return documents.preview(workspace, payload.get("leaseId"), payload.get("content"), payload.get("operations"))
+            return documents.preview(
+                workspace, payload.get("leaseId"), payload.get("content"), payload.get("operations"),
+                inheritance=payload.get("inheritance"),
+            )
         if operation == "write":
             return documents.write(workspace, payload.get("leaseId"), payload.get("previewId"), payload.get("idempotencyKey"), editor_token=payload.get("editorToken"))
         if operation == "renew":

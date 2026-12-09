@@ -102,7 +102,7 @@ test('diagnostic selection clears the actionable and persisted key without retar
 });
 
 
-test('project right-click offers only deletion in all three unified providers',()=>{
+test('project right-click offers update, upload and deletion in all three unified providers',()=>{
   const {workspaceKeyFrom}=require('../src/api/project-actions');
   const view=new ProjectOverview({vscode});view.setSnapshot(snapshot(),'ws_api');
   const contexts=view.getChildren().filter(row=>row.kind==='project').map(row=>view.getTreeItem(row).contextValue);
@@ -111,10 +111,12 @@ test('project right-click offers only deletion in all three unified providers',(
   assert.equal(view.selectedKey,'ws_api');
   const manifest=require('../package.json');
   const menu=manifest.contributes.menus['view/item/context'].filter(item=>item.when.includes('view == gushenCompletion.projectOverview'));
-  assert.deepEqual(menu.map(item=>item.command),['gushenCompletion.deleteWorkspace']);
+  const actions=['updateOverviewProjectSource','uploadOverviewProjectSource','deleteWorkspace']
+    .map(name=>'gushenCompletion.'+name);
+  assert.deepEqual(menu.map(item=>item.command),actions);
   const {contextCommands}=require('../src/view-tree');
   for(const context of contexts)assert.deepEqual(contextCommands('gushenCompletion.projectOverview',context,vscode).map(item=>item.command),
-    ['gushenCompletion.deleteWorkspace']);
+    actions);
   const legacy={kind:'project',key:'old',workspace:{name:'旧登记',sourceMode:'svn',configuration:{format:'legacy-yaml'}}};
   assert.deepEqual(contextCommands('gushenCompletion.projectOverview',view.getTreeItem(legacy).contextValue,vscode),[]);
 });
