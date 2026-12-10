@@ -93,7 +93,7 @@ def _page_readback_model(content, source_id, alias):
 def sync_verified_source(workspace, config, identity, *, base_version, database_version, content,
                          advance_workcopy=False, reviewed_workcopy_hash=None, readback_datasource=None,
                          merged_workcopy=False, platform_differs=False, reviewed_content=None, submitted_content=None,
-                         operation_id=""):
+                         operation_id="", expected_product_hash=None):
     """Refresh one mirror using independently established database-version evidence.
 
     An isolated verifier can supply a connection resolved by its trusted caller.
@@ -174,7 +174,14 @@ def sync_verified_source(workspace, config, identity, *, base_version, database_
 
                 if comparable_script(source_content) != comparable_script(content):
                     return {"verified": False}
-                if hub._resolve_inherited_script(source_content, row.get("product_source_content") or "") != source_content:
+                if expected_product_hash is not None:
+                    from common.database_checkout import procedure_product_hash
+
+                    product_source = row.get("product_source_content")
+                    if (not checkout or not isinstance(product_source, str)
+                            or procedure_product_hash(product_source.encode("utf-8")) != expected_product_hash):
+                        return {"verified": False, "reason": "PROCEDURE_PRODUCT_CHANGED"}
+                elif hub._resolve_inherited_script(source_content, row.get("product_source_content") or "") != source_content:
                     raise ValueError("不能以继承展开的内容作为发布回拉结果")
                 # The procedure query does not return its indexed system.
                 row = {**row, "system_id": indexed["system_id"]}

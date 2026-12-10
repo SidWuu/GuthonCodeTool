@@ -10,6 +10,8 @@ GitHub Actions 构建、签名并发布 GitHub Release。发布成功后，`Buil
 2. 在 `main` 完成发行提交并推送到 `origin/main`。同一次发行在 `[build]` 自动触发和 `--ref main` 手动触发之间选一种。
 3. 发布和镜像回验完成后，核对发行来源提交、标签和本地 `main` 的基线。让本地工作区包含已发布的内容，并保留未纳入发行的改动和草稿。
 
+完整发行分别构建 Windows x64 和 macOS ARM64。若 macOS 作业因 GitHub 托管 runner 未分配而取消，在原运行中仅重跑 macOS 作业。首次使用 `macos-15`，应用构建作业重跑时 macOS 使用 `macos-26`。重跑保留原提交及发行说明，并复用该运行中已成功的其他构建。macOS 仍须通过 ARM64 架构及冒烟检查，完整附件齐备并验签后才会发布。
+
 ## 按组件更新当前 GitHub 版本
 
 `release.yml` 继续由 main 上含 `[build]` 的提交或手动运行触发。默认 `release_mode=auto`，以当前 `VERSION` 对应 Release 上记录的最后成功发布源码为基线判断改动范围；旧 Release 没有记录时使用原 tag 的提交。未发布的累计改动也纳入判断。
@@ -19,6 +21,7 @@ GitHub Actions 构建、签名并发布 GitHub Release。发布成功后，`Buil
 - Bridge 本地服务由 Nexus 内置，因此服务端改动会同时重打包 Nexus；纯浏览器扩展改动只重打包 Chrome 附件。组件发布同步重建发行清单、完整附件摘要和签名，并在发布前验证保留附件与新附件。
 - 签名发行清单从打包的 Nexus 和 Chrome 附件计算构建标识，支持在组件版本相同时识别新构建。首次向仅支持按版本更新的 Nexus 分发该能力时，须提高 Nexus 组件版本。组件安装完成后分别核对实际加载的 Nexus 构建和托管 Chrome 运行回执。
 - 后端、运行配置模板、版本或构建流程等改动仍执行全量构建。文档、Python 测试、组件的 <code>*.test.js</code> 及发布范围判定脚本自身不进入组件附件，仅这些文件变化时不发布；服务目录中的测试变化也不触发 Nexus 重建。当前版本没有已发布 Release 时执行全量构建。
+- Windows ZIP 从 v0.4.21 起随完整发行交付，同版 VSIX 为 Nexus 2.9.21。旧版 Nexus 会在 Windows 和 macOS 上按原 EXE 名称校验发行清单，两端都需先手动安装同版 VSIX。镜像按各标签的附件集合验签。[安装 Nexus](GuthonCodeTool_使用手册.html#1-3-安装-nexus)及[连接已有工作区](GuthonCodeTool_使用手册.html#1-4-设置工作空间)。
 - 手动选择 `release_mode=full` 可强制全量构建。组件替换要求目标 Release 未启用 GitHub 不可变保护、当前发行签名有效且 CI 配有签名私钥；不能验证时停止，不以未签名元数据覆盖已签名发行。
 
 已发布的不可变 Release 无法解除附件保护，必须提升 `VERSION` 后发布新版本；工作流会在构建前拒绝替换，不自动提升版本或修改仓库保护设置。
@@ -72,7 +75,7 @@ GitHub 对应版本发布后执行：
 .venv/bin/python scripts/sync_release_to_gitee.py --tag v0.3.3
 ```
 
-版本必须明确指定。默认来源为 `SidWuu/GuthonCodeTool`，目标为 `sidwu/GuthonCodeTool`。从 `v0.4.19` 起，完整签名发行包含 10 个附件，包括独立 Windows x64 EXE、macOS 应用、Python 脚本及依赖清单、Nexus、Bridge、数据库只读验证技能和签名元数据。旧标签使用对应的历史附件清单验签。同步需要指定稳定版标签，并使用已有 Git 标签。
+版本必须明确指定。默认来源为 `SidWuu/GuthonCodeTool`，目标为 `sidwu/GuthonCodeTool`。从 `v0.4.19` 起，完整签名发行包含 10 个附件，包括 Windows x64 应用、macOS 应用、Python 脚本及依赖清单、Nexus、Bridge、数据库只读验证技能和签名元数据。v0.4.19 和 v0.4.20 的 Windows 附件是独立 EXE，从 v0.4.21 起为 ZIP。同步需要指定已有的稳定版 Git 标签。
 
 执行过程：
 

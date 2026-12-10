@@ -847,6 +847,34 @@ class ApiSourceUI {
     ]);
     await this.updateScm(key);this.onUpdated?.();if(failure) throw failure;return results;
   }
+  async uploadConfirmed(key, checkoutPath, input, { action = 'upload', checkSelection, onDispatchError } = {}) {
+      const { paths, expectedHashes } = input;
+      const scope = this.scopeGeneration;
+      if (this.workspaces.get(key)?.sourceUpload?.enabled === false) throw new Error(UPLOAD_DISABLED);
+      assertClean(this.vscode, checkoutPath, paths);
+      for (const sourcePath of paths) this.editorState?.assertNoConflictingDrafts(key, sourcePath);
+      await this.editorState?.flush(key);
+      for (const sourcePath of paths) {
+          const current = await this.run(key, 'read', { path: sourcePath, omitEditableContent: true });
+          if (current.sourceHash !== expectedHashes[sourcePath]) {
+              throw Object.assign(new Error(`确认后源码已变化，请重新核对：${sourcePath}`), { code: 'API_SOURCE_STALE' });
+          }
+      }
+      if (scope !== this.scopeGeneration || this.workspaces.get(key)?.checkoutPath !== checkoutPath) {
+          throw new Error('工作空间或工作区目录已切换，请重试');
+      }
+      checkSelection?.();
+      this.assertUploadIdle(checkoutPath);
+      this.activeUploads.add(checkoutPath);
+      try {
+          return await this.run(key, action, input);
+      } catch (error) {
+          onDispatchError?.(error);
+          throw error;
+      } finally {
+          this.activeUploads.delete(checkoutPath);
+      }
+  }
   async upload(key, paths, {scmMode,remark=''}={}) {
     if (this.workspaces.get(key)?.sourceUpload?.enabled === false) throw new Error(UPLOAD_DISABLED);
     const {selectionVersion,scopeGeneration}=this;
@@ -909,26 +937,19 @@ class ApiSourceUI {
     const detail=chosen.join('\n')+(remark ? `\n\n上传备注（本地操作记录）\n${remark}` : '');
     const answer=await this.vscode.window.showWarningMessage(`上传 ${target} 到谷神？`,{modal:true,detail},'上传');
     if (answer !== '上传') return;
-    assertClean(this.vscode,state.checkoutPath,chosen);
-    await this.editorState?.flush(key);
-    for(const p of chosen) if((await this.run(key,'read',{path:p,omitEditableContent:true})).sourceHash!==expectedHashes[p]) throw new Error(`确认后源码已变化，请重新核对：${p}`);
-    if(staged) {
+    const checkSelection = staged ? () => {
       this.scmScope(key,state.checkoutPath,selectionVersion,scopeGeneration);
       const latest=this.stagedFiles(key,state.checkoutPath);
       if((latest?.size || 0)!==staged.size || [...staged].some(([p,hash])=>latest?.get(p)!==hash)) throw new Error('暂存区已变化，请重新确认');
-    }
-    this.assertUploadIdle(state.checkoutPath);
-    let result,requestError;
-    this.activeUploads.add(state.checkoutPath);
-    try {
-      result=await this.run(key,'upload',{paths:chosen,confirm:true,expectedHashes,...(remark?{remark}:{})});
-    }
-    catch(error) {requestError=error;}
-    finally {this.activeUploads.delete(state.checkoutPath);}
-    if(requestError) {
-      this.showResult(key,'API 上传结果',['待核对 · 请查看操作历史和平台状态，避免重复上传', resultError(requestError)]);
-      throw requestError;
-    }
+    } : undefined;
+    const result = await this.uploadConfirmed(key, state.checkoutPath, {
+        paths: chosen, confirm: true, expectedHashes, ...(remark ? { remark } : {}),
+    }, {
+        checkSelection,
+        onDispatchError: error => this.showResult(key, 'API 上传结果', [
+            '待核对 · 请查看操作历史和平台状态，避免重复上传', resultError(error),
+        ]),
+    });
     const results=result.results || [];
     if(useStaged) {
       const latest=this.stagedFiles(key,state.checkoutPath);

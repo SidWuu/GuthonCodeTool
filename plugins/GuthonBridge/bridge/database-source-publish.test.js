@@ -325,16 +325,22 @@ test('explicit native PAGE and procedure rejections require an unchanged platfor
         expectedContent:JSON.stringify({pageId:'PG-FORM', pageType:1, title:'before'}),
         content:JSON.stringify({pageId:'PG-FORM', pageType:1, title:'after'}),
     };
-    const journal = createDatabasePublishJournal(fixture(t), {
+    const directory = fixture(t);
+    const dependencies = {
         readPlatform:async target => ({...target, version:'v1', content:target.pageId ? page.expectedContent : 'original', canSave:true}),
-        savePlatform:async (_target, {operationId}) => ({operationId, rejected:'PLATFORM_SAVE_REJECTED', platformCode:7}),
+        savePlatform:async (target, {operationId}) => ({operationId, rejected:'PLATFORM_SAVE_REJECTED', platformCode:7,
+            ...(target.pageId ? {platformMessage:'控件 ID 重复：detail'} : {})}),
         refreshMirror:async () => assert.fail('an unwritten change cannot refresh the mirror'),
-    });
+    };
+    const journal = createDatabasePublishJournal(directory, dependencies);
     for (const candidate of [request, page]) {
         const result = await journal.publish(candidate);
         assert.equal(result.state, 'NOT_WRITTEN');
         assert.equal(result.reason, 'PLATFORM_SAVE_REJECTED');
         assert.equal(result.platformCode, 7);
+        assert.equal(result.platformMessage, candidate === page ? '控件 ID 重复：detail' : undefined);
+        const restarted = createDatabasePublishJournal(directory, dependencies);
+        assert.deepEqual(restarted.status(candidate.workspaceKey, candidate.operationId), result);
     }
 });
 

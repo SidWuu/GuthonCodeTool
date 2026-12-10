@@ -1,4 +1,4 @@
-const { timedOutput, operationTimer, indexResultSummary } = require('./output-logging');
+const { timedOutput, operationTimer, indexResultSummary, databaseSyncProgress, openDiagnosticLog } = require('./output-logging');
 const fs = require('node:fs');
 const path = require('node:path');
 const vscode = require('vscode');
@@ -15,7 +15,7 @@ const {
   resolveRoute,
   shouldProvideApiCompletions,
 } = require('./rules');
-const { createDocumentSelector } = require('./selector');
+const { editableSourceSelector } = require('./selector');
 const { enrichCompletionData, mergeApiCompletionItems } = require('./api-completion');
 const { workspaceRoot } = require('./workspace-root');
 const { prepareWorkspaceSetup, promptWorkspaceCreation, WindowWorkspaceSelection, windowToolHome, workspaceSetupCard, hasWorkspaceConfigFiles, pickWorkspaceSourceMode } = require('./tool-workspace');
@@ -33,16 +33,13 @@ const { createOnboarding } = require('./onboarding');
 const { workspaceTeamSource, openTeamSyncTerminal } = require('./onboarding-team');
 const {
   UPDATE_SOURCES,
-  detectCurrentVersion,
   verifyExecutable,
   readUpdateState,
-  writeUpdateState,
+  rollbackPackagedTool,
   withUpdateLock,
 } = require('./tool-updater');
 const { WorkspaceRegistry } = require('./workspace-registry');
 
-const SUPPORTED_LANGUAGES = ['java', 'guthon-gss', 'javascript', 'sql'];
-const SUPPORTED_SCHEMES = ['file', 'untitled', 'guthon-api-edit'];
 const TOOL_COMMANDS = {
   setup: 'setup',
   workspaceCreate: 'workspace-create',
@@ -450,6 +447,7 @@ async function syncWorkspaceTeamRules(tool, { runTool, state, extraArgs = [], co
 
 async function runToolCommand(
   processClient,
+  openToolDiagnostic,
   command,
   extraArgs = [],
   askForConfirmation = true,
@@ -482,38 +480,51 @@ async function runToolCommand(
   }[tool.mode] || tool.mode;
   const execute = async (token, progress) => {
     const elapsed = operationTimer();
+    const details = databaseSync ? openToolDiagnostic('database-sync') : null;
+    const syncProgress = databaseSync ? databaseSyncProgress(output, details, progress) : null;
     if (databaseSync) output.show(true);
-    output.appendLine(`运行：${command}${workspaceKey ? ` · ${workspaceKey}` : ''}（${modeLabel}）`);
-    let pendingProgress = '';
+    const start = `运行：${command}${workspaceKey ? ` · ${workspaceKey}` : ''}（${modeLabel}）`;
+    output.appendLine(details ? `${start} · 诊断文件 ${details.url}` : start);
+    details?.appendLine(start);
     try {
       const result = await processClient.request(tool, command, extraArgs, workspaceKey, stdinPayload, {
-        onOutput: (value) => {
-          output.append(value);
-          if (!databaseSync || !progress) return;
-          const lines = (pendingProgress + value).split(/\r?\n/);
-          pendingProgress = lines.pop();
-          const latest = lines.map(line => /^\[\d{2}:\d{2}:\d{2}\.\d{3}\] \[DATABASE\] (.+)$/.exec(line)?.[1])
-            .filter(Boolean).at(-1);
-          if (latest) progress.report({message:latest});
-        },
+        onOutput: syncProgress?.append || (value => output.append(value)),
         token,
       });
       if (teamSync && result.governance !== 'ready') {
         throw new Error('后端未确认团队规范同步完成，请更新 GuthonCodeTool 运行入口');
       }
-      const summary = indexResultSummary(command, result);
-      if (summary !== undefined) output.appendLine(summary);
-      else if (result?.stdout) output.append(result.stdout);
-      else output.appendLine(JSON.stringify(result, null, 2));
-      output.appendLine(`GuthonCodeTool 完成：${command}`);
+      if (syncProgress) {
+        syncProgress.flush();
+        details?.appendLine(result?.stdout?.trimEnd() || JSON.stringify(result, null, 2));
+        output.showResult('DATABASE 源码更新完成', [
+          workspaceKey && `工作区：${workspaceKey}`,
+          ...syncProgress.summary(result),
+          `总耗时 ${elapsed()}`,
+        ]);
+      } else {
+        const summary = indexResultSummary(command, result);
+        if (summary !== undefined) output.appendLine(summary);
+        else if (result?.stdout) output.append(result.stdout);
+        else output.appendLine(JSON.stringify(result, null, 2));
+        output.appendLine(`GuthonCodeTool 完成：${command}`);
+      }
       if (teamSync && !askForConfirmation) vscode.window.showInformationMessage('团队规则和开发门禁已同步');
       else vscode.window.showInformationMessage(`GuthonCodeTool 完成：${command}`);
       return true;
     } catch (error) {
       const target = workspaceKey ? ` · ${workspaceKey}` : '';
       output.show(true);
-      const errorCode = workspaceSetup && error.code ? `[${error.code}] ` : '';
-      output.appendLine(`${label}${error.code === 'OPERATION_CANCELLED' ? '已取消' : '失败'}${target}（${modeLabel}）：${errorCode}${error.message}`);
+      const errorCode = (workspaceSetup || databaseSync) && error.code ? `[${error.code}] ` : '';
+      const failure = `${label}${error.code === 'OPERATION_CANCELLED' ? '已取消' : '失败'}${target}（${modeLabel}）：${errorCode}${error.message}`;
+      if (syncProgress) {
+        const {phase, activity, diagnostics} = syncProgress.failure(error.message);
+        details?.appendLine(failure);
+        output.appendLine([failure, phase, activity && `最后进度：${activity}`, `总耗时 ${elapsed()}`].filter(Boolean).join(' · '));
+        for (const line of diagnostics) output.appendLine(`后端信息：${line}`);
+      } else {
+        output.appendLine(failure);
+      }
       let readback = '';
       if (workspaceSetup && ['SETUP_REQUEST_TIMEOUT', 'SETUP_STAGE_TIMEOUT'].includes(error.code)) {
         try {
@@ -533,7 +544,7 @@ async function runToolCommand(
       else vscode.window.showErrorMessage(`${label}失败${target}（${modeLabel}）：${error.message}${readback ? ` · ${readback}` : ''}。详情见“输出 → GuthonCodeTool”`);
       return false;
     } finally {
-      output.appendLine(`本次命令完整耗时：${elapsed()}`);
+      (databaseSync ? details : output)?.appendLine(`本次命令完整耗时：${elapsed()}`);
     }
   };
   const progressExecute = () => command === 'reindex' || teamSync || databaseSync
@@ -566,21 +577,23 @@ function configuredToolFromSettings() {
 function activate(context) {
   const nexusBuild = require('./extension-build').registerExtensionBuild(vscode,context);
   const processClient = new ToolProcessClient();
-  const runTool = (...args) => runToolCommand(processClient, ...args);
+  const openToolDiagnostic = operation => openDiagnosticLog(context.logUri?.fsPath, operation, error => {
+    toolOutput().appendLine(`无法写入本次 DATABASE 诊断文件 · ${error}`);
+  });
+  const runTool = (...args) => runToolCommand(processClient, openToolDiagnostic, ...args);
   const initialConfig = vscode.workspace.getConfiguration('gushenCompletion');
   if (initialConfig.get('executionMode', 'packaged') === 'development') {
     void initialConfig.update('executionMode', 'source-development', vscode.ConfigurationTarget.Global);
   }
   let referenceCatalog;
   const provider = createProvider(context, document => referenceCatalog?.data(document) || []);
-  const selector = createDocumentSelector(SUPPORTED_LANGUAGES, SUPPORTED_SCHEMES);
   const disposable = vscode.languages.registerCompletionItemProvider(
-    selector,
+    editableSourceSelector,
     provider,
     '.'
   );
   const hoverDisposable = vscode.languages.registerHoverProvider(
-    selector,
+    editableSourceSelector,
     createHoverProvider(context)
   );
   const bridgeOutput = timedOutput(vscode.window.createOutputChannel('Guthon Bridge'));
@@ -620,15 +633,18 @@ function activate(context) {
   const loadLegacyProjects = () => legacyProjects ||= require('./legacy-project').registerLegacyProjects({
     vscode, context, getTool: configuredToolFromSettings, processClient, sourceTree: apiServices.sourceTree,
     getWorkspaces: allWorkspaces, getSelected: () => selection.current(), runTool, getOutput: toolOutput,
+    openToolDiagnostic,
     databaseBridgeRequest: (home, route, payload) => bridge.request(home, route, payload),
     databasePublicationRequest: (home, route, payload) => bridge.request(home, route, payload),
     databasePublicationMode: async (home, workspaceKey) => {
-      if (!home || !bridge.isRunning()) return 'bridge-stopped';
-      try {
-        const query = new URLSearchParams({workspaceKey});
-        return (await bridge.request(home, `/databaseProcedureCapabilities?${query}`)).mode === 'manual' ? 'manual' : 'closed';
-      }
-      catch { return 'bridge-unreachable'; }
+        if (!home) return 'bridge-stopped';
+        try {
+            const query = new URLSearchParams({workspaceKey});
+            return (await bridge.request(home, `/databaseProcedureCapabilities?${query}`)).mode === 'manual' ? 'manual' : 'closed';
+        } catch (error) {
+            bridgeOutput.appendLine(`DATABASE 上传能力检查失败 · ${workspaceKey} · ${error.message}`);
+            return error.code === 'BRIDGE_NOT_RUNNING' ? 'bridge-stopped' : 'bridge-unreachable';
+        }
     },
     refreshProjects: async () => { workspaceRegistry.invalidate(); await refreshApiWorkspaces(); },
     onStatus: (key, status, workspace) => {
@@ -751,7 +767,7 @@ function activate(context) {
     }))
   );
   referenceCatalog=new (require('./api/platform-reference').PlatformReferences)(apiServices);
-  context.subscriptions.push(vscode.languages.registerHoverProvider(selector,{
+  context.subscriptions.push(vscode.languages.registerHoverProvider(editableSourceSelector,{
     async provideHover(document,position,token) {
       const range=document.getWordRangeAtPosition(position,/[$A-Za-z_][\w$]*(?:\.[A-Za-z_]\w*)+/);if(!range)return;
       const word=document.getText(range),version=document.version,language=document.languageId==='guthon-gss'?'java':document.languageId;
@@ -1070,28 +1086,14 @@ function activate(context) {
       const bridgeWasRunning = bridge.isRunning();
       try {
         return await withUpdateLock(storageRoot, async () => {
-          const currentState = readUpdateState(storageRoot);
-          if (JSON.stringify(currentState) !== JSON.stringify(state)) throw new Error('确认期间更新状态已变化，请重新发起回退');
-          await verifyExecutable(rollbackPath, state.previousVersion);
-          if (bridgeWasRunning) await bridge.stop();
-          await processClient.stop();
           const currentPath = resolvePackagedTool(config.get('toolPath', '')) || config.get('toolPath', '');
-          const currentApplicationVersion = await detectCurrentVersion(context.extensionPath, storageRoot, currentPath);
-          const previousState = state;
-          writeUpdateState(storageRoot, {
-            activeVersion: state.previousVersion,
-            activePath: rollbackPath,
-            previousVersion: currentApplicationVersion,
-            previousPath: currentPath,
-            source: state.source,
-            updatedAt: new Date().toISOString(),
+          await rollbackPackagedTool({ storageRoot, extensionPath: context.extensionPath, state, currentPath,
+            stopTool: async () => {
+              if (bridgeWasRunning) await bridge.stop();
+              await processClient.stop();
+            },
+            selectToolPath: toolPath => config.update('toolPath', toolPath, runtimeConfigurationTarget(config, 'toolPath', vscode.ConfigurationTarget)),
         });
-        try {
-          await config.update('toolPath', rollbackPath, runtimeConfigurationTarget(config, 'toolPath', vscode.ConfigurationTarget));
-        } catch (error) {
-          writeUpdateState(storageRoot, previousState);
-          throw error;
-        }
         const toolHome = windowToolHome(config, localWorkspaceFolders());
         const tool = { mode: 'packaged', toolPath: rollbackPath, toolHome };
         refreshToolData();

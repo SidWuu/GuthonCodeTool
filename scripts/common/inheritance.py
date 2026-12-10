@@ -145,6 +145,6 @@ def project(project: str, product: str | None, *, product_offset: int = 0) -> di
         )
         segment["sourceLine"] = origin.count("\n", 0, source_start + leading) + 1
         segment["effectiveLine"] = effective.count("\n", 0, segment["start"] + leading) + 1
-    return {"status": "ACTIVE", "effective": effective, "segments": segments,
+    return {"status": "ACTIVE", "effective": effective, "segments": segments, "marker": project[start:end].strip(),
             "materializable": not returns, "markers": 1,
             "diagnostic": "return inherit requires control-flow review" if returns else ""}

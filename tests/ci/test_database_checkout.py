@@ -170,6 +170,49 @@ class DatabaseCheckoutTest(WorkspaceCase):
         self.assertEqual("conflict();\ntwo();\nremote();\n", path.read_text(encoding="utf-8"))
         self.assertEqual([], self.changes())
 
+    def test_sync_preserves_the_local_page_when_component_ids_collide(self):
+        base = {"pageId": "PG", "pageType": 1, "views": {"rows": []}}
+        row = {**self.page, "source_content": json.dumps(base), "version_mac": "v1"}
+        self.sync(pages=[row])
+        identity = self.identity("page")
+        path = self.workspace["checkoutPath"] / identity["sourcePath"]
+
+        def source(guid):
+            return json.dumps({**base, "views": {"rows": [
+                {"guid": f"row-{guid}", "component": {"id": "detail", "guid": guid, "type": "table-item"}},
+            ]}})
+
+        local, upstream = source("local"), source("upstream")
+        path.write_text(local, encoding="utf-8")
+        self.sync(pages=[{**row, "source_content": upstream, "version_mac": "v2"}])
+        self.assertEqual(local, path.read_text(encoding="utf-8"))
+        self.assertTrue(self.changes()[0]["needsMerge"])
+        result = self.local("merge-preview", identity, resolution="auto")
+        self.assertEqual("CONFLICT", result["state"])
+        self.assertEqual([{"kind": "component_id", "componentId": "detail",
+                           "path": "/views/rows/0/component/id", "otherPath": "/views/rows/1/component/id"}],
+                         result["conflicts"])
+
+    def test_publish_rechecks_component_ids_even_with_an_existing_review(self):
+        base = {"pageId": "PG", "pageType": 1, "views": {"rows": []}}
+        self.sync(pages=[{**self.page, "source_content": json.dumps(base), "version_mac": "v1"}])
+        identity = self.identity("page")
+        path = self.workspace["checkoutPath"] / identity["sourcePath"]
+        draft = json.dumps({**base, "views": {"rows": [
+            {"guid": f"row-{guid}", "component": {"id": "detail", "guid": guid}}
+            for guid in ("local", "upstream")
+        ]}})
+        path.write_text(draft, encoding="utf-8")
+        location = r'控件 ID 重复.*"detail".*/views/rows/0/component/id.*/views/rows/1/component/id'
+        with self.assertRaisesRegex(ValueError, location):
+            self.local("publish-preview", identity, compareMirror=True)
+        with patch.object(database_workcopy_edit, "component_id_conflicts", return_value=[]):
+            old_review = self.local("publish-preview", identity, compareMirror=True)
+        with self.assertRaisesRegex(ValueError, location):
+            self.local("publish-confirm", identity, compareMirror=True, sourceHash=old_review["sourceHash"],
+                       reviewId=old_review["reviewId"])
+        self.assertEqual(draft, path.read_text(encoding="utf-8"))
+
     def test_sync_closes_source_before_indexing_and_keeps_the_read_started_watermark(self):
         self.configure_source_sync()
         page = {**self.page, "source_content": json.dumps({"pageId": "PG", "pageType": 1}), "version_mac": "v1"}
@@ -407,25 +450,59 @@ class DatabaseCheckoutTest(WorkspaceCase):
         self.assertEqual((identity["recordId"], 2), (caller["recordId"], caller["line"]))
         self.assertEqual(before, self.local("edit-comparison", identity)["baseContent"])
 
-    def test_inherited_procedure_is_readonly_even_with_an_expanded_body(self):
-        self.sync(procedures=[{**self.procedure, "source_content": "inherit();", "version_mac": "v1",
-                               "product_source_content": "product_body();"}])
+    def test_inherited_procedure_requires_explicit_materialization_and_current_product(self):
+        row = {**self.procedure, "source_content": "return @inherit();\n", "version_mac": "v1",
+               "product_source_content": "#return('product');"}
+        self.sync(procedures=[row])
         identity = self.identity("procedure")
         target = self.workspace["checkoutPath"] / identity["sourcePath"]
         source = self.local("edit-read", identity)
-        self.assertEqual("product_body();", source["content"])
-        self.assertFalse(source["editable"])
+        self.assertEqual(row["source_content"], source["content"])
+        self.assertTrue(source["editable"])
         candidate = {**identity, "sourceHash": source["sourceHash"], "content": "edited_body();"}
-        for action in ("edit-preview", "edit-save"):
-            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "继承过程函数.*只读"):
-                database_workcopy_edit.run(self.workspace, self.config, action, candidate)
-        self.assertEqual(source["content"], target.read_text(encoding="utf-8"))
-        target.write_text("edited_body();", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "继承过程函数.*不能上传"):
-            database_workcopy_edit.run(self.workspace, self.config, "publish-preview", {**identity, "compareMirror": True})
+        with self.assertRaisesRegex(ValueError, "请保留继承标记"):
+            database_workcopy_edit.run(self.workspace, self.config, "edit-save", candidate)
+        expanded = self.local("edit-read", identity, materializeInheritedProcedure=True)
+        self.assertEqual(row["product_source_content"] + "\n", expanded["content"])
+        self.assertTrue(expanded["controlFlowReviewRequired"])
+        candidate.update(materializeInheritedProcedure=True, expectedProductHash=expanded["productHash"])
+        with self.assertRaisesRegex(ValueError, "核对项目控制流"):
+            database_workcopy_edit.run(self.workspace, self.config, "edit-preview", candidate)
+        candidate["controlFlowConfirmed"] = True
+        database_workcopy_edit.run(self.workspace, self.config, "edit-save", candidate)
+        approval = {**identity, "compareMirror": True}
+        review = database_workcopy_edit.run(self.workspace, self.config, "publish-preview", approval)
+        self.assertEqual({"mode": "materialize", "productHash": expanded["productHash"]},
+                         review["procedureInheritance"])
+        self.sync(procedures=[{**row, "product_source_content": "#return('new product');"}])
+        with self.assertRaisesRegex(ValueError, "继承标记或基线已变化"):
+            database_workcopy_edit.run(self.workspace, self.config, "publish-preview", approval)
+        self.assertEqual("edited_body();", target.read_text(encoding="utf-8"))
         revert = self.local("revert-preview", identity)
         self.local("revert-confirm", identity, reviewId=revert["reviewId"])
         self.assertEqual(source["content"], target.read_text(encoding="utf-8"))
+
+    def test_upgrading_expanded_procedure_baseline_preserves_old_draft_as_conflict(self):
+        row = {**self.procedure, "source_content": "@inherit();", "version_mac": "v1",
+               "product_source_content": "product_body();"}
+        self.sync(procedures=[row])
+        identity = self.identity("procedure")
+        indexed = self.conn.execute("SELECT * FROM gusen_source_record WHERE record_id=?", (identity["recordId"],)).fetchone()
+        target = self.workspace["checkoutPath"] / identity["sourcePath"]
+        database_checkout.write(self.workspace, indexed, database_checkout.Baseline("v1", b"product_body();"))
+        meta_path = target.parent / "meta.json"
+        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+        metadata.pop("procedure_product_hash")
+        metadata.update(source_inheritance="MISSING_PRODUCT",
+                        source_content_hash=hashlib.sha256(b"product_body();").hexdigest())
+        meta_path.write_text(json.dumps(metadata), encoding="utf-8")
+        target.write_text("old_local_edit();", encoding="utf-8")
+        self.sync(procedures=[row])
+        self.assertEqual("old_local_edit();", target.read_text(encoding="utf-8"))
+        self.assertTrue(self.changes()[0]["needsMerge"])
+        self.assertEqual(b"@inherit();", database_checkout.require(self.workspace, indexed).content)
+        with self.assertRaisesRegex(ValueError, "解决继承过程函数的本地源码冲突"):
+            self.local("publish-preview", identity, compareMirror=True)
 
     def test_reapply_matches_reordered_page_members_and_protects_their_ids(self):
         a, b = {"id": "A", "name": "A saved"}, {"id": "B", "name": "B saved"}

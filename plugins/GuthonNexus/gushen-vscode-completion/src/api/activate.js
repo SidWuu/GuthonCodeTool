@@ -16,8 +16,8 @@ const {PageEditorController} = require('../page-editor/controller');
 const {DIFF_SCHEME,ApiQuickDiff,revertQuickDiffChange}=require('../source/quick-diff');
 const {checkOfficialUpdate,rollbackOfficialUpdate} = require('../official-update');
 const {ViewTree}=require('../view-tree');
-const REMOTE_ACTIONS = new Set(['session','captcha','login','logout','systems','data-sources','designer-context','system-menu','pull','scope-apply','refresh','prepare-page-edit','upload','verify-upload','sync-database','platform-request','create-function','reference-sync','module-parameters-sync','module-parameter-load','module-upload']);
-const LOGGED_ACTIONS = new Set(['pull','scope-apply','refresh','prepare-page-edit','upload','verify-upload','create-function','module-parameters-sync','module-parameter-load','module-upload']);
+const REMOTE_ACTIONS = new Set(['session','captcha','login','logout','systems','data-sources','designer-context','system-menu','pull','scope-apply','refresh','prepare-page-edit','upload','upload-reviewed','verify-upload','sync-database','platform-request','create-function','reference-sync','module-parameters-sync','module-parameter-load','module-upload']);
+const LOGGED_ACTIONS = new Set(['pull','scope-apply','refresh','prepare-page-edit','upload','upload-reviewed','verify-upload','create-function','module-parameters-sync','module-parameter-load','module-upload']);
 const MAX_LOGGED_INDEX_DIAGNOSTICS = 10;
 
 function logCode(value) {
@@ -169,7 +169,7 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
         logApiResult(output, label, result);
       }
       if(action==='login'){ui.menuAttempts.delete(key);ui.invalidate(key);ui.refresh();}
-      if(action==='scope-save' || action==='refresh' || action==='resolve-conflict' || action==='upload')invalidateStatus(key);
+      if(action==='scope-save' || action==='refresh' || action==='resolve-conflict' || ['upload','upload-reviewed','verify-upload'].includes(action))invalidateStatus(key);
       if(action==='prepare-page-edit') {
         invalidateStatus(key);ui.invalidate(key);ui.setIndexResult(key,result.index);
         void ui.updateScm(key).then(()=>onUpdated?.()).catch(error=>vscode.window.showWarningMessage(`源码状态刷新失败：${error.message}`));
@@ -200,7 +200,23 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
       if(sourceUpdate===request) sourceUpdate=undefined;
     }
   };
-  let mcpSessionHost=new (require('./mcp-session-host').McpSessionHost)({run});
+  const runSessionAction = async (key, action, input) => {
+      let result;
+      if (action === 'upload-reviewed') {
+          const { checkoutPath } = await ui.ensureWorkspace(key);
+          result = await ui.uploadConfirmed(key, checkoutPath, input, { action });
+      } else {
+          result = await run(key, action, input);
+      }
+      if (action === 'upload-reviewed' || action === 'verify-upload') {
+          void ui.updateScm(key).then(() => onUpdated?.()).catch(error => {
+              getOutput?.()?.appendLine(`API 源码状态刷新失败：${error.message}`);
+          });
+      }
+      return result;
+  };
+  const { McpSessionHost } = require('./mcp-session-host');
+  let mcpSessionHost = new McpSessionHost({ run: runSessionAction });
   const editorState = new ApiEditorState({vscode,run:(key,_action,input)=>stateClient.run(key,'api',['editor-state','--stdin'],input),onError:error=>vscode.window.showErrorMessage(`编辑状态登记失败：${error.message}`)});
   async function readProjectSummary(key,current) {
     current ||= await resolveRequestContext();
@@ -578,6 +594,6 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
     if(generation!==workspaceSyncGeneration)return;
     return Promise.all(visible.map(w=>ui.updateScm(typeof w==='string'?w:w.workspaceKey)));
   }
-  return {run,readProjectSummary,sourceUpdateInProgress,restartToolHosts,sourceTree:ui,editorState,inheritedRange:document=>virtualFs?.records.get(document.uri.toString())?.inherited,sourceUri:async(key,p)=>{const state=await ui.ensureWorkspace(key),source=await run(key,'read',{path:p});if(['METADATA_ONLY','IDENTITY_MISMATCH','SQL_ABSENT'].includes(source.contentState)) return ui.readonlyUri(key,p,source.content);if(source.metadata?.sourceType==='module-parameter'){getPageEditor();return uriFor(vscode,{workspaceKey:key,sourcePath:p,sourceType:'module-parameter',jsonPointer:'/data',fragmentType:'json'});}if(source.metadata?.sourceType==='view' || isInlineInherited(key,p,source)){getPageEditor();const uri=uriFor(vscode,{workspaceKey:key,sourcePath:p,sourceType:source.metadata.sourceType,jsonPointer:source.metadata.sourceType==='view'?'/viewSql':'',fragmentType:source.metadata.sourceType==='view'?'sql':source.metadata.sourceType==='system-script'?'js':'gss'});editorState.assertNoDirtyDocumentsExcept(key,p,uri);return uri;}return vscode.Uri.file(filePath(state.checkoutPath,p));},setSelectWorkspace:selector=>{selectWorkspace=selector;},openFragment:async target=>{await ui.ensureWorkspace(target.workspaceKey);getPageEditor();return virtualFs.open(target,{viewColumn:vscode.ViewColumn.Beside});},syncWorkspaces,refreshWorkspace:key=>ui.updateScm(key),retryIndex:key=>sourceWatcher.retry(key),markIndexed:(key,generation)=>sourceWatcher.markIndexed(key,generation),reset:async()=>{workspaceSyncGeneration++;requestLifecycle++;statusRequests.clear();sessionRequests.clear();statusEpochs.clear();lastStatus.clear();authentications.clear();await sourceWatcher.reset();await editorState.reset();await mcpSessionHost.close();mcpSessionHost=new (require('./mcp-session-host').McpSessionHost)({run});pageEditor?.dispose();if(pageEditor) await Promise.all([...pageEditor.pages.values()].map(session=>session.persistence).filter(Boolean));virtualRegistration?.dispose();inheritanceDecorations?.dispose();virtualFs?.dispose();pageEditor=virtualFs=virtualRegistration=inheritanceDecorations=moduleEditor=undefined;ui.clear();},dispose:async()=>{await mcpSessionHost.close();pageEditor?.dispose();await sourceWatcher.close();ui.dispose();try {await closeEditorState();} finally {statusProcessClient.dispose();try {await remoteProcessClient.stop();} finally {remoteProcessClient.dispose();}}}};
+  return {run,readProjectSummary,sourceUpdateInProgress,restartToolHosts,sourceTree:ui,editorState,inheritedRange:document=>virtualFs?.records.get(document.uri.toString())?.inherited,sourceUri:async(key,p)=>{const state=await ui.ensureWorkspace(key),source=await run(key,'read',{path:p});if(['METADATA_ONLY','IDENTITY_MISMATCH','SQL_ABSENT'].includes(source.contentState)) return ui.readonlyUri(key,p,source.content);if(source.metadata?.sourceType==='module-parameter'){getPageEditor();return uriFor(vscode,{workspaceKey:key,sourcePath:p,sourceType:'module-parameter',jsonPointer:'/data',fragmentType:'json'});}if(source.metadata?.sourceType==='view' || isInlineInherited(key,p,source)){getPageEditor();const uri=uriFor(vscode,{workspaceKey:key,sourcePath:p,sourceType:source.metadata.sourceType,jsonPointer:source.metadata.sourceType==='view'?'/viewSql':'',fragmentType:source.metadata.sourceType==='view'?'sql':source.metadata.sourceType==='system-script'?'js':'gss'});editorState.assertNoDirtyDocumentsExcept(key,p,uri);return uri;}return vscode.Uri.file(filePath(state.checkoutPath,p));},setSelectWorkspace:selector=>{selectWorkspace=selector;},openFragment:async target=>{await ui.ensureWorkspace(target.workspaceKey);getPageEditor();return virtualFs.open(target,{viewColumn:vscode.ViewColumn.Beside});},syncWorkspaces,refreshWorkspace:key=>ui.updateScm(key),retryIndex:key=>sourceWatcher.retry(key),markIndexed:(key,generation)=>sourceWatcher.markIndexed(key,generation),reset:async()=>{workspaceSyncGeneration++;requestLifecycle++;statusRequests.clear();sessionRequests.clear();statusEpochs.clear();lastStatus.clear();authentications.clear();await sourceWatcher.reset();await editorState.reset();await mcpSessionHost.close();mcpSessionHost=new McpSessionHost({run:runSessionAction});pageEditor?.dispose();if(pageEditor) await Promise.all([...pageEditor.pages.values()].map(session=>session.persistence).filter(Boolean));virtualRegistration?.dispose();inheritanceDecorations?.dispose();virtualFs?.dispose();pageEditor=virtualFs=virtualRegistration=inheritanceDecorations=moduleEditor=undefined;ui.clear();},dispose:async()=>{await mcpSessionHost.close();pageEditor?.dispose();await sourceWatcher.close();ui.dispose();try {await closeEditorState();} finally {statusProcessClient.dispose();try {await remoteProcessClient.stop();} finally {remoteProcessClient.dispose();}}}};
 }
 module.exports={activateApi};

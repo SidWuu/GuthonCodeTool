@@ -1,5 +1,8 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const {activateApi}=require('../src/api/activate');
 const {ToolProcessClient,requestKind}=require('../src/tool-process-client');
 function mockStateClient(t,record=()=>{},statusRequest,remoteRequest) {
@@ -35,6 +38,58 @@ test('pull is blocked while a current checkout document is dirty',async t=>{
 test('API command rejects a missing project before running any backend request',async t=>{
   const f=fixture(t);await f.handlers.get('gushenCompletion.loginApiSource')();
   assert.deepEqual(f.calls,[]);assert.match(f.errors[0],/具体 API 项目/);
+});
+test('Nexus session upload reaches its authenticated ToolHost only after checking the saved candidate', async t => {
+    const { descriptorName } = require('../src/api/mcp-session-host');
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'guthon-nexus-reviewed-upload-'));
+    const key = 'projects.demo', sourcePath = 'first.gss', checkoutPath = path.join(home, 'checkout');
+    const upload = {
+        operationId: 'a'.repeat(32), paths: [sourcePath],
+        expectedHashes: { [sourcePath]: 'b'.repeat(64) }, confirm: true,
+    };
+    const forwarded = [];
+    mockStateClient(t, () => {}, async () => ({ ok: true, checkoutPath, files: [] }),
+        async (_tool, command, args, workspaceKey, input) => {
+            assert.equal(command, 'api');
+            assert.equal(workspaceKey, key);
+            assert.deepEqual(args, ['upload-reviewed', '--stdin']);
+            forwarded.push(input);
+            return { ok: true, operationId: input.operationId, complete: true };
+        });
+    const vscode = {
+        workspace: { textDocuments: [] },
+        commands: { registerCommand: () => ({ dispose() {} }) },
+        window: {},
+    };
+    const processClient = {
+        async request(_tool, command, args, workspaceKey, input) {
+            assert.equal(command, 'api');
+            assert.deepEqual(args, ['read', '--stdin']);
+            assert.equal(workspaceKey, key);
+            assert.equal(input.path, sourcePath);
+            return { ok: true, sourceHash: upload.expectedHashes[sourcePath] };
+        },
+    };
+    const api = activateApi({ vscode, context: { subscriptions: [] }, processClient,
+        getTool: async () => ({ toolPath: '/fake', toolHome: home }) });
+    t.after(async () => { await api.dispose(); fs.rmSync(home, { recursive: true, force: true }); });
+    await api.syncWorkspaces([{ workspaceKey: key, sourceMode: 'api', checkoutPath }], '');
+    const descriptor = JSON.parse(fs.readFileSync(path.join(home, 'var', 'nexus', 'mcp', descriptorName(key)), 'utf8'));
+    async function requestUpload() {
+        const reply = await fetch(descriptor.url, {
+            method: 'POST', headers: { Authorization: 'Bearer ' + descriptor.token },
+            body: JSON.stringify({ workspaceKey: key, action: 'upload-reviewed', input: upload }),
+        });
+        return reply.json();
+    }
+
+    vscode.workspace.textDocuments = [{ isDirty: true,
+        uri: { scheme: 'file', fsPath: path.join(checkoutPath, sourcePath) } }];
+    assert.match((await requestUpload()).error.message, /未保存文档/);
+    assert.deepEqual(forwarded, []);
+    vscode.workspace.textDocuments = [];
+    assert.equal((await requestUpload()).result.operationId, upload.operationId);
+    assert.deepEqual(forwarded, [upload]);
 });
 test('SCM stage, restore and upload forward the entire file selection within one project',async t=>{
   const f=fixture(t),key='projects.demo',calls=[];

@@ -185,6 +185,12 @@ test('requires the executable file on both platforms instead of accepting applic
   const windows = path.join(root, 'GuthonCodeTool-windows-x64.exe');
   fs.writeFileSync(windows, '');
   assert.equal(resolvePackagedTool(windows), windows);
+  assert.equal(packagedToolInDirectory(root, 'win32'), windows);
+  const windowsLauncher = path.join(launchDir, 'GuthonCodeTool.exe');
+  fs.writeFileSync(windowsLauncher, '');
+  assert.equal(packagedToolInDirectory(root, 'win32'), windowsLauncher);
+  fs.rmdirSync(path.join(launchDir, '_internal'));
+  assert.equal(packagedToolInDirectory(root, 'win32'), windows);
   assert.equal(resolvePackagedTool(path.join(root, 'missing')), '');
   assert.equal(resolvePackagedTool(path.join(launchDir, '_internal')), '');
   fs.rmSync(root, { recursive: true });

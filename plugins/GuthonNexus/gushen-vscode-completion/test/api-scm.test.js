@@ -95,6 +95,47 @@ test('original path menu displays the physical checkout path and copies the requ
  await f.ui.showOriginalPath(key,sourcePath);
  assert.equal(copied,'/checkout/'+sourcePath);
 });
+test('reviewed API upload shares checkout, draft and concurrency checks with SCM', async t => {
+    const key = 'ws_demo', checkoutPath = '/checkout', sourcePath = 'first.gss';
+    const input = {
+        operationId: 'a'.repeat(32), paths: [sourcePath],
+        expectedHashes: { [sourcePath]: 'b'.repeat(64) }, confirm: true,
+    };
+    const writes = [];
+    let resultHash = input.expectedHashes[sourcePath];
+    let draft = false;
+    const f = fixture(async (workspace, action, payload) => {
+        assert.equal(workspace, key);
+        if (action === 'read') return { sourceHash: resultHash };
+        assert.equal(action, 'upload-reviewed');
+        writes.push(payload);
+        return { operationId: payload.operationId, complete: true };
+    });
+    t.after(() => f.ui.dispose());
+    f.ui.syncWorkspaces([{ workspaceKey: key, checkoutPath, sourceUpload: { enabled: false } }]);
+    f.ui.editorState = {
+        flush: async () => {},
+        assertNoConflictingDrafts: () => { if (draft) throw new Error('未保存草稿'); },
+    };
+    const upload = () => f.ui.uploadConfirmed(key, checkoutPath, input, { action: 'upload-reviewed' });
+    await assert.rejects(upload(), /上传/);
+    f.ui.syncWorkspaces([{ workspaceKey: key, checkoutPath, sourceUpload: { enabled: true } }]);
+    f.ui.vscode.workspace.textDocuments = [{ isDirty: true, uri: { scheme: 'file', fsPath: checkoutPath + '/' + sourcePath } }];
+    await assert.rejects(upload(), /未保存文档/);
+    f.ui.vscode.workspace.textDocuments = [];
+    draft = true;
+    await assert.rejects(upload(), /未保存草稿/);
+    draft = false;
+    resultHash = 'c'.repeat(64);
+    await assert.rejects(upload(), { code: 'API_SOURCE_STALE' });
+    resultHash = input.expectedHashes[sourcePath];
+    f.ui.activeUploads.add(checkoutPath);
+    await assert.rejects(upload(), /正在上传/);
+    f.ui.activeUploads.delete(checkoutPath);
+    assert.deepEqual(writes, []);
+    assert.equal((await upload()).operationId, input.operationId);
+    assert.deepEqual(writes, [input]);
+});
 test('API SCM stages exact files, confirms the entire queue and retains files without successful receipts',async t=>{
  const key='ws_demo',files=['a.gss','b.gss','c.gss','param.json'].map(p=>({
   path:p,state:'MODIFIED',sourceHash:'hash-'+p,sourceType:p==='param.json'?'module-parameter':'procedure',

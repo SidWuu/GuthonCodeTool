@@ -265,7 +265,8 @@ class PageEditorController {
     if (!fragment) throw new Error('此事件未出现在源码分块中，请刷新页面和索引');
     const identity = {...session.identity,...fragmentIdentity(session.identity.workspaceKey, {...session.identity,
       sourcePath:session.snapshot.sourcePath, sourceName:session.draft.model.pageName}, fragment)};
-    const uri = await this.virtualFs.open(identity, {viewColumn:this.vscode.ViewColumn.Beside});
+    const viewColumn = session.panel.viewColumn ?? this.vscode.ViewColumn.Active;
+    const uri = await this.virtualFs.open(identity, {viewColumn});
     const original = session.draft.baseline.nodes.find(item => item.key === node.key);
     if (node.content !== original?.content) {
       const doc = this.vscode.workspace.textDocuments.find(item => item.uri.toString() === uri.toString());

@@ -2,12 +2,14 @@
 
 from contextlib import closing
 from copy import deepcopy
+import base64
 import json
 import os
 import sqlite3
 from unittest.mock import patch
+from urllib.parse import unquote
 
-from providers.api import editor_state, index, native_page, page_source
+from providers.api import cli, editor_state, index, native_page, page_source, session_proxy
 from providers.api.client import ApiError
 from providers.api.download import BASE, SourceFile, source_file
 from providers.api.progress import output_to
@@ -96,6 +98,142 @@ class ApiFullPullTest(WorkspaceCase):
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {"name": name, "arguments": {"workspaceKey": self.key, **arguments}},
             })["result"]["structuredContent"]
+
+    def test_reviewed_upload_mcp_session_cli_fallback_and_lost_save_response(self):
+        server = SourceHelperMcpServer(self.home, "fixture", enable_platform_tools=True)
+        server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                       "params": {"protocolVersion": "2025-06-18"}})
+        server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        options = {"operationId": "a" * 32, "paths": ["pending.gss"],
+                   "expectedHashes": {"pending.gss": "b" * 64}, "confirm": True}
+        missing = self.mcp_tool(server, "api_upload_sources", **options)
+        self.assertEqual(missing["error"]["code"], "API_MCP_SESSION_REQUIRED")
+        self.assertFalse(self.platform.requests)
+
+        self.api("pull")
+        path = next(item["path"] for item in self.store.status() if item["path"].endswith("/first.gss"))
+        unrelated_path = next(item["path"] for item in self.store.status() if item["path"].endswith("/second.gss"))
+        submitted = "#return('reviewed')\n"
+        (self.store.root / path).write_text(submitted, encoding="utf-8")
+        (self.store.root / unrelated_path).write_text("#return('unrelated')\n", encoding="utf-8")
+        options.update(paths=[path], expectedHashes={path: digest(submitted)})
+        original_request = self.platform.request
+        saves = []
+        readback_ready = False
+
+        def request(endpoint, params=None, *, form=None):
+            if endpoint.endswith("/commitProcFun.htm"):
+                saves.append(dict(form))
+                operation_id = options["operationId"] if form["funId"] == "first" else "f" * 32
+                self.assertEqual(self.store.operation(operation_id)["results"][0]["stage"], "REMOTE_REQUEST_STARTED")
+                self.platform.functions[form["funId"]]["funScript"] = base64.b64decode(unquote(form["base64"])).decode()
+                raise ApiError("API_CONNECTION_FAILED", "合成平台保存后断开应答")
+            if saves and endpoint == BASE + "getProcFun.htm" and not readback_ready:
+                raise ApiError("API_CONNECTION_FAILED", "合成平台回读暂时不可用")
+            return original_request(endpoint, params, form=form)
+
+        def nexus_session(home, key, action, payload):
+            self.assertEqual((home, key), (self.home, self.key))
+            return cli.execute(self.workspace, action, payload)
+
+        with patch.object(self.platform, "request", side_effect=request), patch.object(
+            session_proxy, "execute", side_effect=nexus_session
+        ) as delegate:
+            pending = self.mcp_tool(server, "api_upload_sources", **options)
+            self.assertFalse(pending["ok"])
+            self.assertEqual(pending["data"]["results"][0]["stage"], "UNKNOWN")
+            duplicate = self.api("upload-reviewed", options)
+            self.assertEqual(duplicate["operationId"], options["operationId"])
+            self.assertEqual(duplicate["results"][0]["stage"], "UNKNOWN")
+            replay = self.mcp_tool(server, "api_upload_sources", **options)
+            self.assertEqual(replay["data"], pending["data"])
+            changed = self.mcp_tool(server, "api_upload_sources", **{
+                **options, "expectedHashes": {path: "c" * 64},
+            })
+            self.assertEqual(changed["error"]["code"], "API_UPLOAD_OPERATION_MISMATCH")
+            original = self.mcp_tool(server, "api_get_api_operation", operationId=options["operationId"])
+            self.assertEqual(original["data"]["paths"], [path])
+            readback_ready = True
+            verified = self.mcp_tool(server, "api_verify_source_upload", operationId=options["operationId"])
+            self.assertTrue(verified["ok"])
+            self.assertFalse(verified["data"]["mutationRetried"])
+            self.assertEqual([call.args[2] for call in delegate.call_args_list],
+                             ["upload-reviewed", "verify-upload"])
+
+        self.assertEqual(len(saves), 1)
+        self.assertEqual(self.store.baseline(path), submitted)
+        self.assertEqual(self.store.read(unrelated_path)["content"], "#return('unrelated')\n")
+        self.assertEqual(self.platform.functions["second"]["funScript"], "#return('beta')\n")
+
+        # A later, independently approved file can use the same backend directly from the CLI.
+        with patch.object(self.platform, "request", side_effect=request):
+            fallback = self.api("upload-reviewed", {
+                "operationId": "f" * 32, "paths": [unrelated_path], "confirm": True,
+                "expectedHashes": {unrelated_path: self.store.read(unrelated_path)["sourceHash"]},
+            })
+        self.assertTrue(fallback["complete"], fallback)
+        self.assertEqual([form["funId"] for form in saves], ["first", "second"])
+
+    def test_reviewed_upload_rejects_missing_hashes_stale_candidates_and_rebased_content(self):
+        self.platform.functions["first"]["funScript"] = "#set($fixture = 1)\n## base\n#return($fixture)\n"
+        self.api("pull")
+        path = next(item["path"] for item in self.store.status() if item["path"].endswith("/first.gss"))
+        submitted = "#set($fixture = 2)\n## base\n#return($fixture)\n"
+        (self.store.root / path).write_text(submitted, encoding="utf-8")
+        payload = {"paths": [path], "confirm": True, "operationId": "b" * 32}
+        with self.assertRaisesRegex(ApiError, "逐项已审阅"):
+            self.api("upload-reviewed", payload)
+        with self.assertRaisesRegex(ApiError, "源码发生变化"):
+            self.api("upload-reviewed", {**payload, "expectedHashes": {path: "c" * 64}})
+        receipt = self.store.operation(payload["operationId"])
+        self.assertEqual(receipt["stage"], "REJECTED_BEFORE_WRITE")
+        self.assertEqual(receipt["results"], [])
+
+        self.platform.functions["first"]["funScript"] = "#set($fixture = 1)\n## remote\n#return($fixture)\n"
+        result = self.api("upload-reviewed", {
+            **payload, "operationId": "d" * 32, "expectedHashes": {path: digest(submitted)},
+        })
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["results"][0]["code"], "API_SOURCE_STALE")
+        self.assertIn("## remote", self.store.read(path)["content"])
+        self.assertFalse(any(endpoint.endswith("/commitProcFun.htm") for endpoint, _ in self.platform.requests))
+
+    def test_reviewed_native_page_upload_saves_only_the_reviewed_model(self):
+        page_id = "PG-REVIEWED"
+        path = f"systems/S1/pages/main/{page_id}/{page_id}.xml"
+        metadata = {"systemId": "S1", "pageId": page_id, "pageSubId": "main",
+                    "pageType": 1, "fileName": f"{page_id}.xml"}
+        before = {"pageId": page_id, "pageType": 1, "title": "Before"}
+        candidate = {**before, "title": "Reviewed"}
+        source = SourceFile(path, native_page.encode(before), "page", metadata)
+        self.store.publish([page_source.as_file(page_source.Snapshot(before, "v1"), source)])
+        submitted = native_page.encode(candidate)
+        (self.store.root / path).write_bytes(submitted.encode())
+        self.platform.pages = [metadata]
+        self.platform.session = {"userId": "fixture"}
+        self.platform.native_pages[page_id] = {"bean": before, "version": "v1"}
+        original_request = self.platform.request
+        saves = []
+
+        def request(endpoint, params=None, *, form=None):
+            if endpoint == page_source.INFO:
+                return {"page": metadata}
+            if endpoint == page_source.SAVE:
+                self.assertEqual(form["pageVersion"], "v1")
+                saves.append(json.loads(base64.b64decode(unquote(form["json"]))))
+                self.platform.native_pages[page_id] = {"bean": saves[-1], "version": "v2"}
+                return {"version": "v2"}
+            return original_request(endpoint, params, form=form)
+
+        with patch.object(self.platform, "request", side_effect=request):
+            result = self.api("upload-reviewed", {
+                "operationId": "e" * 32, "paths": [path], "confirm": True,
+                "expectedHashes": {path: digest(submitted)},
+            })
+        self.assertTrue(result["complete"], result)
+        self.assertEqual(saves, [candidate])
+        self.assertEqual(result["results"][0]["submittedHash"], digest(submitted))
+        self.assertEqual(result["results"][0]["nativeRemoteVersion"], "v2")
 
     def test_page_first_project_events_across_native_and_json_controlled_edits(self):
         server = SourceHelperMcpServer(self.home, "fixture", enable_writes=True, enable_platform_tools=False)

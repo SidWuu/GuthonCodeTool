@@ -51,6 +51,7 @@ ACTIONS = (
     "diff",
     "revert",
     "upload",
+    "upload-reviewed",
     "sync-database",
     "index",
     "index-repair",
@@ -89,6 +90,10 @@ def parser():
     result.add_argument("action", choices=ACTIONS)
     result.add_argument(
         "--stdin", action="store_true", help="JSON input; credentials use stdin only"
+    )
+    result.add_argument(
+        "--nexus-session", action="store_true",
+        help="reuse the selected project's Nexus login for upload-reviewed or verify-upload",
     )
     return result
 
@@ -476,7 +481,17 @@ def _execute(workspace, action, payload):
     if action == "scope-apply":
         from . import sync
         return sync.scope_apply(workspace, None, payload)
-    client = client_for(workspace, authenticated=True)
+    try:
+        client = client_for(workspace, authenticated=True)
+    except ApiError as error:
+        if error.code == "API_LOGIN_REQUIRED" and action in {"upload", "upload-reviewed", "verify-upload"}:
+            command = "verify-upload" if action == "verify-upload" else "upload-reviewed"
+            raise ApiError(
+                error.code,
+                f"当前后端进程未登录。已在 Nexus 登录时，请使用 api {command} --nexus-session --stdin；"
+                "独立会话请在同一 ToolHost 中完成登录和上传或回读。",
+            ) from error
+        raise
     if action == "module-parameters-sync":
         from .module_parameters import sync_parameters
         return sync_parameters(workspace, client, payload.get("systemId"))
@@ -534,8 +549,8 @@ def _execute(workspace, action, payload):
         return sync.refresh(workspace, client, payload)
     if action == "prepare-page-edit":
         return sync.prepare_page_edit(workspace, client, payload)
-    if action == "upload":
-        return sync.upload(workspace, client, payload)
+    if action in {"upload", "upload-reviewed"}:
+        return sync.upload(workspace, client, payload, reviewed=action == "upload-reviewed")
     if action == "verify-upload":
         return sync.verify_upload(workspace, client, payload.get("operationId"))
     if action == "sync-database":
@@ -548,16 +563,25 @@ def _execute(workspace, action, payload):
 
 
 def run(workspace, args):
-    parsed = parser().parse_args(args)
+    argument_parser = parser()
+    parsed = argument_parser.parse_args(args)
+    handler = execute
+    if parsed.nexus_session:
+        from .session_proxy import SOURCE_UPLOAD_ACTIONS, execute_source_upload
+
+        if parsed.action not in SOURCE_UPLOAD_ACTIONS or not parsed.stdin:
+            argument_parser.error("--nexus-session requires upload-reviewed or verify-upload with --stdin")
+        handler = execute_source_upload
     payload = json.load(sys.stdin) if parsed.stdin else {}
-    publishes_source = (parsed.action in _SOURCE_PULL_ACTIONS or parsed.action == "upload") and not (
+    # The Nexus ToolHost records delegated operations, including partial outcomes.
+    publishes_source = not parsed.nexus_session and (parsed.action in _SOURCE_PULL_ACTIONS or parsed.action in {"upload", "upload-reviewed"}) and not (
         parsed.action == "pull" and isinstance(payload, dict) and payload.get("checkOnly") is True
     )
     try:
         from .progress import operation, emit
 
         with operation(workspace["workspaceKey"], parsed.action):
-            result = execute(workspace, parsed.action, payload)
+            result = handler(workspace, parsed.action, payload)
             if parsed.action != "status":
                 state = "部分完成，请核对结果" if result.get("complete") is False else "已返回处理结果"
                 emit(state)

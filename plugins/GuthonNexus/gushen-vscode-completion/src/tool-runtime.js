@@ -77,6 +77,11 @@ function resolvePackagedTool(toolPath) {
 }
 
 function packagedToolInDirectory(directory, platform = process.platform) {
+  if (platform === 'win32') {
+    const bundle = path.join(directory, 'GuthonCodeTool');
+    const executable = path.join(bundle, 'GuthonCodeTool.exe');
+    if (isFile(executable) && isDirectory(path.join(bundle, '_internal'))) return executable;
+  }
   const candidates = platform === 'win32'
     ? ['GuthonCodeTool-windows-x64.exe', 'GuthonCodeTool.exe']
     : ['GuthonCodeTool', path.join('GuthonCodeTool', 'GuthonCodeTool')];

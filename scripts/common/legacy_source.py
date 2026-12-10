@@ -2247,6 +2247,7 @@ def upsert_source(conn, row, layer, scope_id, project_id, layer_cfg, system_scop
     ).fetchone()
     desired_path = source_base(row, layer, scope_id, project_id, layer_cfg, system_scope, workspace)
     procedure = row["source_table"] != PAGE_SOURCE_TYPE
+    checkout = workspace and workspace.get("databaseCheckout")
     if procedure:
         _require_physical_procedure_directory(desired_path.parent.parent)
     if existing and existing["change_key"] == change_key and existing["status"] != "OUT_OF_SCOPE" and not force:
@@ -2254,10 +2255,19 @@ def upsert_source(conn, row, layer, scope_id, project_id, layer_cfg, system_scop
         if indexed_path is not None and indexed_path.resolve() == desired_path.resolve() and desired_path.exists() and all(
             path.is_file() for path in _source_output_paths(row, desired_path)
         ):
-            if procedure:
+            if procedure and checkout:
+                from common.legacy_source_read import _source_metadata
+                from common.database_checkout import procedure_product_hash
+
+                meta = _source_metadata(desired_path / "source.vm")
+                product = row.get("product_source_content")
+                force = ("procedure_product_hash" not in meta
+                         or meta["procedure_product_hash"] != (procedure_product_hash(product.encode("utf-8"))
+                                                               if product is not None else None))
+            if procedure and not force:
                 _ensure_shared_procedure_aliases(desired_path.parent.parent, row, system_scope)
-            return False
-    checkout = workspace and workspace.get("databaseCheckout")
+            if not force:
+                return False
     if workspace and workspace["sourceMode"] == "database" and existing and existing["local_path"] and not checkout:
         from common.database_source_publish import capture_clean_workcopy
 
@@ -2498,14 +2508,23 @@ def write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, chan
     from common.source_store import record_checkout_versions
 
     base = source_base(row, layer, scope_id, project_id, layer_cfg, system_scope, workspace)
-    content = _resolve_inherited_script(row.get("source_content") or "", row.get("product_source_content") or "")
+    checkout = workspace and workspace.get("databaseCheckout")
+    project = row.get("source_content") or ""
+    product = row.get("product_source_content")
+    procedure_checkout = checkout and row["source_table"] == PROCEDURE_SOURCE_TYPE
+    if row["source_table"] == PROCEDURE_SOURCE_TYPE:
+        from common.inheritance import project as project_inheritance
+
+        inheritance_status = project_inheritance(project, product if procedure_checkout else None)["status"]
+    content = project if procedure_checkout else _resolve_inherited_script(project, product or "")
     incoming = content.encode("utf-8")
     working = incoming
     retained = None
     canonical = None
-    if workspace and workspace.get("databaseCheckout"):
+    if checkout:
         from common.database_checkout import reconcile
         from common.database_sync_receipts import file_stamp, saved_version
+        from common.legacy_source_read import _source_metadata
 
         filename = "raw.json" if row["source_table"] == PAGE_SOURCE_TYPE else "source.vm"
         old_base = (ROOT / previous["local_path"]).resolve() if previous and previous["local_path"] else base
@@ -2518,8 +2537,14 @@ def write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, chan
             raise ValueError("DATABASE 源码路径包含链接")
         stamp = file_stamp(old_file.lstat()) if old_file.is_file() else None
         local = old_file.read_bytes() if stamp else None
+        previous_meta = _source_metadata(old_file) if procedure_checkout and previous else {}
+        migrating_expanded_source = (procedure_checkout and previous is not None
+                                     and "procedure_product_hash" not in previous_meta
+                                     and previous_meta.get("source_inheritance", inheritance_status) != "INACTIVE")
         working = reconcile(workspace, {**row, "source_alias_id": _source_alias_id(row)}, previous,
-                            local, incoming, *(publication or ()))
+                            local, incoming, *(publication or ()),
+                            procedure_product=product.encode("utf-8") if procedure_checkout and product is not None else None,
+                            migrating_expanded_source=migrating_expanded_source)
         if local is not None:
             if old_file.read_bytes() != local or file_stamp(old_file.lstat()) != stamp:
                 raise ValueError("同步时本地源码已变化，请重新更新")
@@ -2539,12 +2564,14 @@ def write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, chan
         if key not in ("source_content", "product_source_content", "model_path")
     }
     meta.update({"change_key": change_key, "status": status})
-    if workspace and workspace.get("databaseCheckout"):
+    if checkout:
         meta["workspaceKey"] = workspace["workspaceKey"]
     if row["source_table"] == PROCEDURE_SOURCE_TYPE:
-        from common.inheritance import project as project_inheritance
+        meta["source_inheritance"] = inheritance_status
+        if procedure_checkout:
+            from common.database_checkout import procedure_product_hash
 
-        meta["source_inheritance"] = project_inheritance(row.get("source_content") or "", None)["status"]
+            meta["procedure_product_hash"] = procedure_product_hash(product.encode("utf-8")) if product is not None else None
     scripts = []
     if row["source_table"] == PAGE_SOURCE_TYPE:
         if not content:

@@ -1,5 +1,5 @@
 const {createHash} = require('node:crypto');
-const {createDatabasePublishJournal, sourceHash, MAX_PAGE_BYTES} = require('./database-source-publish');
+const {createDatabasePublishJournal, sourceHash, procedureProductHash, MAX_PAGE_BYTES} = require('./database-source-publish');
 
 function createDatabasePublication(directory, { resolveContext, assertDatabaseWorkspace, authorizeTarget, confirmCandidate, browserRequest, refreshMirror, onProgress }) {
   const journalFor = (context, recheckCandidate) => createDatabasePublishJournal(directory, {
@@ -18,6 +18,11 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
     const approval = {recordId, sourceId, sourcePath, reviewId, sourceHash:expectedHash,
       ...(input.compareMirror === true ? {compareMirror:true} : {})};
     const candidate = await confirmCandidate(workspaceKey, approval);
+    const {procedureInheritance} = candidate;
+    if (procedureInheritance && (!['preserve', 'materialize'].includes(procedureInheritance.mode)
+        || !/^[a-f0-9]{64}$/.test(procedureInheritance.productHash))) {
+        throw new Error('继承过程函数缺少已审阅的产品来源');
+    }
     const identity = {...candidate.databaseIdentity, workspaceBinding:candidate.workspaceBinding};
     const context = await resolveContext(workspaceKey, contextId, identity.workspaceBinding, readOnly);
     const {system_id:systemId, data_source_id:dataSourceId, source_alias_id:alias, fun_id:funId} = identity;
@@ -49,7 +54,7 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
     const databaseCheckout = route?.workspace?.databaseCheckout === true;
     const allowEmptyPageVersion = isPage && databaseCheckout && candidate.compareMirror
       && (candidate.databaseBaseVersion === '' || candidate.databaseBaseVersion === null);
-    return {approval, candidate, identity, context, target, databaseCheckout, allowEmptyPageVersion};
+    return {approval, candidate, identity, context, target, databaseCheckout, allowEmptyPageVersion, procedureInheritance};
   }
 
   function checkReadback(target, actual, allowEmptyPageVersion) {
@@ -91,12 +96,22 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
 
   return {
     async inspectSource(input) {
-      const {approval, candidate, context, target, allowEmptyPageVersion} = await reviewedTarget(input, true);
-      const evidence = candidate.emptyBaseVersion ? {emptyBaseVersion:candidate.emptyBaseVersion} : undefined;
+      const {approval, candidate, context, target, allowEmptyPageVersion, procedureInheritance} = await reviewedTarget(input, true);
+      const evidence = procedureInheritance ? {procedureInheritance}
+          : candidate.emptyBaseVersion ? {emptyBaseVersion:candidate.emptyBaseVersion} : undefined;
       const actual = await browserRequest(context, 'read', target, evidence);
       checkReadback(target, actual, allowEmptyPageVersion);
-      if (actual.blockedReason === 'PROCEDURE_INHERITED') throw new Error('谷神当前的过程函数为继承源码，只能查看');
+      if (actual.blockedReason === 'PROCEDURE_INHERITED') throw new Error('谷神当前的继承关系与本地基线不一致，请同步该过程包后重新审阅');
       const native = {...target, ...(target.pageId ? {} : {procedureId:actual.procedureId}), version:actual.version};
+      if (procedureInheritance) {
+          if (procedureProductHash(actual.productContent) !== procedureInheritance.productHash) {
+              throw new Error('谷神产品层源码与本地基线不一致，请同步该过程包后重新审阅');
+          }
+          if (sourceHash(target, actual.content) !== sourceHash(target, candidate.baseContent)) {
+              throw new Error('谷神项目层源码已变化，请同步该过程包后重新审阅');
+          }
+          return {...native, procedureInheritance:procedureInheritance.mode};
+      }
       const merge = input.threeWay === true && candidate.compareMirror
         ? await mergeReview(approval, candidate, native, actual) : undefined;
       const mirrorMatches = sourceHash(target, actual.content) === sourceHash(target, candidate.baseContent);
@@ -112,7 +127,10 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
           || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(confirmationId))) {
           throw new Error('DATABASE 上传需要有效的确认标识');
       }
-      const {approval, candidate, identity, context, target, databaseCheckout, allowEmptyPageVersion} = await reviewedTarget(input);
+      const {approval, candidate, identity, context, target, databaseCheckout, allowEmptyPageVersion, procedureInheritance} = await reviewedTarget(input);
+      if (procedureInheritance && (native.procedureInheritance !== procedureInheritance.mode || mergeReviewId !== undefined)) {
+          throw new Error('请重新审阅继承过程函数的项目保存方式');
+      }
       if (native.version === '' && !allowEmptyPageVersion) {
         throw new Error('当前同步基线不支持空版本 PAGE 上传，请同步该节点后重新审阅');
       }
@@ -144,6 +162,7 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
       return journal.publish({workspaceKey, operationId, target, databaseIdentity:identity,
         databaseBaseVersion:candidate.databaseBaseVersion, expectedVersion:native.version,
         expectedContent:baseContent, content, emptyBaseVersion:candidate.emptyBaseVersion, mergedWorkcopy:mergeReviewId !== undefined,
+        procedureInheritance,
         ...(databaseCheckout ? {reviewedContent:candidate.content,
           sourceIdentity:{recordId:input.recordId, sourceId:input.sourceId, sourcePath:input.sourcePath}} : {}),
         reviewedWorkcopyHash:candidate.compareMirror ? candidate.sourceHash : undefined});
@@ -176,8 +195,10 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
 }
 
 function publicationStatus(record) {
-  const {workspaceKey, operationId, state, reason, originalOperationId, platformVersion, platformCode, target, workcopyState, platformDiffers, pageDifferences} = record;
+  const {workspaceKey, operationId, state, reason, originalOperationId, platformVersion, platformCode, platformMessage,
+    target, workcopyState, platformDiffers, pageDifferences} = record;
   return {workspaceKey, operationId, state, reason, originalOperationId, platformVersion, platformCode, workcopyState, platformDiffers,
+    ...(platformMessage ? {platformMessage} : {}),
     ...(record.reviewedVersion ? {saveBaseVersion:record.expectedVersion} : {}),
     ...(pageDifferences ? {pageDifferences} : {}),
     ...((state === 'SAVED_WITH_DIFFERENCES' || state === 'VERIFIED' && record.hasBeforeContent)

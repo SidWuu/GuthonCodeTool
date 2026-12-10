@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import uuid
@@ -605,44 +606,100 @@ UPLOADS = {
     "view": ("commitView.htm", ("pkid", "viewId")),
     "system-script": ("commitSystemScript.htm", ("systemId", "scriptType")),
 }
+UPLOAD_OPERATION_ID_PATTERN = r"^[0-9a-f]{32}$"
+SOURCE_HASH_PATTERN = r"^[0-9a-f]{64}$"
 
 
-def upload(workspace, client, payload):
+def _upload_result(operation):
+    return {
+        **operation,
+        "complete": operation["stage"] == "REMOTE_READBACK_VERIFIED",
+        "uploaded": sum(
+            result["stage"] == "REMOTE_READBACK_VERIFIED" for result in operation["results"]
+        ),
+        "platformFinalSubmit": "NOT_PERFORMED",
+    }
+
+
+def _existing_reviewed_upload(store, identity):
+    try:
+        record = store.operation(identity["operationId"])
+    except FileNotFoundError:
+        return None
+    if (record.get("kind") != "upload" or record.get("workspaceKey") != store.workspace["workspaceKey"]
+            or record.get("requestHash") != identity["requestHash"]):
+        raise ApiError("API_UPLOAD_OPERATION_MISMATCH", "操作编号已绑定其他上传候选")
+    return _upload_result(record)
+
+
+def _reviewed_upload_identity(workspace, payload):
+    operation_id = payload.get("operationId")
+    if not isinstance(operation_id, str) or not re.fullmatch(UPLOAD_OPERATION_ID_PATTERN, operation_id):
+        raise ApiError("API_INPUT_INVALID", "审阅上传需要预先生成的 32 位十六进制操作编号")
+    paths, expected = payload.get("paths"), payload.get("expectedHashes")
+    if (not isinstance(paths, list) or not 1 <= len(paths) <= 200
+            or any(not isinstance(path, str) or not path for path in paths)
+            or len(set(paths)) != len(paths) or not isinstance(expected, dict)
+            or set(expected) != set(paths)
+            or any(not isinstance(value, str) or not re.fullmatch(SOURCE_HASH_PATTERN, value)
+                   for value in expected.values())):
+        raise ApiError("API_INPUT_INVALID", "审阅上传需要互不重复的精确路径及逐项已审阅的 SHA-256")
+    if payload.get("confirm") is not True:
+        raise ApiError("API_CONFIRMATION_REQUIRED", "上传会修改开发平台，请确认本次上传对象")
+    if set(payload) - {"operationId", "paths", "expectedHashes", "remark", "confirm"} or not isinstance(
+        payload.get("remark", ""), str
+    ):
+        raise ApiError("API_INPUT_INVALID", "审阅上传包含未支持的参数或备注")
+    identity = {"operationId": operation_id, "workspaceKey": workspace["workspaceKey"],
+                "serverUrl": settings(workspace)["serverUrl"]}
+    return {**identity, "requestHash": digest(json.dumps(
+        [identity, paths, expected, payload.get("remark", "").strip()], sort_keys=True
+    ))}
+
+
+def existing_reviewed_upload(workspace, payload):
+    """Read a prior receipt before contacting the Nexus session."""
+    return _existing_reviewed_upload(ApiStore(workspace), _reviewed_upload_identity(workspace, payload))
+
+
+def upload(workspace, client, payload, *, reviewed=False):
     require_enabled(workspace)
     store = ApiStore(workspace)
     directory, _ = api_paths(workspace)
-    paths = payload.get("paths")
-    if paths is None:
-        paths = [
-            x["path"]
-            for x in store.status()
-            if x["inScope"] and x["state"] == "MODIFIED" and not x["readonly"]
-        ]
-    if (
-        not isinstance(paths, list)
-        or not paths
-        or len(paths) > 200
-        or any(not isinstance(x, str) for x in paths)
-    ):
-        raise ApiError("API_INPUT_INVALID", "上传需要1至200个精确源码路径")
-    paths = list(dict.fromkeys(paths))
-    if any(store.read(path)["metadata"].get("sourceType")=="module-parameter" for path in paths):
-        raise ApiError("API_MODULE_UPLOAD_PREVIEW_REQUIRED","模块参数需使用模块参数上传预览与确认流程")
-    expected = payload.get("expectedHashes", {})
-    if not isinstance(expected, dict) or any(
-        not isinstance(k, str) or not isinstance(v, str) for k, v in expected.items()
-    ):
-        raise ApiError("API_INPUT_INVALID", "expectedHashes必须为路径与哈希映射")
-    remark = payload.get("remark", "")
-    if not isinstance(remark, str):
-        raise ApiError("API_INPUT_INVALID", "上传备注必须为文本")
-    remark = remark.strip()
-    if payload.get("confirm") is not True:
-        raise ApiError(
-            "API_CONFIRMATION_REQUIRED", "上传会修改开发平台，请确认本次上传对象"
-        )
+    if reviewed:
+        identity = _reviewed_upload_identity(workspace, payload)
+        if identity["serverUrl"] != client.root_url:
+            raise ApiError("API_IDENTITY_MISMATCH", "当前登录会话的平台地址已变化，请重新审阅")
+        existing = _existing_reviewed_upload(store, identity)
+        if existing is not None:
+            return existing
+        paths, expected = payload["paths"], payload["expectedHashes"]
+    else:
+        identity = {"operationId": uuid.uuid4().hex}
+        paths = payload.get("paths")
+        if paths is None:
+            paths = [
+                item["path"]
+                for item in store.status()
+                if item["inScope"] and item["state"] == "MODIFIED" and not item["readonly"]
+            ]
+        if not isinstance(paths, list) or not 1 <= len(paths) <= 200 or any(not isinstance(path, str) for path in paths):
+            raise ApiError("API_INPUT_INVALID", "上传需要1至200个精确源码路径")
+        paths = list(dict.fromkeys(paths))
+        if any(store.read(path)["metadata"].get("sourceType") == "module-parameter" for path in paths):
+            raise ApiError("API_MODULE_UPLOAD_PREVIEW_REQUIRED", "模块参数需使用模块参数上传预览与确认流程")
+        expected = payload.get("expectedHashes", {})
+        if not isinstance(expected, dict) or any(
+            not isinstance(key, str) or not isinstance(value, str) for key, value in expected.items()
+        ):
+            raise ApiError("API_INPUT_INVALID", "expectedHashes必须为路径与哈希映射")
+        if not isinstance(payload.get("remark", ""), str):
+            raise ApiError("API_INPUT_INVALID", "上传备注必须为文本")
+        if payload.get("confirm") is not True:
+            raise ApiError("API_CONFIRMATION_REQUIRED", "上传会修改开发平台，请确认本次上传对象")
+    remark = payload.get("remark", "").strip()
     operation = {
-        "operationId": uuid.uuid4().hex,
+        **identity,
         "kind": "upload",
         "paths": paths,
         "stage": "PREPARED",
@@ -650,40 +707,51 @@ def upload(workspace, client, payload):
     }
     if remark:
         operation["remark"] = remark
-    store._receipt(operation)
     with file_lock(directory / "sync.lock"):
-        assert_writable(workspace, paths)
-        native_pages = {}
-        # Validate every selected object before the first platform mutation.
-        for path in paths:
-            current = store.read(path)
-            if expected.get(path) and current["sourceHash"] != expected[path]:
-                raise ApiError("API_SOURCE_STALE", "确认上传后本地源码发生变化")
-            if current["readonly"] or current["metadata"]["sourceType"] not in UPLOADS:
-                raise ApiError("API_SOURCE_READONLY", "选择包含继承或不可上传资料")
-            from .content import validate_candidate
+        if reviewed:
+            existing = _existing_reviewed_upload(store, identity)
+            if existing is not None:
+                return existing
+        store._receipt(operation)
+        from .content import validate_candidate
 
-            validate_candidate(
-                path, current["metadata"], store.baseline(path), current["content"]
-            )
-            if page_source.structured(current["metadata"], path):
-                native_pages[path] = page_source.check_before_upload(client, current, store.baseline(path))
-            if current["metadata"].get("remoteDeleted"):
-                raise ApiError(
-                    "API_REMOTE_DELETED", "远端已删除的对象不能作为现有对象上传"
-                )
+        try:
+            assert_writable(workspace, paths)
+            native_pages = {}
+            # Validate every selected object before the first platform mutation.
+            for path in paths:
+                current = store.read(path)
+                if reviewed and current["metadata"].get("sourceType") == "module-parameter":
+                    raise ApiError("API_MODULE_UPLOAD_PREVIEW_REQUIRED", "模块参数需使用模块参数上传预览与确认流程")
+                if expected.get(path) and current["sourceHash"] != expected[path]:
+                    raise ApiError("API_SOURCE_STALE", "确认上传后本地源码发生变化")
+                if current["readonly"] or current["metadata"]["sourceType"] not in UPLOADS:
+                    raise ApiError("API_SOURCE_READONLY", "选择包含继承或不可上传资料")
+                validate_candidate(path, current["metadata"], store.baseline(path), current["content"])
+                if page_source.structured(current["metadata"], path):
+                    native_pages[path] = page_source.check_before_upload(client, current, store.baseline(path))
+                if current["metadata"].get("remoteDeleted"):
+                    raise ApiError("API_REMOTE_DELETED", "远端已删除的对象不能作为现有对象上传")
+        except ApiError as error:
+            if reviewed:
+                operation.update(stage="REJECTED_BEFORE_WRITE", error={"code": error.code, "message": str(error)})
+                store._receipt(operation)
+            raise
         for path in paths:
             result = {"path": path, "stage": "PRECHECK"}
             operation["results"].append(result)
             store._receipt(operation)
             try:
                 current = store.read(path)
+                if reviewed and current["sourceHash"] != expected[path]:
+                    raise ApiError("API_SOURCE_STALE", "上传前本地源码发生变化，请重新审阅")
                 kind = current["metadata"]["sourceType"]
                 if current["sourceHash"] == current["baseHash"]:
                     result["stage"] = "UNCHANGED"
                     continue
                 if path in native_pages:
-                    page_source.finish_upload(store, client, current, result, operation, native_pages[path])
+                    page_source.finish_upload(store, client, current, result, operation, native_pages[path],
+                                              expected_source_hash=expected[path] if reviewed else None)
                     continue
                 remote = fetch_object(client, current["metadata"])
                 main = [item for item in remote if item.kind == kind]
@@ -702,14 +770,14 @@ def upload(workspace, client, payload):
                 if current["sourceHash"] == current["baseHash"]:
                     result["stage"] = "ALREADY_REMOTE"
                     continue
+                if reviewed and current["sourceHash"] != expected[path]:
+                    raise ApiError("API_SOURCE_STALE", "合并后的源码已变化，请重新审阅合并结果")
                 # Match the official routes: table identity is in native JSON;
                 # views use the exact PKID together with their view ID.
                 if kind == "view" and (
                     type(m.get("pkid")) is not int or m["pkid"] <= 0
                 ):
                     raise ApiError("API_IDENTITY_MISSING", "视图缺少明确的PKID，未上传")
-                from .content import validate_candidate
-
                 validate_candidate(path, m, store.baseline(path), current["content"])
                 endpoint, keys = UPLOADS[kind]
                 form = {key: m.get(key, "") for key in keys}
@@ -730,6 +798,8 @@ def upload(workspace, client, payload):
                     current["content"],
                 )
                 store._receipt(operation)
+                if reviewed:
+                    assert_writable(workspace, [path])
                 if store.read(path)["sourceHash"] != result["submittedHash"]:
                     raise ApiError("API_SOURCE_STALE", "上传前本地源码发生变化")
                 result["stage"] = "REMOTE_REQUEST_STARTED"
@@ -813,14 +883,7 @@ def upload(workspace, client, payload):
         from .index import update
 
         update(workspace, paths)
-    return {
-        **operation,
-        "complete": operation["stage"] == "REMOTE_READBACK_VERIFIED",
-        "uploaded": sum(
-            x["stage"] == "REMOTE_READBACK_VERIFIED" for x in operation["results"]
-        ),
-        "platformFinalSubmit": "NOT_PERFORMED",
-    }
+    return _upload_result(operation)
 
 
 def sync_database(workspace, client, payload):
@@ -958,10 +1021,16 @@ def create_function(workspace, client, payload):
 def verify_upload(workspace, client, operation_id):
     """Reconcile an interrupted receipt using GETs; this never repeats a mutation."""
     store = ApiStore(workspace)
-    operation = store.operation(operation_id)
-    if operation.get("kind") != "upload":
-        raise ApiError("API_INPUT_INVALID", "请选择上传操作记录")
     with file_lock(store.directory / "sync.lock"):
+        operation = store.operation(operation_id)
+        if operation.get("kind") != "upload":
+            raise ApiError("API_INPUT_INVALID", "请选择上传操作记录")
+        if operation.get("requestHash") and (
+            operation.get("workspaceKey") != workspace["workspaceKey"] or operation.get("serverUrl") != client.root_url
+        ):
+            raise ApiError("API_IDENTITY_MISMATCH", "原上传操作不属于当前工作区或平台地址")
+        if operation["stage"] == "REJECTED_BEFORE_WRITE":
+            return {**_upload_result(operation), "mutationRetried": False}
         for result in operation["results"]:
             if result.get("stage") not in {
                 "UNKNOWN",

@@ -88,15 +88,17 @@ jobs:
   build-app:
     if: needs.plan.outputs.mode == 'full'
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: windows-latest
             artifact: GuthonCodeTool-windows
-            asset: GuthonCodeTool-windows-x64.exe
+            asset: GuthonCodeTool-windows-x64.zip
           - os: macos-15
+            retry_os: macos-26
             artifact: GuthonCodeTool-macos
             asset: GuthonCodeTool-macos-arm64.zip
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ github.run_attempt != '1' && matrix.retry_os || matrix.os }}
     needs: [plan, build-script]
     steps:
       - uses: actions/checkout@v5
@@ -128,18 +130,18 @@ jobs:
       - name: Build application
         run: python scripts/build_guthon_tool.py
 
-      - name: Test packaged Windows application
+      - name: Package and test the Windows download
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          ./dist/GuthonCodeTool.exe self-test --home "$RUNNER_TEMP/guthon-self-test"
-          python scripts/check_toolhost.py ./dist/GuthonCodeTool.exe
-          python scripts/check_release_smoke.py --entry dist/GuthonCodeTool.exe
-
-      - name: Prepare Windows application
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: Copy-Item dist/GuthonCodeTool.exe "${{ matrix.asset }}"
+          test -f dist/GuthonCodeTool/GuthonCodeTool.exe
+          test -d dist/GuthonCodeTool/_internal
+          (cd dist && python -m zipfile -c "$GITHUB_WORKSPACE/${{ matrix.asset }}" GuthonCodeTool)
+          smoke_dir=$(mktemp -d "$RUNNER_TEMP/guthon-windows-download.XXXXXX")
+          python -m zipfile -e "${{ matrix.asset }}" "$smoke_dir"
+          executable="$smoke_dir/GuthonCodeTool/GuthonCodeTool.exe"
+          python scripts/check_toolhost.py "$executable"
+          python scripts/check_release_smoke.py --entry "$executable"
 
       - name: Package and test the macOS download
         if: runner.os == 'macOS'
@@ -260,7 +262,7 @@ jobs:
       - name: Verify release assets
         run: |
           expected=(
-            GuthonCodeTool-windows-x64.exe
+            GuthonCodeTool-windows-x64.zip
             GuthonCodeTool-macos-arm64.zip
             GuthonCodeTool-python.pyz
             GuthonCodeTool-python-requirements.txt
@@ -286,7 +288,7 @@ jobs:
         working-directory: release
         run: |
           sha256sum \
-            GuthonCodeTool-windows-x64.exe \
+            GuthonCodeTool-windows-x64.zip \
             GuthonCodeTool-macos-arm64.zip \
             GuthonCodeTool-python.pyz \
             GuthonCodeTool-python-requirements.txt \
@@ -348,7 +350,7 @@ jobs:
             echo "## 下载内容"
             echo
             echo
-            echo "- Windows x64 应用：\`GuthonCodeTool-windows-x64.exe\`"
+            echo "- Windows x64 应用：\`GuthonCodeTool-windows-x64.zip\`。手动安装时完整解压，再选择目录中的 GuthonCodeTool.exe。"
             echo "- macOS M1 及后续型号应用：\`GuthonCodeTool-macos-arm64.zip\`"
             echo "- Python 调试模式：将 pyz、依赖清单、校验文件及签名放在同一目录。在 Nexus 选择 pyz，由本机 Python 3.12+ 自动准备隔离环境。"
             echo "- Guthon Nexus（API/SVN/DATABASE 三种同步方式）：\`guthon-nexus-vscode.vsix\`"

@@ -12,8 +12,10 @@ const {consume} = require('../extension/event-client');
 
 const root = path.resolve(__dirname, '../../..');
 const nexus = '../../GuthonNexus/gushen-vscode-completion/src';
+const {createBridgeProcess} = require(nexus + '/bridge-process');
 const {registerLegacyProjects} = require(nexus + '/legacy-project');
 const {ToolProcessClient} = require(nexus + '/tool-process-client');
+const {openDiagnosticLog} = require(nexus + '/output-logging');
 const entry = path.join(root, 'scripts/guthon_tool.py');
 const fixture = path.join(root, 'tests/ci/fixtures/database_publication.py');
 const envPython = path.join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
@@ -33,11 +35,14 @@ function fixtureCommand(home, action) {
   return JSON.parse(result.stdout.trim().split('\n').at(-1));
 }
 
-for (const sourceType of ['procedure', 'procedure-empty', 'form', 'form-with-alias', 'service', 'form-with-differences',
+for (const sourceType of ['procedure', 'procedure-empty', 'procedure-preserve', 'procedure-materialize', 'form', 'form-with-alias', 'service', 'form-with-differences',
   'form-merge', 'form-merge-later-edit', 'first-form', 'first-dialog']) {
 test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired browser and precise refresh`, {timeout:45000}, async t => {
   const isPage = !sourceType.startsWith('procedure');
   const emptyProcedure = sourceType === 'procedure-empty';
+  const inheritedProcedure = ['procedure-preserve', 'procedure-materialize'].includes(sourceType);
+  const materializeProcedure = sourceType === 'procedure-materialize';
+  const nativeProcedure = inheritedProcedure || emptyProcedure;
   const isService = sourceType === 'service';
   const aliasedForm = sourceType === 'form-with-alias';
   const differs = sourceType === 'form-with-differences';
@@ -59,7 +64,7 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
     await client.stop();
     fs.rmSync(home, {recursive:true, force:true});
   });
-  const workspace = fixtureCommand(home, firstPageSave ? `setup-${sourceType}`
+  const workspace = fixtureCommand(home, firstPageSave || inheritedProcedure ? `setup-${sourceType}`
     : emptyProcedure ? 'setup-empty-procedure' : aliasedForm ? 'setup-aliased' : 'setup');
   const {workspaceKey:key} = workspace;
   const tool = {toolPath:python, toolEntry:entry, toolHome:home, mode:'packaged', env:{PYTHONDONTWRITEBYTECODE:'1'}};
@@ -75,6 +80,11 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
   assert.equal(workspace.workcopyDir, workspace.checkoutPath);
   const workcopy = path.join(workspace.checkoutPath, sourcePath);
   const baseline = await edit('edit-read');
+  const product = inheritedProcedure ? JSON.parse(fs.readFileSync(path.join(home, 'database-fixture.json'), 'utf8')).product_source_content : undefined;
+  if (inheritedProcedure && !materializeProcedure) {
+      const projected = await edit('edit-read', {procedureSourceView:'effective'});
+      assert.equal(projected.content, baseline.content.replace('@inherit();', product));
+  }
   const modalSaveDefaults = {isDisDbClick:0, isDisabled:0, isHide:0, isMoreBnt:0, pcAndH5:0};
   const editPage = (model, value) => {
     if (isService) model.compScript = value;
@@ -86,6 +96,7 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
     return JSON.stringify(model);
   };
   const frozen = isPage ? editPage(JSON.parse(baseline.content), '提交候选')
+    : inheritedProcedure && !materializeProcedure ? baseline.content.replace('project_before()', 'edited_project()')
     : "#return('提交候选')\n" + '// GSS\n'.repeat(11000);
   const persisted = differs ? editPage(JSON.parse(frozen), '实际保存的内容')
     : aliasedForm ? JSON.stringify({...JSON.parse(frozen), pageAliasId:pageAlias}) : frozen;
@@ -98,7 +109,7 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
     const {items:[untracked]} = await call('legacy-source', ['review-workcopies']);
     assert.equal(untracked.trustedBaseline, true);
     assert.equal(untracked.needsReview, false);
-  } else {
+  } else if (!materializeProcedure) {
     saved = await edit('edit-save', {sourceHash:baseline.sourceHash, content:frozen});
   }
 
@@ -106,9 +117,9 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
   let missingProcedureBody = false;
   const oldVersion = firstPageSave ? null : isPage ? 'page-v1' : 'native-v1';
   const newVersion = isPage ? 'page-v2' : 'native-v2';
-  let platform = {version:oldVersion, content:baseline.content};
-  let rejectFirstSave = false, holdPageReadback = false;
-  let checkoutOwner;
+  let platform = {version:oldVersion, content:baseline.content, product};
+  let pageSaveRejection, holdPageReadback = false;
+  let checkoutOwner, productAfterCheckout;
   let browserContextId, simulateConfirm = false, confirmHook, choice = 'candidate';
   const preflightReceipts = [];
   const identity = 'a'.repeat(32);
@@ -122,6 +133,7 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
   const tab = {id:1,url:origin + '/guthon/'};
   const metadata = {mode:isPage ? 'platform' : 'procedure',systemId:isPage ? 'SYS-OTHER' : '',dataSourceId:isPage ? '' : '0001'};
   const messages = [], errors = [], summaries = [], subscriptions = [], outputLines = [], bridgeOutput = [];
+  const diagnosticFiles = [];
   t.after(() => subscriptions.forEach(item => item.dispose()));
   async function bridge(route, payload, extraHeaders) {
     const response = await fetch(`http://127.0.0.1:${port}${route}`, {
@@ -198,23 +210,25 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
             } else {
               assert.deepEqual(JSON.parse(content), isService ? {isProduct:0, ...submitted} : submitted);
             }
-            if (rejectFirstSave) return {ok:true,text:async () => JSON.stringify({code:17})};
+            if (pageSaveRejection) return {ok:true,text:async () => JSON.stringify(pageSaveRejection)};
             writes++;
             platform = {version:newVersion, content:differs ? persisted : content};
             data = {version:newVersion};
           }
           return {ok:true,text:async () => JSON.stringify({code:0,data})};
         }
-        if (emptyProcedure) {
+        if (nativeProcedure) {
           if (url.endsWith('getFunInfo.htm')) {
             if (writes) readbacks++;
             return {ok:true,json:async () => ({code:0,data:{bean:{procedureId:'PR-1',funId:'sample',
               versionMac:platform.version,checkOutUserId:checkoutOwner,
-              ...(writes ? {funScript:platform.content} : {})}}})};
+              ...(writes || inheritedProcedure ? {funScript:platform.content} : {}),
+              ...(inheritedProcedure ? {prodScript:platform.product} : {})}}})};
           }
           if (url.endsWith('/isLogin.htm')) return {ok:true,json:async () => ({code:0,data:{user:{userId:'FIXTURE'}}})};
           if (url.endsWith('/checkOut.htm')) {
             checkoutOwner = 'FIXTURE';
+            if (productAfterCheckout !== undefined) platform.product = productAfterCheckout;
             return {ok:true,json:async () => ({code:0})};
           }
           if (url.endsWith('/saveFunScript.htm')) {
@@ -223,7 +237,8 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
             assert.equal(body.get('procedureId'), 'PR-1');
             assert.equal(body.get('funId'), 'sample');
             const {script} = JSON.parse(body.get('funScript'));
-            platform = {version:newVersion,content:script};
+            assert.equal(body.has('prodScript'), false);
+            platform = {...platform,version:newVersion,content:script};
             const rowPath = path.join(home, 'database-fixture.json');
             const row = JSON.parse(fs.readFileSync(rowPath,'utf8'));
             fs.writeFileSync(rowPath, JSON.stringify({...row,version_mac:newVersion,source_content:script}));
@@ -243,7 +258,7 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
       }});
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../extension/native-metadata.js'), 'utf8'), native);
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../extension/page-lifecycle.js'), 'utf8'), native);
-    if (emptyProcedure) vm.runInContext(fs.readFileSync(path.join(__dirname, '../extension/database-procedure.js'), 'utf8'), native);
+    if (nativeProcedure) vm.runInContext(fs.readFileSync(path.join(__dirname, '../extension/database-procedure.js'), 'utf8'), native);
 
     let onMessage, ready;
     const readyPromise = new Promise(resolve => {ready = resolve;});
@@ -264,7 +279,7 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
               if (event === 'database-page') assert.equal(command.target.evidence, undefined);
               return callback(event, command);
             }
-            if (emptyProcedure) return callback(event, command);
+            if (nativeProcedure) return callback(event, command);
             return callback(event, command, async (action, target, evidence) => {
             if (target.procedureId || evidence || action === 'save') assert.equal(target.procedureId, 'PR-1');
             assert.equal(target.sourceId, 'FN-ROW');
@@ -293,7 +308,7 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
       tabs:{get:async () => tab,sendMessage:async () => ({ok:true,data:metadata})},
       scripting:{async executeScript({args,func}) {
         if (!args) return [];
-        if (emptyProcedure && args[0].target?.funId) {
+        if (nativeProcedure && args[0].target?.funId) {
           return [{result:await vm.runInContext(`(${func.toString()})`, native)(...args)}];
         }
         return [{result:await (isPage ? native.runPageLifecycle(args[0]) : native.runNativeMetadata(args[0]))}];
@@ -311,6 +326,10 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
     }
   }
 
+  // The server belongs to a different window. This Nexus window has never started it.
+  const nexusBridge = createBridgeProcess({getPort: () => port});
+  const inheritanceViews = [];
+  let expandingInNexus = false;
   let diff, pageDiff, sourceMode = 'database', submittedApproval, reviewHook;
   const legacy = registerLegacyProjects({
     async reviewDatabaseUpload(_vscode, entries, openDiff) {
@@ -319,24 +338,32 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
       return paths;
     },
     context:{subscriptions}, getTool:() => tool, getWorkspaces:async () => [{...workspace,sourceMode}],
-    sourceTree:{refresh() {}}, processClient:client,
+    getSelected:async () => ({...workspace,sourceMode}),
+    sourceTree:{refresh() {}, openReadonly(_key, uri, content) {
+        assert.equal(expandingInNexus, true);
+        inheritanceViews.push({uri, content});
+    }}, processClient:client,
     getOutput:() => ({
       show() {},
       appendLine:line => outputLines.push(line),
       showResult:(title, lines) => summaries.push([title, ...lines].filter(Boolean).join('\n')),
     }),
-    databasePublicationMode:async (_home, workspaceKey) => {
-      assert.equal(workspaceKey, key);
-      return (await bridge(capabilities)).mode;
+    openToolDiagnostic:operation => {
+        const log = openDiagnosticLog(path.join(home, 'editor logs'), operation, assert.fail);
+        diagnosticFiles.push(log.url);
+        return log;
     },
-    async databaseBridgeRequest(_home, route, input) {
-      const result = await bridge(route, input);
-      if (route === '/databaseSourcePreflight') preflightReceipts.push(result.native);
-      return result;
+    databasePublicationMode:async (toolHome, workspaceKey) => {
+        return (await nexusBridge.request(toolHome, `/databaseProcedureCapabilities?${new URLSearchParams({workspaceKey})}`)).mode;
     },
-    databasePublicationRequest:(_home, route, input) => {
-      if (route === '/databaseProcedurePublish') submittedApproval = input;
-      return bridge(route, input);
+    async databaseBridgeRequest(toolHome, route, input) {
+        const result = await nexusBridge.request(toolHome, route, input);
+        if (route === '/databaseSourcePreflight') preflightReceipts.push(result.native);
+        return result;
+    },
+    databasePublicationRequest:(toolHome, route, input) => {
+        if (route === '/databaseProcedurePublish') submittedApproval = input;
+        return nexusBridge.request(toolHome, route, input);
     },
     vscode:{EventEmitter:class {event = () => ({dispose() {}}); fire() {} dispose() {}},
       Uri:{from:value => value}, workspace:{textDocuments:[],openTextDocument:async doc => doc,
@@ -366,16 +393,25 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
         if (isService) assert.deepEqual(actual, expected.map(content => JSON.parse(content).compScript));
         else assert.deepEqual(actual, expected);
       }}, window:{
-        async showTextDocument() {assert.fail('Publication results belong in the output channel');},
+        async showTextDocument(document) {
+          assert.ok(expandingInNexus && document.scheme === 'guthon-database-edit',
+              'Publication results belong in the output channel');
+        },
         async showQuickPick(items, options) {
           if (typeof items[0] === 'string') return items[1];
           return options?.canPickMany ? [items[0]] : items.find(item => choice === 'verify' && item.verify) || items[0];
         },
         async showInformationMessage(message, options, confirm) {
           messages.push(message);
+          if (expandingInNexus) return '展开到项目源码';
           return options?.modal ? confirm : message.startsWith('本地候选检查通过') ? options : undefined;
         },
         async showWarningMessage(_message, options, confirm) {
+          if (expandingInNexus) {
+              assert.equal(confirm, '已核对控制流并展开');
+              assert.match(options.detail, /return inherit/);
+              return confirm;
+          }
           if (!isPage && confirm === '保存到谷神平台') assert.match(options.detail, /数据源 0001 · pkg\.fixture\/sample/);
           if (firstPageSave && confirm === '保存到谷神平台') assert.match(options.detail, /谷神源码版本为空（首次保存）/);
           await confirmHook?.();
@@ -387,6 +423,15 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
   const openChanges = () => legacy.action(workspace, choice === 'verify' ? 'changes' : 'upload');
   const list = () => bridge('/databaseProcedureOperations', {workspaceKey:key});
   const verify = operationId => bridge('/databaseProcedureVerify', {workspaceKey:key,contextId:browserContextId,operationId});
+  if (materializeProcedure) {
+      expandingInNexus = true;
+      await legacy.sourceMenuAction('inheritance', {workspace, record});
+      expandingInNexus = false;
+      assert.deepEqual(inheritanceViews.map(({content}) => content), [product, product]);
+      const expanded = await edit('edit-read');
+      assert.equal(expanded.content, product);
+      saved = await edit('edit-save', {sourceHash:expanded.sourceHash, content:frozen});
+  }
   await startBridge(false, false);
   assert.equal((await bridge(capabilities)).mode, 'closed');
   await assert.rejects(bridge('/databaseProcedurePublish', {workspaceKey:key}), /当前项目已关闭源码上传/);
@@ -421,6 +466,44 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
     await stopBridge();
   }
   await startBridge(true);
+
+  if (inheritedProcedure) {
+      const review = await edit('publish-preview', {compareMirror:true});
+      const mode = materializeProcedure ? 'materialize' : 'preserve';
+      assert.equal(review.procedureInheritance.mode, mode);
+      assert.equal(review.baseContent, baseline.content);
+      const approval = {...source, contextId:browserContextId, workspaceKey:key,
+          sourceHash:review.sourceHash, reviewId:review.reviewId, compareMirror:true};
+      platform.product = product + '\n// changed by product release';
+      await assert.rejects(bridge('/databaseSourcePreflight', approval), /产品层源码与本地基线不一致/);
+      assert.equal(checkoutOwner, undefined);
+      platform.product = product;
+      simulateConfirm = true;
+      if (!materializeProcedure) {
+          productAfterCheckout = product + '\n// changed during checkout';
+          await openChanges();
+          assert.equal(writes, 0);
+          const {operations:[rejected]} = await list();
+          assert.equal(rejected.state, 'NOT_WRITTEN');
+          assert.equal(rejected.reason, 'PROCEDURE_PRODUCT_CHANGED');
+          productAfterCheckout = undefined;
+          platform.product = product;
+      }
+      await openChanges();
+      assert.deepEqual(errors, []);
+      assert.equal(writes, 1);
+      assert.equal(readbacks, 1);
+      const {operations} = await list();
+      const verified = operations.find(operation => operation.state === 'VERIFIED');
+      assert.ok(verified);
+      assert.equal(verified.state, 'VERIFIED');
+      assert.equal(verified.workcopyState, 'CLEAN');
+      assert.equal(platform.content, frozen);
+      assert.equal(platform.product, product);
+      assert.equal(fs.readFileSync(workcopy, 'utf8'), frozen);
+      assert.deepEqual((await call('legacy-source', ['review-workcopies'])).items, []);
+      return;
+  }
 
   if (emptyProcedure) {
     assert.equal(baseline.content, '');
@@ -476,8 +559,26 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
     assert.equal(preflightReceipts[0].systemId, undefined);
   }
   if (merges) {
-    platform = {version:'page-v1-remote', content:JSON.stringify({...JSON.parse(baseline.content), title:'Platform title'})};
     const draftBefore = fs.readFileSync(workcopy, 'utf8');
+    if (sourceType === 'form-merge') {
+      const addDetail = (sourceText, guid) => {
+        const model = JSON.parse(sourceText);
+        model.views.rows.push({guid:`row-${guid}`, component:{type:'table-item', id:'parameterTable', guid}});
+        return JSON.stringify(model);
+      };
+      const draft = addDetail(draftBefore, 'local-detail');
+      fs.writeFileSync(workcopy, draft);
+      platform = {version:'page-v1-remote', content:addDetail(baseline.content, 'remote-detail')};
+      simulateConfirm = true;
+      await openChanges();
+      assert.ok(outputLines.some(line => /控件 ID 重复 "parameterTable" · \/views\/rows\/1\/component\/id · \/views\/rows\/2\/component\/id/.test(line)));
+      assert.deepEqual((await list()).operations, []);
+      assert.equal(writes, 0);
+      assert.equal(fs.readFileSync(workcopy, 'utf8'), draft);
+      fs.writeFileSync(workcopy, draftBefore);
+      simulateConfirm = false;
+    }
+    platform = {version:'page-v1-remote', content:JSON.stringify({...JSON.parse(baseline.content), title:'Platform title'})};
     await openChanges();
     assert.match(preflightReceipts.at(-1).merge.reviewId, /^[a-f0-9]{64}$/);
     assert.equal(writes, 0);
@@ -488,7 +589,7 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
       platform = {version:'page-raced', content:JSON.stringify({...JSON.parse(readyPlatform.content), title:'Changed again'})};
     };
     await openChanges();
-    assert.match(summaries.pop(), /合并结果已变化/);
+    assert.match(outputLines.at(-1), /未收到 Bridge 保存结果.*合并结果已变化/);
     assert.equal(writes, 0);
     assert.equal(fs.readFileSync(workcopy, 'utf8'), draftBefore);
     confirmHook = undefined;
@@ -554,10 +655,18 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
       assert.match(messages.at(-1), /源码正文与审阅时不同/);
       platform.content = baseline.content;
       confirmHook = undefined;
-      rejectFirstSave = true;
+      pageSaveRejection = {code:17};
       await openChanges();
       assert.match(messages.at(-1), /拒绝空版本 PAGE 的首次保存.*保留本地修改/);
-      rejectFirstSave = false;
+      assert.match(messages.at(-1), /查询谷神服务端日志/);
+      pageSaveRejection = {code:17, message:'页面配置校验失败\nAuthorization: private-fixture'};
+      await openChanges();
+      assert.match(messages.at(-1), /谷神提示：页面配置校验失败/);
+      const rejected = (await list()).operations.find(item => item.platformMessage);
+      assert.equal(rejected.state, 'NOT_WRITTEN');
+      assert.equal(rejected.platformMessage, '页面配置校验失败');
+      assert.deepEqual(await verify(rejected.operationId), {ok:true, ...rejected});
+      pageSaveRejection = undefined;
       assert.equal(writes, 0);
       assert.equal(fs.readFileSync(workcopy, 'utf8'), originalDraft);
     }
@@ -596,15 +705,24 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
     simulateConfirm = true;
     platform.content = editPage(JSON.parse(baseline.content), 'Changed in the designer');
     await openChanges();
-    assert.match(summaries.pop(), /三方合并冲突/);
+    assert.match(outputLines.at(-1), /三方合并冲突/);
     assert.equal(writes, 0);
     platform.content = baseline.content;
     if (sourceType === 'form') {
       confirmHook = async () => { await setUpload(false); };
       await openChanges();
-      assert.match(summaries.pop(), /当前项目已关闭源码上传/);
+      assert.match(outputLines.at(-1), /未收到 Bridge 保存结果.*当前项目已关闭源码上传/);
       assert.equal(writes, 0);
       await setUpload(true);
+      confirmHook = undefined;
+      pageSaveRejection = {code:1, message:'主表格必须关联查询条件', isZip:0, isDes:0};
+      await openChanges();
+      const receipt = (await list()).operations.find(item => item.platformMessage === pageSaveRejection.message);
+      assert.equal(receipt?.state, 'NOT_WRITTEN');
+      assert.match(summaries.at(-1), /返回码 1.*谷神提示：主表格必须关联查询条件/);
+      assert.match(summaries.at(-1), new RegExp(receipt.operationId));
+      assert.equal(writes, 0);
+      pageSaveRejection = undefined;
     }
     confirmHook = () => {
       platform.version = 'page-stale';
@@ -616,6 +734,8 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
     assert.equal(writes, 0);
     platform.content = baseline.content;
     confirmHook = () => {platform.version = 'page-v1-current';};
+    const reviewedVersion = platform.version;
+    const outputStart = outputLines.length;
     await openChanges();
     confirmHook = undefined;
     assert.deepEqual(errors, []);
@@ -634,13 +754,21 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
         {pointer:'/buttons/0/name', kind:'modified'},
         {pointer:'/buttons/0/serviceEvents/afterSaveScript', kind:'modified'},
       ]});
-      const output = outputLines.join('\n');
-      assert.match(output, /请求 Bridge 平台预检/);
-      assert.match(output, /等待用户确认/);
-      assert.match(output, new RegExp(operation.operationId));
-      assert.match(output, /平台回读变更 · "\/buttons\/0\/name"/);
-      assert.match(output, /\/buttons\/0\/serviceEvents\/afterSaveScript/);
+      const progress = outputLines.slice(outputStart);
+      assert.equal(progress.length, 3);
+      assert.ok(progress[0].includes(`诊断文件 ${diagnosticFiles.at(-1)}`));
+      assert.ok(progress[1].includes(`预检通过 · 谷神版本 ${reviewedVersion} · 与同步镜像一致 · 耗时`));
+      assert.match(progress[2], /已确认上传/);
+      const summary = summaries.at(-1);
+      assert.match(summary, new RegExp(`操作编号：${operation.operationId}`));
+      assert.match(summary, /回读正文有 2 项差异/);
+      assert.match(summary, /保存与核对耗时 .* · 总耗时/);
+      const output = [...progress, summary].join('\n');
+      assert.doesNotMatch(output, /\/buttons\/0\/|平台回读undefined/);
       assert.doesNotMatch(output, /提交候选|实际保存的内容|#return\(/);
+      const detail = fs.readFileSync(new URL(diagnosticFiles.at(-1)), 'utf8');
+      assert.match(detail, /读取已保存的本地候选及同步基线[\s\S]+请求 Bridge 平台预检[\s\S]+Bridge 预检已返回/);
+      assert.match(detail, new RegExp(`请求 Bridge 保存并回读[\\s\\S]+操作编号：${operation.operationId}`));
       const prefix = '[谷神 DATABASE] ';
       const phases = bridgeOutput.join('').split('\n').filter(line => line.startsWith(prefix))
           .map(line => JSON.parse(line.slice(prefix.length))).filter(event => event.operationId === operation.operationId);
@@ -727,7 +855,7 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
 
   platform.content = 'unreviewed platform source';
   await openChanges();
-  assert.match(summaries.pop(), /三方合并冲突/);
+  assert.match(outputLines.at(-1), /三方合并冲突/);
   assert.equal(writes,0);
   assert.deepEqual((await list()).operations,[]);
   platform.content = baseline.content;

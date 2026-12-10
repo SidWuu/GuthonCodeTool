@@ -121,7 +121,7 @@ print(json.dumps(fixtures))
     };
     const checked=await generateConfiguration({vscode,getTool:async()=>tool,workspaceKey:workspace.workspaceKey,
       selectWorkspace:async key=>{assert.equal(key,workspace.workspaceKey);return workspace;}});
-    assert.equal(checked.workspaceTools,58);
+    assert.equal(checked.workspaceTools,60);
     assert.equal(checked.platformTools,true);
     const written=fs.readFileSync(path.join(opened,client.file),'utf8');
     assert.equal(written,preview);
@@ -134,6 +134,7 @@ print(json.dumps(fixtures))
   const messages=[
     {jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-11-25'}},
     {jsonrpc:'2.0',method:'notifications/initialized'},
+    {jsonrpc:'2.0',id:10,method:'tools/list'},
     ...fixtures.map(({workspaceKey},i)=>({jsonrpc:'2.0',id:i+2,method:'tools/call',params:{
       name:'api_read_source',arguments:{workspaceKey,path:sourcePath},
     }})),
@@ -141,6 +142,9 @@ print(json.dumps(fixtures))
   const result=execFileSync(server.command,server.args,{env,timeout:15000,encoding:'utf8',
     input:messages.map(message=>JSON.stringify(message)).join('\n')+'\n'});
   const replies=new Map(result.trim().split('\n').map(JSON.parse).map(item=>[item.id,item.result]));
+  const names = replies.get(10).tools.map(tool => tool.name);
+  assert.ok(names.includes('api_upload_sources'));
+  assert.ok(names.includes('api_verify_source_upload'));
   for(const [i,workspace] of fixtures.entries()) {
     const read=replies.get(i+2).structuredContent;
     const sample=fs.readFileSync(path.join(workspace.checkoutPath,sourcePath));
@@ -186,4 +190,64 @@ test('the Nexus session forwards exact PAGE edit preparation without exposing ge
   assert.deepEqual(await query(home,key,'prepare-page-edit',input),{path:input.path,complete:true});
   assert.equal((await query(home,key,'refresh',{prefix:'systems/A'})).error,'API_MCP_SESSION_FAILED');
   assert.deepEqual(calls,[{key,action:'prepare-page-edit',input}]);
+});
+
+test('the Nexus session accepts exact reviewed uploads and original receipt checks', async t => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'guthon-reviewed-upload-'));
+    const calls = [];
+    const host = new McpSessionHost({ run: async (key, action, input) => {
+        calls.push({ key, action, input });
+        return { operationId: input.operationId, complete: true };
+    } });
+    t.after(async () => { await host.close(); fs.rmSync(home, { recursive: true, force: true }); });
+    const key = 'api-test';
+    const input = {
+        operationId: 'a'.repeat(32), paths: ['first.gss'],
+        expectedHashes: { 'first.gss': 'b'.repeat(64) }, confirm: true,
+    };
+    const root = path.resolve(__dirname, '../../../..');
+    const python = path.join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+    const entry = path.join(root, 'scripts/guthon_tool.py');
+    function cli(args, payload = null) {
+        return new Promise((resolve, reject) => {
+            const process = spawn(python, [entry, '--home', home, '--json', ...args]);
+            let out = '', err = '';
+            process.stdout.on('data', data => { out += data; });
+            process.stderr.on('data', data => { err += data; });
+            process.stdin.on('error', reject);
+            process.on('error', reject);
+            process.on('close', () => {
+                if (!out) return reject(new Error(err));
+                try { resolve(JSON.parse(out)); } catch (error) { reject(error); }
+            });
+            process.stdin.end(JSON.stringify(payload));
+        });
+    }
+    const project = ['--workspace', key, 'api'];
+    assert.equal((await cli(['setup', '--no-team-sync'])).ok, true);
+    assert.equal((await cli(['workspace-create'], { id: key, name: 'Fixture' })).ok, true);
+    assert.equal((await cli([...project, 'configure', '--stdin'], {
+        serverUrl: 'https://fixture.invalid', systemIds: ['fixture'],
+    })).ok, true);
+    const withoutSession = await cli([...project, 'upload-reviewed', '--stdin'], input);
+    assert.equal(withoutSession.error.code, 'API_LOGIN_REQUIRED');
+    assert.match(withoutSession.error.message, /--nexus-session/);
+    const withSession = [...project, 'upload-reviewed', '--nexus-session', '--stdin'];
+    assert.equal((await cli(withSession, input)).error.code, 'API_MCP_SESSION_REQUIRED');
+    await host.sync(home, [key]);
+    assert.equal((await query(home, key, 'upload', input)).error, 'API_MCP_SESSION_FAILED');
+    assert.equal((await query(home, key, 'upload-reviewed', { ...input, confirm: false })).error, 'API_INPUT_INVALID');
+    assert.equal((await query(home, key, 'upload-reviewed', { ...input, expectedHashes: {} })).error, 'API_INPUT_INVALID');
+    assert.equal((await query(home, 'other-project', 'upload-reviewed', input)).error, 'API_MCP_SESSION_REQUIRED');
+    assert.equal(calls.length, 0);
+    const uploaded = await cli(withSession, input);
+    assert.equal(uploaded.ok, true);
+    assert.equal(uploaded.operationId, input.operationId);
+    const verified = await cli([...project, 'verify-upload', '--nexus-session', '--stdin'], { operationId: input.operationId });
+    assert.equal(verified.ok, true);
+    assert.equal(verified.operationId, input.operationId);
+    assert.deepEqual(calls, [
+        { key, action: 'upload-reviewed', input },
+        { key, action: 'verify-upload', input: { operationId: input.operationId } },
+    ]);
 });

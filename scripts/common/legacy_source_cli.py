@@ -289,6 +289,7 @@ def _run(command, args, config, workspace):
                                              platform_differs=evidence.get("platformDiffers") is True,
                                              reviewed_content=evidence.get("reviewedContent"),
                                              submitted_content=evidence.get("submittedContent"),
+                                             expected_product_hash=evidence.get("expectedProductHash"),
                                              operation_id=evidence.get("operationId", ""))
             print(json.dumps({"ok": True, "workspaceKey": workspace["workspaceKey"], **result}, ensure_ascii=False))
             return 0

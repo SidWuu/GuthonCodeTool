@@ -82,6 +82,7 @@ class GiteeMirrorWorkflowTest(unittest.TestCase):
         self.mirror.assert_not_called()
 
     def test_installer_assets_are_valid_only_for_historical_releases(self):
+        (self.release_dir / sync.WINDOWS_ZIP).unlink()
         for name in sync.LEGACY_INSTALLER_ASSETS - sync.EXPECTED_ASSETS:
             (self.release_dir / name).write_bytes(b"fixture")
         self.assertEqual(self.run_sync(self.source_sha, "--tag", "v0.4.19"), 1)
@@ -89,6 +90,14 @@ class GiteeMirrorWorkflowTest(unittest.TestCase):
         self.client.assert_not_called()
         self.assertEqual(self.run_sync(self.source_sha, "--tag", "v0.4.17"), 0)
         self.mirror.assert_called_once()
+
+    def test_windows_zip_uses_the_new_asset_set_and_preserves_historical_exe_releases(self):
+        self.assertEqual(self.run_sync(self.source_sha, "--tag", "v0.4.21"), 0)
+        self.assertEqual(self.run_sync(self.source_sha, "--tag", "v0.4.20"), 1)
+        (self.release_dir / sync.WINDOWS_ZIP).rename(self.release_dir / sync.WINDOWS_EXE)
+        self.assertEqual(self.run_sync(self.source_sha, "--tag", "v0.4.20"), 0)
+        self.assertEqual(self.run_sync(self.source_sha, "--tag", "v0.4.21"), 1)
+        self.assertEqual(self.mirror.call_count, 2)
 
     def test_verify_only_dispatch_skips_the_write_step(self):
         inputs = self.workflow["on"]["workflow_dispatch"]["inputs"]
@@ -249,7 +258,7 @@ class GiteeQuotaCleanupTest(unittest.TestCase):
                         for asset_name in names]}
             for index, (tag, names) in enumerate(((oldest_tag, [name]), ("v0.4.16", [name]),
                                                   ("v0.4.17", sync.LEGACY_INSTALLER_ASSETS),
-                                                  ("v0.4.19", sync.EXPECTED_ASSETS), (target_tag, [name])))
+                                                  ("v0.4.19", sync.WINDOWS_EXE_ASSETS), (target_tag, [name])))
         ]
         oldest = releases[0]
         attachment = {name: {"name": name, "id": 101, "size": 200}}

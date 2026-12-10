@@ -17,7 +17,12 @@ INHERITED_EVENT = {"materializeInheritedEvent": {
     "type": "boolean",
     "description": "Read or materialize the existing project event at pointer using its verified product source.",
 }}
-CANDIDATE = {**IDENTITY, **INHERITED_EVENT, "sourceHash": PATH,
+INHERITED_PROCEDURE = {"materializeInheritedProcedure": {
+    "type": "boolean",
+    "description": "Read or materialize a checkout procedure from its verified product source.",
+}}
+CANDIDATE = {**IDENTITY, **INHERITED_EVENT, **INHERITED_PROCEDURE, "sourceHash": PATH,
+             "controlFlowConfirmed": {"type": "boolean"},
              "expectedProductHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
              "content": {"type": "string", "maxLength": 500_000}}
 CANDIDATE_FIELDS = [*IDENTITY_FIELDS, "sourceHash", "content"]
@@ -35,12 +40,14 @@ TOOLS = [
 ]
 WORKCOPY_TOOLS = [
     _tool("read_workcopy", "Read exact DATABASE source. Omit sourcePath on first read to resolve it. Reuse the returned recordId, sourceId and sourcePath unchanged. Check sourceHash between slices. For a project event with inherit(), pass its pointer and materializeInheritedEvent to verify both layers, including a confirmed empty product event.",
-          {**IDENTITY, **READ_BOUNDS, **INHERITED_EVENT}, ["workspaceKey", "recordId", "sourceId"]),
+          {**IDENTITY, **READ_BOUNDS, **INHERITED_EVENT, **INHERITED_PROCEDURE,
+           "procedureSourceView": {"type": "string", "enum": ["product", "effective"]}},
+          ["workspaceKey", "recordId", "sourceId"]),
     _tool("create_workcopy", "Legacy PAGE copy tool. A synchronized checkout PAGE already exists and requires no preparation.",
           {**{key: IDENTITY[key] for key in IDENTITY_FIELDS},
            "baselineSourceHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
           [*IDENTITY_FIELDS, "baselineSourceHash"], write=True),
-    _tool("preview_workcopy", "Preview local DATABASE source or a PAGE fragment. When materializing an inherited event, pass expectedProductHash from the materialize read. Returns candidateSourceHash without writing.",
+    _tool("preview_workcopy", "Preview local DATABASE source or a PAGE fragment. When materializing inheritance, pass expectedProductHash from the materialize read. A procedure with controlFlowReviewRequired also needs controlFlowConfirmed. Returns candidateSourceHash without writing.",
           CANDIDATE, CANDIDATE_FIELDS),
     _tool("save_workcopy", "Save the exact previewed candidate locally and read back its hash. For platform upload, direct the user to Nexus → 当前项目 → 上传源码. Keep the workspace in DATABASE mode.",
           {**CANDIDATE, "candidateSourceHash": PATH}, [*CANDIDATE_FIELDS, "candidateSourceHash"],
@@ -79,8 +86,9 @@ class DatabaseMcpServer(ApiMcpServer):
                             "complete": not more, "truncated": more}
                 if name == "save_workcopy":
                     changed = result["sourceHash"] != args["sourceHash"]
-                    # Read the explicit project event after replacing its inheritance marker.
-                    current = run(workspace, config, "edit-read", {**args, "materializeInheritedEvent": False})
+                    current = run(workspace, config, "edit-read", {
+                        **args, "materializeInheritedEvent": False, "materializeInheritedProcedure": False,
+                    })
                     if current["sourceHash"] != result["sourceHash"] or changed and not current["workcopy"]:
                         raise ApiError("DATABASE_WORKCOPY_READBACK_MISMATCH", "Workcopy 回读不匹配，请核对磁盘")
                     if changed:

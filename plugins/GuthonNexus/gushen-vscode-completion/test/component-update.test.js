@@ -38,6 +38,46 @@ test('signed catalog accepts the previous macOS archive and uses its signed asse
   const result = await prepareUpdate(verified, plan, f.root, { platform: 'darwin', arch: 'arm64', downloader: f.downloader });
   assert.deepEqual(Object.keys(result.files), ['GuthonCodeTool-macos-arm64.zip']);
 });
+test('Windows ZIP updates the backend and Nexus together using the signed archive', async t => {
+  const windowsArchive = zip({
+    'GuthonCodeTool/GuthonCodeTool.exe': 'new tool',
+    'GuthonCodeTool/_internal/python312.dll': 'dependency',
+  });
+  const f = fixture(t, { windowsArchive });
+  const original = path.join(f.root, 'legacy.exe');
+  fs.writeFileSync(original, 'old tool');
+  const plan = updatePlan(f.catalog, { ...f.current, chromeVersion: f.release.version });
+  const platform = { platform: 'win32', arch: 'x64' };
+  const prepared = await prepareUpdate(await f.signed(), plan, f.root, { ...platform, downloader: f.downloader,
+    processRunner: async (executable, args) => {
+      assert.equal(fs.readFileSync(path.join(path.dirname(executable), '_internal', 'python312.dll'), 'utf8'), 'dependency');
+      assert.ok(['version', 'self-test'].includes(args[0]));
+      return { stdout: JSON.stringify({ version: f.release.version }) };
+    } });
+  assert.deepEqual(Object.keys(prepared.files), ['GuthonCodeTool-windows-x64.zip', ASSETS.nexus]);
+  const result = await applyUpdate(prepared, f.root, { ...platform, mode: 'packaged', bundledTrustFile: f.trustFile,
+    switchBackend: async backend => {
+      assert.equal(fs.readFileSync(backend.toolPath, 'utf8'), 'new tool');
+      return { toolPath: original, version: f.current.toolVersion };
+    }, installNexus: async file => assert.equal(file, prepared.files[ASSETS.nexus]) });
+  assert.deepEqual(result.completed, ['tool', 'nexus']);
+  assert.equal(result.previousBackend.toolPath, original);
+  assert.equal(fs.readFileSync(original, 'utf8'), 'old tool');
+});
+
+test('an incomplete Windows ZIP cannot switch the executable or replace an installed directory', async t => {
+  const f = fixture(t, { windowsArchive: zip({ 'GuthonCodeTool/GuthonCodeTool.exe': 'missing dependencies' }) });
+  const platform = { platform: 'win32', arch: 'x64' };
+  const installed = path.join(f.root, 'runtime', f.release.version, 'GuthonCodeTool.exe');
+  fs.mkdirSync(path.dirname(installed), { recursive: true });
+  fs.writeFileSync(installed, 'old tool');
+  const prepared = await prepareUpdate(await f.signed(), [{ id: 'tool', update: true }], f.root, { ...platform,
+    downloader: f.downloader, processRunner: () => assert.fail('incomplete ZIP must never run') });
+  await assert.rejects(applyUpdate(prepared, f.root, { ...platform, mode: 'packaged', bundledTrustFile: f.trustFile,
+    switchBackend: () => assert.fail('incomplete ZIP must never be selected') }), /缺少 EXE 或 _internal/);
+  assert.equal(fs.readFileSync(installed, 'utf8'), 'old tool');
+  assert.deepEqual(fs.readdirSync(path.join(f.root, 'runtime')), [f.release.version]);
+});
 test('missing mirror assets and missing catalog fail before any install', async t => {
   const f = fixture(t); f.release.assets = f.release.assets.filter(item => item.name !== ASSETS.nexus);
   await assert.rejects(f.signed(), /缺少/);
@@ -176,7 +216,7 @@ test('daily check uses local calendar days, retries failures, and changing sourc
   assert.equal(supportsEditor('^1.75.0', '1.74.0'), false);
 });
 for (const legacyMac of [false, true]) test(`release catalog builder reads packaged component versions with legacyMac=${legacyMac}`, t => {
-  const f = fixture(t, { legacyMac }), assets = path.join(f.root, 'release'); fs.mkdirSync(assets);
+  const f = fixture(t, { legacyMac, ...(legacyMac ? { windowsArchive: Buffer.from('Windows package') } : {}) }), assets = path.join(f.root, 'release'); fs.mkdirSync(assets);
   for (const name of Object.keys(f.catalog.assets)) fs.writeFileSync(path.join(assets, name), f.data[name]);
   const script = path.resolve(__dirname, '../../../../scripts/build_release_catalog.mjs');
   execFileSync(process.execPath, [script, '--release-dir', assets, '--version', '0.4.0']);
