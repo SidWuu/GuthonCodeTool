@@ -9,13 +9,13 @@
 | 平台 | 应用入口 | 脚本入口 | 需安装的界面组件 |
 | --- | --- | --- | --- |
 | macOS Apple Silicon | 单文件 `GuthonCodeTool` | `GuthonCodeTool-python.pyz` 与 Python 3.12+ | `guthon-nexus-vscode.vsix`；浏览器增强按需安装 Chrome 扩展 |
-| Windows x64 | `GuthonCodeTool-windows-x64.exe` | 同一 pyz 与 Python 3.12+ | 同一 VSIX；浏览器增强按需安装 Chrome 扩展 |
+| Windows x64 | 解压 `GuthonCodeTool-windows-x64.zip` 后的 `GuthonCodeTool\GuthonCodeTool.exe` | 同一 pyz 与 Python 3.12+ | 同一 VSIX；浏览器增强按需安装 Chrome 扩展 |
 
 先对下载件核对 `GuthonCodeTool-checksums.txt`，再在空的临时数据目录运行仓库内的冒烟脚本：
 
 ```bash
 python scripts/check_release_smoke.py --entry /path/to/GuthonCodeTool
-# Windows: python scripts/check_release_smoke.py --entry D:\tools\GuthonCodeTool-windows-x64.exe
+# Windows: python scripts/check_release_smoke.py --entry D:\tools\GuthonCodeTool\GuthonCodeTool.exe
 # pyz:     python scripts/check_release_smoke.py --entry /path/to/GuthonCodeTool-python.pyz
 ```
 

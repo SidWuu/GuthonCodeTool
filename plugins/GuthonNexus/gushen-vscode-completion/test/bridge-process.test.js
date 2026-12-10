@@ -1,5 +1,9 @@
 const assert = require('node:assert/strict');
-const { EventEmitter } = require('node:events');
+const { EventEmitter, once } = require('node:events');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
 const test = require('node:test');
 const { createBridgeProcess } = require('../src/bridge-process');
 
@@ -88,9 +92,51 @@ test('forces termination when Bridge ignores graceful shutdown', async () => {
   assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
 });
 
+test('an untracked Bridge must match the data home and configured port before it receives the token', async t => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-bridge-'));
+    t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+    const state = path.join(home, 'var', 'nexus', 'bridge');
+    fs.mkdirSync(state, {recursive: true});
+    const token = 'b'.repeat(64);
+    fs.writeFileSync(path.join(state, 'token'), token);
+    const requests = [];
+    const server = http.createServer((request, response) => {
+        requests.push({url: request.url, authorization: request.headers.authorization});
+        response.setHeader('Content-Type', 'application/json');
+        if (request.url === '/health') {
+            response.end(JSON.stringify({ok: true, instanceId: 'running-bridge'}));
+            return;
+        }
+        response.statusCode = 401;
+        response.end(JSON.stringify({ok: false, message: '请在扩展弹窗中配置 Bridge 配对令牌'}));
+    });
+    const listening = once(server, 'listening');
+    server.listen(0, '127.0.0.1');
+    await listening;
+    t.after(() => new Promise(resolve => server.close(resolve)));
+
+    const {port} = server.address();
+    const bridge = createBridgeProcess({getPort: () => port});
+    const request = () => bridge.request(home, '/databaseProcedureCapabilities?workspaceKey=projects.fixture');
+    const recordPath = path.join(state, 'port.json');
+    await assert.rejects(request, {code: 'BRIDGE_NOT_RUNNING'});
+    fs.writeFileSync(recordPath, JSON.stringify({port: port === 17361 ? 17362 : 17361, instanceId: 'running-bridge'}));
+    await assert.rejects(request, /请核对端口设置/);
+    assert.deepEqual(requests, []);
+
+    fs.writeFileSync(recordPath, JSON.stringify({port, instanceId: 'previous-bridge'}));
+    await assert.rejects(request, /实例与当前数据目录不匹配/);
+    assert.deepEqual(requests.splice(0), [{url: '/health', authorization: undefined}]);
+
+    fs.writeFileSync(recordPath, JSON.stringify({port, instanceId: 'running-bridge'}));
+    await assert.rejects(request, /配对令牌/);
+    assert.deepEqual(requests, [
+        {url: '/health', authorization: undefined},
+        {url: '/databaseProcedureCapabilities?workspaceKey=projects.fixture', authorization: `Bearer ${token}`},
+    ]);
+});
+
 test('bundled Bridge stays identical to its source after import relocation', () => {
-  const fs = require('node:fs');
-  const path = require('node:path');
   const source = fs.readFileSync(path.resolve(__dirname, '../../../GuthonBridge/bridge/server.js'), 'utf8');
   const generated = fs.readFileSync(path.resolve(__dirname, '../bridge/server.js'), 'utf8');
   assert.equal(generated, '// GENERATED FILE - do not edit. Regenerate with: npm run build:bridge\n// Source: plugins/GuthonBridge/bridge/server.js\n' + source.replace('../../GuthonNexus/gushen-vscode-completion/src/tool-process-client', '../src/tool-process-client'));

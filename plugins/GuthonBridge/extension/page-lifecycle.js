@@ -158,10 +158,19 @@ async function runPageLifecycle(payload) {
         const json = JSON.stringify(model);
         if (new TextEncoder().encode(json).byteLength > 4 * 1024 * 1024) throw new Error('PAGE 超出上传大小限制');
         dispatched = true;
-        const {code, data:saved} = await checked('/develop/dev/models/savePageModuleXml.htm',
+        const {code, data:saved, message} = await checked('/develop/dev/models/savePageModuleXml.htm',
           {pageId, pageVersion:sourceVersion, json, flag:0, isAutoCompile:pageType === '0' ? undefined : 1},
           {saveReply:true});
-        if (code !== 0) return {operationId:evidence.operationId, rejected:'PLATFORM_SAVE_REJECTED', platformCode:code};
+        if (code !== 0) {
+          // Keep a short display line. Detailed diagnostics can contain source or credentials.
+          const line = typeof message === 'string' ? message.split(/[\r\n\u2028\u2029]/, 1)[0].trim() : '';
+          const displayable = line.length <= 240 && /^[\p{L}\p{M}\p{N} _.,:;!?()'’"“”\-，。；：！？、（）【】]+$/u.test(line)
+            && !/\b(?:authorization|bearer|cookie|password|passwd|secret|credential|token|api[-_ ]?key|session[-_ ]?id)\b|密码|凭据|令牌|密钥/i.test(line)
+            && !/\b(?:[\w$]+\.){2,}[\w$]+\b|[A-Za-z0-9_-]{32,}/.test(line)
+            && !/\b(?:select\b.+\bfrom|insert\s+into|update\b.+\bset|delete\s+from)\b/i.test(line);
+          return {operationId:evidence.operationId, rejected:'PLATFORM_SAVE_REJECTED', platformCode:code,
+            ...(displayable ? {platformMessage:line} : {})};
+        }
         if (!saved || typeof saved !== 'object') throw new Error('谷神未返回 PAGE 保存回执');
         return {operationId:evidence.operationId, acknowledged:true,
           ...(saved.version != null && String(saved.version) !== sourceVersion ? {version:String(saved.version)} : {})};

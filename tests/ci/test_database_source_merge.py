@@ -5,6 +5,10 @@ import unittest
 from common.database_source_merge import merge_database_source
 
 
+def control_row(component_id, guid):
+    return {"guid": f"row-{guid}", "component": {"id": component_id, "guid": guid, "type": "table-item"}}
+
+
 class DatabaseSourceMergeTest(unittest.TestCase):
     def merge_page(self, base, local, remote):
         content, conflicts = merge_database_source(*(json.dumps(value) for value in (base, local, remote)),
@@ -60,6 +64,54 @@ class DatabaseSourceMergeTest(unittest.TestCase):
         merged, conflicts = self.merge_page(self.page([{"width": 1}]), self.page([{"width": 2}]), self.page([{"label": "New"}]))
         self.assertIsNone(merged)
         self.assertEqual("collection", conflicts[0]["kind"])
+
+    def test_independent_control_additions_keep_both_only_when_ids_differ(self):
+        rows = [control_row("searchForm", "search"), control_row("mainTable", "main")]
+        base, local, remote = ({"pageId": "PG-TEST", "pageType": 1, "views": {"rows": copy.deepcopy(rows)}}
+                               for _ in range(3))
+        local["views"]["rows"].append(control_row("parameterTable", "local"))
+        remote["views"]["rows"].append(control_row("parameterTable", "remote"))
+        merged, conflicts = self.merge_page(base, local, remote)
+        self.assertIsNone(merged)
+        self.assertEqual([{"kind": "component_id", "componentId": "parameterTable",
+                           "path": "/views/rows/2/component/id", "otherPath": "/views/rows/3/component/id"}], conflicts)
+
+        local["views"]["rows"][2]["component"]["id"] = "localTable"
+        merged, conflicts = self.merge_page(base, local, remote)
+        self.assertFalse(conflicts)
+        self.assertEqual(["searchForm", "mainTable", "parameterTable", "localTable"],
+                         [row["component"]["id"] for row in merged["views"]["rows"]])
+
+    def test_both_sides_can_edit_one_control_with_the_same_guid(self):
+        base = {"pageId": "PG-TEST", "pageType": 1, "views": {"rows": [control_row("mainTable", "original")]}}
+        local, remote = copy.deepcopy(base), copy.deepcopy(base)
+        local["views"]["rows"][0]["component"]["width"] = 120
+        remote["views"]["rows"][0]["component"]["height"] = 240
+        merged, conflicts = self.merge_page(base, local, remote)
+        self.assertFalse(conflicts)
+        self.assertEqual([{"guid": "row-original", "component": {
+            "id": "mainTable", "guid": "original", "type": "table-item", "width": 120, "height": 240,
+        }}], merged["views"]["rows"])
+
+    def test_nested_columns_share_control_ids_but_tab_pages_have_separate_scopes(self):
+        base = {"pageId": "PG-TEST", "pageType": 1, "views": {"rows": [
+            {"guid": "root", "cols": [control_row("detail", "root-control")]},
+            {"guid": "tabs", "tabs": {"id": "tabs", "tabPages": [
+                {"guid": "one", "rows": [control_row("detail", "one-detail")]},
+                {"guid": "two", "rows": [control_row("detail", "two-detail")]},
+            ]}},
+        ]}}
+        local = copy.deepcopy(base)
+        local["title"] = "Local title"
+        merged, conflicts = self.merge_page(base, local, base)
+        self.assertEqual(local, merged)
+        self.assertFalse(conflicts)
+
+        local["views"]["rows"].append(control_row("detail", "duplicate"))
+        merged, conflicts = self.merge_page(base, local, base)
+        self.assertIsNone(merged)
+        self.assertEqual([{"kind": "component_id", "componentId": "detail",
+                           "path": "/views/rows/0/cols/0/component/id", "otherPath": "/views/rows/2/component/id"}], conflicts)
 
     def test_local_page_merge_retains_authored_defaults_and_ignores_equal_number_representations(self):
         base = self.page([{"fieldId": "CODE", "width": 80.0}, {"fieldId": "NAME", "width": 20}])

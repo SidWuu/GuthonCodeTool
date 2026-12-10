@@ -1,7 +1,7 @@
 const { runtimeConfigurationTarget } = require('./tool-runtime');
 const fs = require('node:fs');
 const path = require('node:path');
-const { fetchLatestRelease, detectCurrentVersion, runProcess, writeUpdateState, readUpdateState, sha256Stream } = require('./tool-updater');
+const { fetchLatestRelease, detectCurrentVersion, runProcess, switchPackagedTool, sha256Stream } = require('./tool-updater');
 const { verifiedRelease, verifyReleaseBytes, ASSETS, ReleaseCatalogUnavailable } = require('./release-catalog');
 const { updateRoot, readJson, saveJson, managedChrome, updatePlan, hostSettings,
   prepareUpdate, applyUpdate, interruptedUpdate, withUpdateLock } = require('./component-update');
@@ -268,7 +268,6 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
           switchBackend: async backend => {
             const previous = { mode: mode(), toolPath: config().get('toolPath', ''), scriptToolPath: config().get('scriptToolPath', ''),
               scriptPythonPath: config().get('scriptPythonPath', ''), version: actual.toolVersion };
-            const state = readUpdateState(context.globalStorageUri.fsPath);
             if (mode() === 'script') {
               const settings = config();
               const pythonTarget = runtimeConfigurationTarget(settings, 'scriptPythonPath', vscode.ConfigurationTarget);
@@ -281,10 +280,10 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
               }
             }
             else {
-              writeUpdateState(context.globalStorageUri.fsPath, { activeVersion: backend.version, activePath: backend.toolPath,
-                previousVersion: actual.toolVersion, previousPath: previous.toolPath, source: source(), sha256: backend.sha256, updatedAt: new Date().toISOString() });
-              try { await config().update('toolPath', backend.toolPath, runtimeConfigurationTarget(config(), 'toolPath', vscode.ConfigurationTarget)); }
-              catch (error) { writeUpdateState(context.globalStorageUri.fsPath, state); throw error; }
+              const settings = config();
+              await switchPackagedTool(context.globalStorageUri.fsPath, { activeVersion: backend.version, activePath: backend.toolPath,
+                previousVersion: actual.toolVersion, previousPath: previous.toolPath, source: source(), sha256: backend.sha256, updatedAt: new Date().toISOString() },
+              toolPath => settings.update('toolPath', toolPath, runtimeConfigurationTarget(settings, 'toolPath', vscode.ConfigurationTarget)));
             }
             const updatedTool = getTool();
             if (updatedTool) require('./tool-runtime').writeRuntimeDescriptor(updatedTool);

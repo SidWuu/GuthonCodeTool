@@ -17,7 +17,11 @@ function identityFields(target) {
 const MAX_PAGE_BYTES = 4 * 1024 * 1024;
 const procedureSaveBlockers = ['CHECKOUT_REQUIRED', 'CHECKED_OUT_BY_OTHER', 'PLATFORM_LOGIN_REQUIRED', 'PROCEDURE_INHERITED'];
 const nativeRejections = [...procedureSaveBlockers, 'CHECKOUT_UNVERIFIED',
-    'PLATFORM_VERSION_CHANGED', 'PLATFORM_CONTENT_CHANGED', 'PAGE_DRAFT_PENDING'];
+    'PLATFORM_VERSION_CHANGED', 'PLATFORM_CONTENT_CHANGED', 'PAGE_DRAFT_PENDING', 'PROCEDURE_PRODUCT_CHANGED'];
+
+function procedureProductHash(content) {
+    return typeof content === 'string' ? sha256(content.replace(/\r\n?/g, '\n')) : undefined;
+}
 
 const PAGE_HASH_VERSION = 2;
 const PROCEDURE_HASH_VERSION = 2;
@@ -71,8 +75,11 @@ function summarizeComparison({total,formatCount,changes}) {
         ...(formatCount ? {reviewCount:total,formatCount} : {})};
 }
 
-function publicationFingerprint({target, databaseIdentity, databaseBaseVersion, expectedVersion, reviewedVersion, candidateHash}, expectedHash) {
-    return sha256(JSON.stringify([target, databaseIdentity, databaseBaseVersion, reviewedVersion ?? expectedVersion, expectedHash, candidateHash]));
+function publicationFingerprint({target, databaseIdentity, databaseBaseVersion, expectedVersion, reviewedVersion,
+    candidateHash, procedureInheritance}, expectedHash) {
+    const parts = [target, databaseIdentity, databaseBaseVersion, reviewedVersion ?? expectedVersion, expectedHash, candidateHash];
+    if (procedureInheritance) parts.push(procedureInheritance.mode, procedureInheritance.productHash);
+    return sha256(JSON.stringify(parts));
 }
 
 function readbackHash(record, content) {
@@ -172,8 +179,13 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
         if (!fs.existsSync(`${file}.evidence`)) {
           const actual = await publicationStep(record, '保存后回读', () =>
             readPlatform(record.target, {operationId:record.operationId,
+              ...(record.procedureInheritance ? {procedureInheritance:record.procedureInheritance} : {}),
               ...(record.emptyBaseVersion ? {emptyBaseVersion:record.emptyBaseVersion} : {})}));
           verifyIdentity(record.target, actual);
+          if (record.procedureInheritance && procedureProductHash(actual.productContent) !== record.procedureInheritance.productHash) {
+              if (closeUnchanged) throw new Error('谷神产品层源码已变化，无法按原审阅核验');
+              return {...statusWithReceipt(file), reason:'PROCEDURE_PRODUCT_CHANGED'};
+          }
           const accepted = savedReceipt(file);
           const actualHash = typeof actual.content === 'string' ? readbackHash(record, actual.content) : '';
           if (!accepted && actual.version === record.expectedVersion && actualHash
@@ -222,6 +234,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
       const mirror = await publicationStep(record, '源库核验与回拉', () => refreshMirror(record.target, {
         workspaceKey: record.workspaceKey, operationId: record.operationId,
         baseVersion: record.databaseBaseVersion, version: proof.version, content: proof.content,
+        ...(record.procedureInheritance ? {expectedProductHash:record.procedureInheritance.productHash} : {}),
         ...(record.databaseIdentity ? {databaseIdentity:record.databaseIdentity} : {}),
         ...(record.reviewedWorkcopyHash ? {reviewedWorkcopyHash:record.reviewedWorkcopyHash} : {}),
         ...(record.mergedWorkcopy ? {mergedWorkcopy:true, platformDiffers:!!record.platformDiffers} : {}),
@@ -240,7 +253,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
   return {
     async publish({ workspaceKey, operationId, target: requested, databaseIdentity, databaseBaseVersion,
                     expectedVersion, expectedContent, content, emptyBaseVersion, reviewedWorkcopyHash,
-                    mergedWorkcopy, reviewedContent, sourceIdentity }) {
+                    mergedWorkcopy, reviewedContent, sourceIdentity, procedureInheritance }) {
       const file = location(workspaceKey, operationId);
       const target = Object.fromEntries([...identityFields(requested), 'sourceId'].map(key => [key, requested?.[key]]));
       const maxBytes = target.pageId ? MAX_PAGE_BYTES : 196608;
@@ -259,7 +272,8 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
       }
       const candidateHash = sourceHash(target, content);
       const expectedHash = sourceHash(target, expectedContent);
-      const fingerprint = publicationFingerprint({target, databaseIdentity, databaseBaseVersion, expectedVersion, candidateHash}, expectedHash);
+      const fingerprint = publicationFingerprint({target, databaseIdentity, databaseBaseVersion, expectedVersion,
+          candidateHash, procedureInheritance}, expectedHash);
       const existing = () => {
         const saved = read(file);
         // Operations created before normalization still use their original hashes.
@@ -274,7 +288,8 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
       if (candidateHash === expectedHash) throw new Error('没有需要上传的源码改动');
       const emptyBase = !target.pageId && expectedContent === '' && emptyBaseVersion === databaseBaseVersion
         ? {emptyBaseVersion} : undefined;
-      const before = await publicationStep({workspaceKey, operationId, target}, '保存前回读', () => readPlatform(target, emptyBase));
+      const before = await publicationStep({workspaceKey, operationId, target}, '保存前回读', () =>
+          readPlatform(target, procedureInheritance ? {procedureInheritance} : emptyBase));
       verifyIdentity(target, before);
       if (typeof before.version !== 'string' || (!before.version && !target.pageId) || before.version.length > 128
           || typeof before.content !== 'string' || Buffer.byteLength(before.content) > maxBytes) {
@@ -285,6 +300,8 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
           reason = 'PLATFORM_VERSION_CHANGED';
       } else if (sourceHash(target, before.content) !== expectedHash) {
           reason = before.version !== expectedVersion ? 'PLATFORM_VERSION_CHANGED' : 'PLATFORM_CONTENT_CHANGED';
+      } else if (procedureInheritance && procedureProductHash(before.productContent) !== procedureInheritance.productHash) {
+          reason = 'PROCEDURE_PRODUCT_CHANGED';
       } else if (before.canSave !== true) {
           reason = target.pageId ? 'PAGE_DRAFT_PENDING'
               : procedureSaveBlockers.includes(before.blockedReason) ? before.blockedReason : 'CHECKOUT_REQUIRED';
@@ -295,6 +312,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
         ...(dispatchVersion !== expectedVersion ? {reviewedVersion:expectedVersion} : {}),
         ...(target.pageId ? {pageHashVersion:PAGE_HASH_VERSION} : {procedureHashVersion:PROCEDURE_HASH_VERSION}),
         ...(emptyBase?.emptyBaseVersion === dispatchVersion ? emptyBase : {}),
+        ...(procedureInheritance ? {procedureInheritance} : {}),
         ...(databaseIdentity ? {databaseIdentity} : {}),
         ...(reviewedWorkcopyHash ? {reviewedWorkcopyHash} : {}),
         ...(mergedWorkcopy ? {mergedWorkcopy:true} : {}),
@@ -319,6 +337,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
         const receipt = await publicationStep(record, '平台保存', () => savePlatform(target, {
           operationId, expectedVersion:dispatchVersion, content: target.pageId ? content : content.replaceAll('\r\n', '\n'),
           ...(!target.pageId || dispatchVersion === '' ? {expectedContent:before.content} : {}),
+          ...(procedureInheritance ? {procedureInheritance, expectedProductContent:before.productContent} : {}),
           ...(record.emptyBaseVersion ? {emptyBaseVersion:record.emptyBaseVersion} : {}),
         }));
         if (receipt?.operationId === operationId) {
@@ -326,8 +345,12 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
             return recordUnwritten(file, record, {state:'NOT_WRITTEN', reason:receipt.rejected});
           }
           if (receipt.rejected === 'PLATFORM_SAVE_REJECTED') {
-            persist(`${file}.native-rejection`,
-                Number.isSafeInteger(receipt.platformCode) ? {platformCode:receipt.platformCode} : {});
+            const {platformCode, platformMessage} = receipt;
+            persist(`${file}.native-rejection`, {
+              ...(Number.isSafeInteger(platformCode) ? {platformCode} : {}),
+              ...(target.pageId && typeof platformMessage === 'string' && platformMessage.length > 0
+                && platformMessage.length <= 240 && !/[\p{C}\p{Zl}\p{Zp}]/u.test(platformMessage) ? {platformMessage} : {}),
+            });
           }
           if (typeof receipt.version === 'string' && receipt.version && receipt.version !== dispatchVersion) {
             persist(`${file}.accepted`, {version:receipt.version});
@@ -404,4 +427,4 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
   };
 }
 
-module.exports = { createDatabasePublishJournal, sourceHash, MAX_PAGE_BYTES, pageDefaultsFile };
+module.exports = { createDatabasePublishJournal, sourceHash, procedureProductHash, MAX_PAGE_BYTES, pageDefaultsFile };

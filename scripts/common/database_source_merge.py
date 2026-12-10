@@ -5,6 +5,7 @@ import json
 from common.database_source_publish import page_publication_model, without_verified_page_alias
 from common.inheritance import project as project_inheritance
 from common.page_comparison import same_database_page_value, same_json_value
+from common.page_layout import component_id_conflicts
 from common.page_merge import merge_page_models, merge_script
 from common.page_projection import json_pointer, normalize_page_script_format
 
@@ -43,6 +44,8 @@ def merge_database_source(base, local, remote, *, page_type=None, page_alias="",
         merged = {**models[2], "compScript": merge_script(*scripts, "/compScript", conflicts)}
     else:
         merged, conflicts = merge_page_models(models, projected, equal=same_value)
+        if not conflicts:
+            conflicts = component_id_conflicts(merged)
     if not conflicts:
         checked = page_publication_model(without_verified_page_alias(merged, workcopy_alias), page_alias=page_alias)
         for key in PAGE_IDENTITY_FIELDS:

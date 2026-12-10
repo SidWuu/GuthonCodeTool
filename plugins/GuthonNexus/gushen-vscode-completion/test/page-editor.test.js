@@ -189,6 +189,37 @@ test('PAGE ID placeholders cannot hide the authoritative catalog name in preview
   assert.equal(JSON.parse(session.snapshot.sourceText).pageName,'PG-1');
 });
 
+test('PAGE event links open distinct tabs in the PAGE editor group', async t => {
+  const fixture = hostFixture();
+  const secondEvent = {
+    key: 'page-open', pointer: '/pageSetup/pageEvents/onOpenScript', label: 'onOpenScript',
+    type: 'SCRIPT', content: '', editable: true,
+  };
+  fixture.snapshot.model.nodes.push(secondEvent);
+  const { ApiPageVirtualFs } = require('../src/source/virtual-fs');
+  const opened = [];
+  fixture.vscode.workspace.openTextDocument = async uri => ({ uri });
+  fixture.vscode.window.showTextDocument = async (document, options) => {
+    opened.push({ document, options });
+    return { document };
+  };
+  const virtualFs = new ApiPageVirtualFs({ vscode: fixture.vscode, editorState: {} });
+  const host = new PageEditorController({ ...fixture, virtualFs });
+  t.after(() => { host.dispose(); virtualFs.dispose(); });
+  const session = await host.open(fixture.identity);
+  session.panel.viewColumn = 3;
+
+  for (const key of ['A-event', secondEvent.key]) {
+    await host.message(session, { type: 'openCode', version: session.draft.version, key });
+  }
+
+  assert.deepEqual(opened.map(entry => entry.options), [
+    { viewColumn: 3, preview: false },
+    { viewColumn: 3, preview: false },
+  ]);
+  assert.notEqual(opened[0].document.uri.toString(), opened[1].document.uri.toString());
+});
+
 test('missing names show the PAGE ID once and reopening with fresh catalog metadata preserves the draft',async()=>{
   const f=hostFixture();f.identity.sourceName=f.snapshot.model.pageName=f.identity.sourceId;
   f.snapshot.sourceText=JSON.stringify({...source,pageName:f.identity.sourceId});

@@ -62,6 +62,8 @@ def main():
         raise SystemExit('The renamed Skill changes the signed asset set; publish a new VERSION with a full release')
     if release and mode != 'none' and any(asset['name'] in {'GuthonCodeSetup.exe', 'GuthonCodeSetup.sha256'} for asset in release['assets']):
         raise SystemExit('Installer retirement changes the signed asset set; publish a new VERSION with a full release')
+    if release and mode == 'full' and any(asset['name'] == 'GuthonCodeTool-windows-x64.exe' for asset in release['assets']):
+        raise SystemExit('Windows ZIP changes the signed asset set; publish a new VERSION with a full release')
     if release and release.get('isImmutable') and mode != 'none':
         raise SystemExit('Target release is immutable; increase VERSION to publish new assets')
     output = {'mode': mode, 'version': version, 'tag': tag}

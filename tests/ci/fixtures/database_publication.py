@@ -13,7 +13,7 @@ from common.database_node_sync import sync_verified_source
 from common.runtime_paths import runtime_home_context
 
 
-def setup(home, ordinary_page_alias=None, empty_procedure=False, first_page_type=None):
+def setup(home, ordinary_page_alias=None, empty_procedure=False, first_page_type=None, inherited_procedure=None):
     for args in (["setup", "--no-team-sync"], ["workspace-create"]):
         with patch("sys.stdin") as stdin:
             stdin.read.return_value = json.dumps({"id": "database-fixture", "name": "Fixture", "sourceMode": "database"})
@@ -42,6 +42,10 @@ def setup(home, ordinary_page_alias=None, empty_procedure=False, first_page_type
            "source_alias_id": "pkg.fixture", "source_name": "Sample", "data_source_id": "0001",
            "source_content": None if empty_procedure else "#return('old')",
            "version_mac": "native-v1" if empty_procedure else "db-v1"}
+    if inherited_procedure is not None:
+        row.update(source_content=("return @inherit();" if inherited_procedure == "materialize"
+                                   else "project_before();\n@inherit();\nproject_after();"),
+                   product_source_content="#return('product')", version_mac="native-v1")
     with closing(legacy_source.connect_index_for_workspace(workspace)) as conn, conn:
         legacy_source.upsert_source(conn, row, workspace["layer"], workspace["scopeId"],
                                     workspace["projectId"], workspace["config"], scope, workspace=workspace)
@@ -50,7 +54,7 @@ def setup(home, ordinary_page_alias=None, empty_procedure=False, first_page_type
                      "compScript": "#return('old')", "runInTran": 1}
             if page_type:
                 model["buttons"] = [{"id": "SAVE", "bntType": "save", "name": "Before"}]
-                model["views"] = {"rows": [{"style": {}, "component": {
+                model["views"] = {"rows": [{"guid": "fixture-form-row", "style": {}, "component": {
                     "fields": [{"fieldId": "FORM_FIELD", "type": "text"}],
                     "datasource": {"fields": [{"fieldId": "FORM_FIELD"}]},
                     "params": {"isAutoLoad": 1.0},
@@ -99,6 +103,7 @@ def refresh(home):
                                       platform_differs=evidence.get("platformDiffers") is True,
                                       reviewed_content=evidence.get("reviewedContent"),
                                       submitted_content=evidence.get("submittedContent"),
+                                      expected_product_hash=evidence.get("expectedProductHash"),
                                       operation_id=evidence.get("operationId", ""))
     expected = [version, identity["source_id"], identity["source_alias_id"], "SYS-1"] if is_page else [
         version, "FN-ROW", "sample", "pkg.fixture", "0001"]
@@ -121,6 +126,8 @@ if __name__ == "__main__":
             setup(home, ordinary_page_alias="fixture.form")
         elif action == "setup-empty-procedure":
             setup(home, empty_procedure=True)
+        elif action in {"setup-procedure-preserve", "setup-procedure-materialize"}:
+            setup(home, inherited_procedure=action.rsplit("-", 1)[1])
         elif action in {"setup-first-form", "setup-first-dialog"}:
             setup(home, first_page_type=3 if action == "setup-first-dialog" else 1)
         else:

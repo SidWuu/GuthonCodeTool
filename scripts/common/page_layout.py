@@ -5,6 +5,7 @@ import copy
 import uuid
 
 from common import page_design
+from common.page_projection import json_pointer
 
 
 def prepare_grid(items, seed, path="gridRows"):
@@ -89,6 +90,42 @@ def control_catalog(rows):
     for row in rows:
         visit(row)
     return controls
+
+
+def component_id_conflicts(page):
+    """Find duplicate control IDs in the native layout's control scopes."""
+    conflicts = []
+
+    def visit(items, path, seen):
+        if not isinstance(items, list):
+            return
+        for index, row in enumerate(items):
+            if not isinstance(row, dict):
+                continue
+            row_path = (*path, index)
+            for slot in ("component", "tabs"):
+                control = row.get(slot)
+                if not isinstance(control, dict):
+                    continue
+                component_id = control.get("id")
+                if isinstance(component_id, str) and component_id.strip():
+                    pointer = json_pointer((*row_path, slot, "id"))
+                    first = seen.setdefault(component_id, pointer)
+                    if first != pointer:
+                        conflicts.append({"kind": "component_id", "componentId": component_id,
+                                          "path": first, "otherPath": pointer})
+                tab_pages = control.get("tabPages")
+                if isinstance(tab_pages, list):
+                    for tab_index, tab in enumerate(tab_pages):
+                        if isinstance(tab, dict):
+                            visit(tab.get("rows"), (*row_path, slot, "tabPages", tab_index, "rows"), {})
+            for slot in ("rows", "cols", "cells"):
+                visit(row.get(slot), (*row_path, slot), seen)
+
+    views = page.get("views")
+    if isinstance(views, dict):
+        visit(views.get("rows"), ("views", "rows"), {})
+    return conflicts
 
 
 def prepare_rows(proposed, before, seed):

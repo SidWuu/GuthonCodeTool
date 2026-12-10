@@ -49,6 +49,7 @@ function fixture(t) {
     configuredToolFromSettings:()=>windowToolHome(vscode.workspace.getConfiguration(),localWorkspaceFolders())?tool:undefined,
     processClient:{request:async()=>{registryReads++;if(response instanceof Error)throw response;return response;}},
     runTool:()=>assert.fail('unexpected tool command'),toolOutput:()=>({appendLine(){}}),
+    openToolDiagnostic:()=>assert.fail('project selection should not open a diagnostic file'),
     bridgeOutput:{append(){}},resolveBridgeScript:()=>'',createBridgeProcess:()=>({isRunning:()=>false}),
     require:name=>{
       if(name==='./api/activate')return {activateApi:options=>{ui.onStatus=options.onStatus;return api;}};
@@ -426,12 +427,13 @@ test('DATABASE upload shows one approval and rechecks the reviewed mirror before
     const target = {origin:'https://platform.test', systemId:'SYS-1', dataSourceId:'DS-1',
         procedureAlias:'pkg.proc', funId:'sample', procedureId:'PR-1', version:'native-v1',
         contentHash:createHash('sha256').update('before').digest('hex')};
-    const subscriptions = [], calls = [], errors = [], confirmations = [], uploads = [];
+    const subscriptions = [], calls = [], errors = [], confirmations = [], uploads = [], output = [];
     let confirmed = false, stale = false, provider, mode = 'manual', preflights = 0;
     const matchingTab = {...target, pageOrigin:target.origin, contextId:'ctx'};
     let contexts = [matchingTab];
     const legacy = registerLegacyProjects({
         reviewDatabaseUpload:async (_vscode, entries) => entries.map(({path}) => path),
+        getOutput:() => ({appendLine:line => output.push(line)}),
         databasePublicationMode:async () => mode,
         async databaseBridgeRequest(_home, route) {
             if (route.startsWith('/pageContext?')) return {contexts};
@@ -487,6 +489,7 @@ test('DATABASE upload shows one approval and rechecks the reviewed mirror before
     stale = true;
     await legacy.action(workspace, 'upload');
     assert.match(errors.pop(), /同步镜像已发生变化/);
+    assert.match(output.at(-1), /未发送保存请求 · 同步镜像已发生变化/);
     assert.deepEqual(uploads, []);
     stale = false;
     contexts = [{...matchingTab, systemId:'', dataSourceId:'', mode:'platform'}];
@@ -506,6 +509,7 @@ test('DATABASE upload shows one approval and rechecks the reviewed mirror before
         contexts = tabs;
         await legacy.action(workspace, 'upload');
         assert.match(errors.pop(), message);
+        assert.match(output.at(-1), message);
     }
     for (const [availability, message] of [
         ['bridge-stopped', /还没启动.*命令面板/],
@@ -515,6 +519,7 @@ test('DATABASE upload shows one approval and rechecks the reviewed mirror before
         mode = availability;
         await legacy.action(workspace, 'upload');
         assert.match(errors.pop(), message);
+        assert.match(output.at(-1), message);
     }
     assert.equal(preflights, priorPreflights);
     assert.equal(uploads.length, 1);
@@ -876,9 +881,9 @@ test('DATABASE SCM batches selected PAGE and procedure uploads with one confirma
     const nativePage = {pageId:'PG-FORM', pageAlias:'Form', systemId:'SYS-1', origin, version:'page-v1'};
     const nativeProcedure = {procedureId:'PR-1', procedureAlias:'pkg.proc', funId:'fn', systemId:'SYS-1',
         dataSourceId:'DS-1', origin, version:'proc-v1', contentHash:createHash('sha256').update('before').digest('hex')};
-    const subscriptions = [], confirmations = [], sends = [], errors = [], reports = [];
+    const subscriptions = [], confirmations = [], sends = [], errors = [], reports = [], output = [];
     const legacy = registerLegacyProjects({
-        getOutput:() => ({appendLine(){},showResult:(title,lines) => reports.push([title,...lines].join('\n'))}),
+        getOutput:() => ({appendLine:line => output.push(line),showResult:(title,lines) => reports.push([title,...lines].join('\n'))}),
         context:{subscriptions}, getTool:() => ({toolHome:'/fixture'}), getWorkspaces:async () => [workspace],
         sourceTree:{refresh() {}}, getSelected:async () => workspace, databasePublicationMode:async () => 'manual',
         async reviewDatabaseUpload() { assert.fail('SCM already supplied the selected files'); },
@@ -946,11 +951,13 @@ test('DATABASE SCM batches selected PAGE and procedure uploads with one confirma
     assert.match(confirmations[0].message, /2 项/);
     assert.match(confirmations[0].detail, /blocked\/raw\.json · 未进入本次上传/);
     assert.match(confirmations[0].detail, /conflict\/raw\.json · 未进入本次上传/);
-    assert.match(reports[0], /\/views\/rows\/0\/component\/fields\/1\/width/);
+    assert.equal(output.filter(line => line.includes('/views/rows/0/component/fields/1/width')).length, 1);
+    assert.equal(output.filter(line => line.includes('目标页面不在项目同步范围')).length, 1);
     const result = reports.find(report => report.startsWith('DATABASE 上传结果'));
-    assert.match(result, /谷神与本地只读源码均已更新/);
-    assert.match(result, /回读需核对 2 项，平台格式整理 339 项/);
-    assert.match(result, /这个函数已被其他账号签出/);
+    assert.match(result, /总耗时/);
+    assert.equal(output.filter(line => line.includes('谷神与本地只读源码均已更新') && line.includes('回读需核对 2 项，平台格式整理 339 项')).length, 1);
+    assert.equal(output.filter(line => line.includes('这个函数已被其他账号签出')).length, 1);
+    assert.doesNotMatch(result, /谷神与本地只读源码均已更新|这个函数已被其他账号签出/);
 });
 
 test('DATABASE checkout previews and confirms selected upload readback differences', async t => {
@@ -1007,6 +1014,7 @@ test('DATABASE PAGE readback shows both comparisons and only reapplies explicitl
     const target = {pageId:'PG-FORM', pageAlias:'Form'};
     const operation = {operationId:'a'.repeat(64), state:'VERIFIED', canCompareReadback:true, target};
     const calls = [], diffs = [], reports = [], subscriptions = [], choices = [];
+    let nextAction;
     const legacy = registerLegacyProjects({
         context:{subscriptions}, getTool:() => ({toolHome:'/fixture'}), getSelected:async () => workspace,
         getWorkspaces:async () => [workspace], sourceTree:{refresh() {}}, databasePublicationMode:async () => 'manual',
@@ -1018,7 +1026,7 @@ test('DATABASE PAGE readback shows both comparisons and only reapplies explicitl
                 submitted:{total:1, formatCount:0, changes:[{pointer:'/title',kind:'modified',label:'标题',before:'"old"',after:'"local"',canReapply:false}]},
                 readback:{total:3, formatCount:2, changes:[
                     {pointer:'/title',kind:'modified',label:'标题',before:'"local"',after:'"saved"',canReapply:true},
-                    {pointer:'/identity',kind:'modified',label:'身份',before:'"A"',after:'"B"',canReapply:false},
+                    {pointer:'/fields',kind:'collection',label:'字段',before:'["A"]',after:'["B"]',canReapply:false},
                 ], formatChanges:[{pointer:'/empty',kind:'removed',label:'空配置',before:'{}',after:'（缺省）',canReapply:false}]},
             },
         },
@@ -1041,7 +1049,9 @@ test('DATABASE PAGE readback shows both comparisons and only reapplies explicitl
                     }
                     if (options?.title === '上传回读差异') {
                         choices.push(items.map(item => item.action));
-                        return items.find(item => item.action === ['submitted', 'readback', 'format', 'reapply'][choices.length - 1]);
+                        const selected = items.find(item => item.action === nextAction);
+                        nextAction = undefined;
+                        return selected;
                     }
                     return items.find(item => item.differences) || items[0];
                 },
@@ -1050,16 +1060,22 @@ test('DATABASE PAGE readback shows both comparisons and only reapplies explicitl
             }},
     });
     t.after(() => subscriptions.forEach(subscription => subscription.dispose()));
-    await legacy.action(workspace, 'changes');
+    for (const action of ['summary', 'submitted', 'readback', 'format', 'reapply']) {
+        const previous = choices.length;
+        nextAction = action;
+        await legacy.action(workspace, 'changes');
+        assert.equal(choices.length, previous + 1);
+    }
     assert.match(reports[0], /本次提交 · 上传前平台版本 → 上传候选/);
     assert.match(reports[0], /实际保存 · 上传候选 → 谷神实际保存/);
     assert.match(reports[0], /标题 · \/title · 变更[\s\S]*之前："local"[\s\S]*之后："saved"/);
+    assert.match(reports[0], /字段 · \/fields · 集合内容或顺序变化/);
     assert.match(reports[0], /需核对 3 项，平台格式整理 2 项/);
     assert.match(reports[0], /另有 1 项差异未列出/);
     assert.doesNotMatch(reports[0], /空配置/);
     assert.match(reports[1], /空配置 · \/empty/);
     assert.match(reports[1], /另有 1 项未列出/);
-    assert.deepEqual(choices[0], ['readback', 'submitted', 'format', 'reapply']);
+    assert.deepEqual(choices[0], ['summary', 'readback', 'submitted', 'format', 'reapply']);
     assert.match(diffs[0], /上传前平台版本 ↔ 上传候选/);
     assert.match(diffs[1], /上传候选 ↔ 谷神实际保存/);
     assert.deepEqual(calls[0].input.paths, ['/title']);
@@ -1087,8 +1103,8 @@ test('DATABASE historical PAGE comparison explains missing upload base and does 
             window:{async showTextDocument(document) {reports.push(document.content);},
                 async showQuickPick(items, options) {
                     if (options?.title === '上传回读差异') {
-                        assert.deepEqual(items.map(item => item.action), ['readback']);
-                        return undefined;
+                        assert.deepEqual(items.map(item => item.action), ['summary', 'readback']);
+                        return items[0];
                     }
                     return items.find(item => item.differences) || items[0];
                 }, showErrorMessage:assert.fail},

@@ -406,6 +406,11 @@
       "kind": "write",
       "timeoutMs": 1800000
     },
+    "upload-reviewed": {
+      "summary": "上传精确路径及哈希绑定的已审阅源码，按原操作编号核对结果",
+      "kind": "write",
+      "timeoutMs": 1800000
+    },
     "sync-database": {
       "kind": "write",
       "timeoutMs": 120000

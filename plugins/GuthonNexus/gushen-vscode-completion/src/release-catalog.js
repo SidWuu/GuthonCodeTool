@@ -9,7 +9,8 @@ const ASSETS = {
   script: 'GuthonCodeTool-python.pyz', requirements: 'GuthonCodeTool-python-requirements.txt',
   nexus: 'guthon-nexus-vscode.vsix', bridge: 'GuthonCodeTool-chrome.zip',
 };
-const releaseAssetNames = release => Object.values({ ...ASSETS, macos: assetNameFor('darwin', 'arm64', release) });
+const releaseAssetNames = release => Object.values({ ...ASSETS,
+  windows: assetNameFor('win32', 'x64', release), macos: assetNameFor('darwin', 'arm64', release) });
 const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 
 class ReleaseCatalogUnavailable extends Error {

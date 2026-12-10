@@ -2,6 +2,7 @@ const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { workspaceRoot } = require('./workspace-root');
+const { packagedToolInDirectory } = require('./tool-runtime');
 
 const LEGACY_CONFIG_FILES = ['products.yaml','projects.yaml','sync.yaml','datasource.yaml','source-tables.yaml'];
 const WORKSPACE_CONFIG_FILES = ['guthon.json', ...LEGACY_CONFIG_FILES, 'database-testing.yaml'];
@@ -75,8 +76,8 @@ function workspaceSetupCard(folders, attachedHome) {
   }
   const defaultRoot = path.join(folder, 'var');
   const dataMarkers = ['config/.configuration.lock', 'Guthon.code-workspace',
-    'GuthonCodeTool-python.pyz', 'GuthonCodeTool-windows-x64.exe', 'GuthonCodeTool.exe'];
-  if (dataMarkers.some(name => fs.existsSync(path.join(folder, name)))
+    'GuthonCodeTool-python.pyz'];
+  if ((dataMarkers.some(name => fs.existsSync(path.join(folder, name))) || packagedToolInDirectory(folder, 'win32'))
       && fs.lstatSync(defaultRoot, { throwIfNoEntry: false })) {
     return { title: '当前窗口打开的是数据目录', message: '请打开开发目录后执行初始化。',
       directory: folder, workspaceRoot: workspaceRoot(folder, 'var'), openDevelopmentRoot: true, action: '打开开发目录' };

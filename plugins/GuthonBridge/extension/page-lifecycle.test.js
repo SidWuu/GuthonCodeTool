@@ -57,6 +57,7 @@ test('DATABASE PAGE sends the designer JSON form and preserves an explicit save 
     const f = fixture();
     const candidate = {...f.page, title:'修改 & + 保留'};
     const operationId = 'a'.repeat(64);
+    let rejection;
     f.box.TextEncoder = TextEncoder;
     f.box.fetch = async (url, options) => {
         const body = Object.fromEntries(options.body);
@@ -69,16 +70,27 @@ test('DATABASE PAGE sends the designer JSON form and preserves an explicit save 
         } else {
             assert.equal(url, '/develop/dev/models/savePageModuleXml.htm');
             assert.deepEqual(body, {pageId:'PG-1', pageVersion:'v1', json:JSON.stringify(candidate), flag:'0', isAutoCompile:'1'});
-            reply = {code:17, message:'Native rejection'};
+            reply = rejection;
         }
         return {ok:true, text:async () => JSON.stringify(reply)};
     };
-    const result = await f.run({action:'database-save', systemId:'SYS-1', pageId:'PG-1', pageAlias:'demo.source',
-        pageType:'2', evidence:{operationId, expectedVersion:'v1', content:JSON.stringify(candidate)}});
-    assert.equal(result.operationId, operationId);
-    assert.equal(result.rejected, 'PLATFORM_SAVE_REJECTED');
-    assert.equal(result.platformCode, 17);
-    assert.equal(f.calls.length, 3);
+    const safeMessage = '控件 ID 重复：parameterTable';
+    for (const [message, display] of [
+        [safeMessage + '\njava.lang.IllegalStateException: internal details', safeMessage],
+        ['保存失败，令牌 abc123', undefined],
+        ['SELECT secret_column FROM private_table', undefined],
+        [undefined, undefined],
+    ]) {
+        rejection = {code:17, message};
+        const before = f.calls.length;
+        const result = await f.run({action:'database-save', systemId:'SYS-1', pageId:'PG-1', pageAlias:'demo.source',
+            pageType:'2', evidence:{operationId, expectedVersion:'v1', content:JSON.stringify(candidate)}});
+        assert.equal(result.operationId, operationId);
+        assert.equal(result.rejected, 'PLATFORM_SAVE_REJECTED');
+        assert.equal(result.platformCode, 17);
+        assert.equal(result.platformMessage, display);
+        assert.equal(f.calls.length - before, 3);
+    }
 });
 
 test('a first DATABASE PAGE save rechecks the native body and empty version before posting', async () => {

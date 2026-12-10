@@ -20,25 +20,27 @@ function zip(files, modes = {}) {
 }
 const rules = { protocols: ['https:'], ipRanges: [], domainSuffixes: ['dev.example.com'], pathPrefixes: ['/guthon/'] };
 
-function fixture(t, { legacyMac = false, builds } = {}) {
+function fixture(t, { legacyMac = false, builds, windowsArchive, version = '0.4.0', nexusVersion = '2.5.0' } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'guthon-components-')); t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const key = crypto.generateKeyPairSync('ed25519');
   const trustFile = path.join(root, 'trust.json');
   fs.writeFileSync(trustFile, JSON.stringify({ schemaVersion: 1, requireSignature: true, keys: { fixture: key.publicKey.export({ type: 'spki', format: 'pem' }) } }));
-  const names = { ...ASSETS, ...(legacyMac ? { macos: 'GuthonCodeTool-macos-arm64.zip' } : {}) };
+  const names = { ...ASSETS, ...(legacyMac ? { macos: 'GuthonCodeTool-macos-arm64.zip' } : {}),
+    ...(windowsArchive ? { windows: 'GuthonCodeTool-windows-x64.zip' } : {}) };
   const data = Object.fromEntries(Object.values(names).map(name => [name, Buffer.from('fixture-' + name)]));
+  if (windowsArchive) data[names.windows] = windowsArchive;
   data[ASSETS.nexus] = zip({
-    'extension/package.json': JSON.stringify({ name: 'guthon-nexus-vscode', publisher: 'gushen-local', version: '2.5.0', engines: { vscode: '^1.75.0' } }),
-    'extension/tool-version.json': '{"version":"0.4.0"}',
+    'extension/package.json': JSON.stringify({ name: 'guthon-nexus-vscode', publisher: 'gushen-local', version: nexusVersion, engines: { vscode: '^1.75.0' } }),
+    'extension/tool-version.json': JSON.stringify({ version }),
   });
   data[ASSETS.bridge] = zip({
-    'extension/manifest.json': '{"manifest_version":3,"name":"Guthon Bridge","version":"0.4.0"}',
+    'extension/manifest.json': JSON.stringify({ manifest_version: 3, name: 'Guthon Bridge', version }),
     'extension/host-settings.js': 'globalThis.GuthonBridgeHostSettings = ' + JSON.stringify(rules) + ';\n',
     'extension/background.js': 'fixture',
   });
   const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
-  const catalog = { schemaVersion: 1, releaseVersion: '0.4.0', channel: 'stable',
-    components: { tool: { version: '0.4.0', pythonMinimum: '3.12' }, nexus: { version: '2.5.0', id: NEXUS_ID, vscodeEngine: '^1.75.0' }, bridge: { version: '0.4.0', protocolVersion: 2 } },
+  const catalog = { schemaVersion: 1, releaseVersion: version, channel: 'stable',
+    components: { tool: { version, pythonMinimum: '3.12' }, nexus: { version: nexusVersion, id: NEXUS_ID, vscodeEngine: '^1.75.0' }, bridge: { version, protocolVersion: 2 } },
     assets: Object.fromEntries(Object.entries(data).map(([name, bytes]) => [name, { size: bytes.length, sha256: hash(bytes) }])) };
   if (builds) {
     catalog.components.nexus.buildId = builds.nexus;
@@ -46,10 +48,10 @@ function fixture(t, { legacyMac = false, builds } = {}) {
   }
   data[CATALOG_ASSET] = Buffer.from(JSON.stringify(catalog));
   const sums = Buffer.from(Object.entries(data).map(([name, bytes]) => hash(bytes) + '  ' + name + '\n').join(''));
-  const signature = { schemaVersion: 1, algorithm: 'ed25519', version: '0.4.0', keyId: 'fixture', signature: crypto.sign(null, signingPayload('0.4.0', sums), key.privateKey).toString('base64') };
+  const signature = { schemaVersion: 1, algorithm: 'ed25519', version, keyId: 'fixture', signature: crypto.sign(null, signingPayload(version, sums), key.privateKey).toString('base64') };
   data['GuthonCodeTool-checksums.txt'] = sums;
   data['GuthonCodeTool-checksums.signature.json'] = Buffer.from(JSON.stringify(signature));
-  const release = { version: '0.4.0', source: 'github', sourceLabel: 'Fixture',
+  const release = { version, source: 'github', sourceLabel: 'Fixture',
     assets: Object.keys(data).map(name => ({ name, url: 'https://fixture.example/' + name })) };
   const request = async url => data[url.split('/').pop()];
   const downloader = async (url, file) => { fs.writeFileSync(file, await request(url)); };

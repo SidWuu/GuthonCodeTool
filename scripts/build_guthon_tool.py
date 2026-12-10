@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the standalone GuthonCodeTool executable with PyInstaller."""
+"""Build the packaged GuthonCodeTool runtime with PyInstaller."""
 
 from __future__ import annotations
 
@@ -99,7 +99,7 @@ def main() -> int:
         "PyInstaller",
         "--noconfirm",
         "--clean",
-        "--onefile",
+        "--onedir" if sys.platform == "win32" else "--onefile",
         "--name",
         "GuthonCodeTool",
         "--specpath",

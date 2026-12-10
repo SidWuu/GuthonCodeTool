@@ -118,6 +118,9 @@ def main() -> int:
     version = json.loads(run([*command, "version"]))
     if not version.get("version"):
         raise RuntimeError("Version response is empty")
+    api_help = run([*command, "help", "api"])
+    if not all(argument in api_help for argument in ("upload-reviewed", "verify-upload", "--nexus-session")):
+        raise RuntimeError("API CLI help does not expose the reviewed Nexus session upload and readback")
     with tempfile.TemporaryDirectory(prefix="guthon-release-smoke-") as home:
         run([*command, "self-test", "--home", home])
         run([*command, "setup", "--home", home, "--no-team-sync"])
@@ -127,10 +130,13 @@ def main() -> int:
         routed_tools = mcp_tools(command, home, read_only=False, provider="auto")
         routed_readonly = mcp_tools(command, home, read_only=True, provider="auto")
         routed_platform = mcp_tools(command, home, read_only=False, provider="auto", platform=True)
-        if {tool["name"] for tool in all_tools} != {
-            tool["name"].removeprefix("api_") for tool in routed_platform if tool["name"].startswith("api_")
-        }:
-            raise RuntimeError("guthon-source-helper does not cover the fixed API tool set")
+        nexus_upload = {"api_upload_sources", "api_verify_source_upload"}
+        platform_api = {tool["name"] for tool in routed_platform if tool["name"].startswith("api_")}
+        expected = {"api_" + tool["name"] for tool in all_tools} | nexus_upload
+        if platform_api != expected:
+            raise RuntimeError("Platform-enabled MCP does not expose the fixed API tools and Nexus session upload")
+        if any(tool["name"] in nexus_upload for tool in routed_tools + routed_readonly):
+            raise RuntimeError("Nexus session upload is exposed without explicit MCP platform access")
     print(f"PASS: {version['version']} · self-test · doctor resources · "
           f"API MCP {len(all_tools)}/{len(readonly_tools)} tools · "
           f"guthon-source-helper {len(routed_tools)} local / {len(routed_readonly)} read-only / "

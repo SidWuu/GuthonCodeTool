@@ -28,20 +28,24 @@ MAX_ASSET_BYTES = 512 * 1024 * 1024
 METADATA_BYTES = 4 * 1024 * 1024
 SKILL_ARCHIVE = "guthon-database-query-verify.zip"
 LEGACY_SKILL_ARCHIVE = "guthon-testing.zip"
+WINDOWS_EXE = "GuthonCodeTool-windows-x64.exe"
+WINDOWS_ZIP = "GuthonCodeTool-windows-x64.zip"
 EXPECTED_ASSETS = frozenset((
-    "GuthonCodeTool-windows-x64.exe", "GuthonCodeTool-macos-arm64.zip",
+    WINDOWS_ZIP, "GuthonCodeTool-macos-arm64.zip",
     "GuthonCodeTool-python.pyz", "GuthonCodeTool-python-requirements.txt",
     "GuthonCodeTool-chrome.zip", "guthon-nexus-vscode.vsix", SKILL_ARCHIVE,
     "GuthonCodeTool-release.json", "GuthonCodeTool-checksums.txt",
     "GuthonCodeTool-checksums.signature.json",
 ))
+WINDOWS_ONEDIR_VERSION = (0, 4, 21)
 INSTALLER_RETIREMENT_VERSION = (0, 4, 19)
-LEGACY_INSTALLER_ASSETS = EXPECTED_ASSETS | {"GuthonCodeSetup.exe", "GuthonCodeSetup.sha256"}
-LEGACY_BASE_SETS = (EXPECTED_ASSETS - {"GuthonCodeTool-release.json"}, EXPECTED_ASSETS, LEGACY_INSTALLER_ASSETS)
+WINDOWS_EXE_ASSETS = (EXPECTED_ASSETS - {WINDOWS_ZIP}) | {WINDOWS_EXE}
+LEGACY_INSTALLER_ASSETS = WINDOWS_EXE_ASSETS | {"GuthonCodeSetup.exe", "GuthonCodeSetup.sha256"}
+LEGACY_BASE_SETS = (WINDOWS_EXE_ASSETS - {"GuthonCodeTool-release.json"}, WINDOWS_EXE_ASSETS, LEGACY_INSTALLER_ASSETS)
 LEGACY_ASSET_SETS = LEGACY_BASE_SETS + tuple(
     (names - {SKILL_ARCHIVE}) | {LEGACY_SKILL_ARCHIVE} for names in LEGACY_BASE_SETS
 )
-KNOWN_ASSETS = LEGACY_INSTALLER_ASSETS | {LEGACY_SKILL_ARCHIVE}
+KNOWN_ASSETS = EXPECTED_ASSETS | LEGACY_INSTALLER_ASSETS | {LEGACY_SKILL_ARCHIVE}
 RELEASE_SOURCE = re.compile(r"^<!-- guthon-release-source: ([a-f0-9]{40}) -->$", re.M)
 
 
@@ -137,8 +141,11 @@ def run_command(command: list[str], *, timeout: int = 300) -> str:
 
 
 def release_asset_sets(tag: str) -> tuple[frozenset[str], ...]:
-    if version_key(tag) >= INSTALLER_RETIREMENT_VERSION:
+    version = version_key(tag)
+    if version >= WINDOWS_ONEDIR_VERSION:
         return (EXPECTED_ASSETS,)
+    if version >= INSTALLER_RETIREMENT_VERSION:
+        return (WINDOWS_EXE_ASSETS,)
     return LEGACY_ASSET_SETS
 
 

@@ -367,7 +367,7 @@ test('update lock spans application-state changes and rejects concurrent windows
     assert.ok(center.includes('withUpdateLock(directory, () => withUpdateLock(context.globalStorageUri.fsPath'));
     assert.ok(components.includes('alreadyLocked: true'));
     assert.ok(extension.slice(end).includes('withUpdateLock(storageRoot, async () =>'));
-    assert.ok(extension.slice(end).includes('verifyExecutable(rollbackPath, state.previousVersion)'));
+    assert.ok(extension.slice(end).includes('await rollbackPackagedTool('));
   } finally {release();await first;fs.rmSync(root,{recursive:true,force:true});}
 });
 

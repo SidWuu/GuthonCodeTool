@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from dataclasses import replace
 from difflib import SequenceMatcher
 import hashlib
 import json
@@ -18,6 +19,7 @@ from common.database_source_publish import (
 )
 from common.inheritance import project as project_inheritance
 from common.page_comparison import baseline_pointer, compare_pages, same_database_page_value, same_json_value
+from common.page_layout import component_id_conflicts
 from common.page_projection import (
     comparable_script, extract_page_fields, extract_page_scripts, inherited_page_script, normalize_page_script_format, pointer_value,
     replace_json_value, resolve_inherited_script,
@@ -219,6 +221,12 @@ def _revert_workcopy(workspace, row, source_path, source, target, action, review
         raise ValueError("退回后的工作副本回读不一致，请核对磁盘与当前差异")
     try:
         workcopy_baseline(workspace, row, source_path, mirror_hash, capture=mirror, candidate_hash=mirror_hash)
+        if workspace.get("databaseCheckout") and row["source_table"] == "procedure":
+            from common.database_checkout import require, write
+
+            snapshot = require(workspace, row)
+            if snapshot.materialized_from:
+                write(workspace, row, replace(snapshot, materialized_from=None))
     except (OSError, ValueError) as error:
         result["receiptWarning"] = f"Workcopy 已恢复，编辑基线记录更新失败：{error}"
     warning = record_cli_file_versions(workspace, row["source_id"], target, {target: mirror_hash})
@@ -244,7 +252,7 @@ def _merge_workcopy(workspace, row, source_path, source, target, action, payload
     if workspace.get("databaseCheckout") and not is_page and resolution != "mirror":
         from common.database_checkout import procedure_is_writable
 
-        if not procedure_is_writable(workspace, row, source, mirror):
+        if not procedure_is_writable(workspace, row, source, mirror, allow_inherited=True):
             raise ValueError("继承过程函数或来源不明的过程函数只读，请采用同步基线")
     if (payload.get("expectedMirrorHash", mirror_hash) != mirror_hash
             or payload.get("expectedSourceHash", current_hash) != current_hash):
@@ -380,6 +388,12 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
     editing = action in {"edit-preview", "edit-save"}
     saving = action == "edit-save"
     materialize = payload.get("materializeInheritedEvent") is True
+    materialize_procedure = payload.get("materializeInheritedProcedure") is True
+    procedure_view = payload.get("procedureSourceView")
+    if (materialize_procedure or procedure_view is not None) and (
+            not checkout or is_page or pointer or action not in {"edit-read", "edit-preview", "edit-save"}
+            or procedure_view is not None and (action != "edit-read" or procedure_view not in {"product", "effective"})):
+        raise ValueError("请选择一个 DATABASE checkout 过程函数")
     if materialize and (not is_page or design or not pointer or action not in {"edit-read", "edit-preview", "edit-save"}):
         raise ValueError("请选择一个 DATABASE PAGE 项目层继承事件")
     reviewing_publish = action in {"publish-preview", "publish-confirm"}
@@ -452,15 +466,46 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
         source_hash = _digest(current)
         text, file_format = decode_source(current)
         editable = True
+        procedure_baseline = None
+        original_inheritance = None
+        current_inheritance = None
+        product_hash = None
         if checkout and not is_page:
-            from common.database_checkout import procedure_is_writable
+            from common.database_checkout import procedure_is_writable, procedure_product_hash, require
 
-            editable = procedure_is_writable(workspace, row, source, _upstream(workspace, row, source))
+            procedure_baseline = require(workspace, row)
+            editable = procedure_is_writable(workspace, row, source, procedure_baseline.content, allow_inherited=True)
+            product = procedure_baseline.procedure_product
+            product_text = product.decode("utf-8") if product is not None else None
+            original_inheritance = project_inheritance(decode_source(procedure_baseline.content)[0], product_text)
+            current_inheritance = project_inheritance(text, product_text)
+            product_hash = procedure_product_hash(product) if product is not None else None
         result = {"workspaceKey": workspace["workspaceKey"], "recordId": row["record_id"], "sourcePath": source_path,
                   "sourceId": source_id, "sourceHash": source_hash, "editable": editable,
                   "workcopy": existing, "workcopyPath": str(target), "language": "json" if is_page else "guthon-gss"}
         if (editing or action == "publish-confirm") and payload.get("sourceHash") != source_hash:
             raise ValueError("源码已发生变化，请保留修改并重新打开后比较")
+        if procedure_view is not None:
+            if original_inheritance["status"] != "ACTIVE" or not editable:
+                raise ValueError("没有已核验的过程函数继承来源，请同步该过程包后重新查看")
+            value = product_text if procedure_view == "product" else current_inheritance["effective"]
+            if value is None:
+                raise ValueError("当前项目源码的继承标记无效，请先核对源码差异")
+            return {**result, "editable": False, "content": value,
+                    "activeInheritance": current_inheritance["status"] == "ACTIVE"}
+        if materialize_procedure:
+            if (not editable or procedure_baseline.ancestor is not None or not product_text
+                    or original_inheritance["status"] != "ACTIVE" or current_inheritance["status"] != "ACTIVE"
+                    or current_inheritance["marker"] != original_inheritance["marker"]
+                    or project_inheritance(product_text, None)["status"] != "INACTIVE"):
+                raise ValueError("缺少可展开的产品源码或项目源码存在冲突，请先核对继承来源")
+            if action == "edit-read":
+                return {**result, "content": current_inheritance["effective"], "productHash": product_hash,
+                        "controlFlowReviewRequired": not current_inheritance["materializable"]}
+            if payload.get("expectedProductHash") != product_hash:
+                raise ValueError("产品源码已变化，请重新展开并审阅")
+            if not current_inheritance["materializable"] and payload.get("controlFlowConfirmed") is not True:
+                raise ValueError("展开 return inherit() 前请核对项目控制流和返回值")
         if reviewing_publish:
             if row["status"] == "OUT_OF_SCOPE":
                 raise ValueError("该源码已移出谷神同步范围")
@@ -490,6 +535,7 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
             baseline_text = decode_source(original)[0]
             identity = dict(baseline["identity"])
             page_type = None
+            procedure_inheritance = None
             if is_page:
                 models = [_page(value, source_id)[1] for value in (baseline_text, text)]
                 before, after = (page_publication_model(without_verified_page_alias(model, identity["source_alias_id"]))
@@ -512,31 +558,58 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                                                   allow_nan=False, separators=(",", ":")) for model in models)
                 if max(len(value.encode("utf-8")) for value in (baseline_text, text)) > page_editor.MAX_PAGE_BYTES:
                     raise ValueError("PAGE 超出上传大小限制")
+                if page_type != "0":
+                    conflicts = component_id_conflicts(models[1])
+                    if conflicts:
+                        details = [
+                            f'{json.dumps(item["componentId"], ensure_ascii=False)}（{item["path"]}、{item["otherPath"]}）'
+                            for item in conflicts[:5]
+                        ]
+                        if len(conflicts) > len(details):
+                            details.append(f"另有 {len(conflicts) - len(details)} 处")
+                        raise ValueError("PAGE 控件 ID 重复，处理后重新审阅：" + "；".join(details))
             else:
                 if not editable:
                     raise ValueError("继承过程函数或来源不明的过程函数不能上传")
                 if comparable_script(baseline_text) == comparable_script(text):
                     raise ValueError("没有正文变更可供上传审阅")
-                if (project_inheritance(baseline_text, None)["status"] != "INACTIVE"
-                        or project_inheritance(text, None)["status"] != "INACTIVE"):
+                if procedure_baseline is not None and original_inheritance["status"] == "ACTIVE":
+                    if procedure_baseline.ancestor is not None:
+                        raise ValueError("请先解决继承过程函数的本地源码冲突")
+                    if current_inheritance.get("marker") == original_inheritance["marker"]:
+                        mode = "preserve"
+                    elif (current_inheritance["status"] == "INACTIVE"
+                          and procedure_baseline.materialized_from == (_digest(procedure_baseline.content), product_hash)):
+                        mode = "materialize"
+                    else:
+                        raise ValueError("继承标记或基线已变化，请先核对差异，再通过「查看继承源码」展开到项目源码")
+                    procedure_inheritance = {"mode": mode, "productHash": product_hash}
+                elif (project_inheritance(baseline_text, None)["status"] != "INACTIVE"
+                      or project_inheritance(text, None)["status"] != "INACTIVE"):
                     raise ValueError("继承过程不在本期发布范围")
                 if max(len(baseline_text.encode("utf-8")), len(text.encode("utf-8"))) > 196608:
                     raise ValueError("过程函数正文超过平台发布上限")
             binding = workspace["workspaceBinding"]
             origins = workspace["pageOrigins"]
-            review_id = _digest(json.dumps([identity, source_path, baseline["sourceVersion"],
-                                            baseline["sourceHash"], source_hash, binding, origins, compare_mirror],
-                                           sort_keys=True).encode())
+            review = [identity, source_path, baseline["sourceVersion"], baseline["sourceHash"], source_hash,
+                      binding, origins, compare_mirror]
+            if procedure_inheritance:
+                review.append(procedure_inheritance)
+            review_id = _digest(json.dumps(review, sort_keys=True).encode())
             if action == "publish-confirm" and payload.get("reviewId") != review_id:
                 raise ValueError("编辑基线或候选已变化，请重新审阅")
             merge = {}
             if "mergeSource" in payload:
+                if procedure_inheritance:
+                    raise ValueError("继承过程的谷神项目正文已变化，请先同步该过程包后重新审阅")
                 from common.database_source_merge import merge_database_source
 
                 remote = payload["mergeSource"]
                 limit = page_editor.MAX_PAGE_BYTES if is_page else 196608
                 if action != "publish-confirm" or not compare_mirror or not isinstance(remote, str) or len(remote.encode("utf-8")) > limit:
                     raise ValueError("三方合并需要经审阅的 Workcopy 和有效的谷神回读")
+                if not is_page and project_inheritance(remote, None)["status"] != "INACTIVE":
+                    raise ValueError("谷神过程函数的继承关系已变化，请同步后重新审阅")
                 ancestor, base = workcopy_baseline(workspace, row, source_path, source_hash)
                 if ancestor is None:
                     merge = {"state": "NO_BASELINE"}
@@ -561,6 +634,7 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                     "uploadOrigin": workspace["sourceUpload"]["origin"], "databaseBaseVersion": baseline["sourceVersion"],
                     "baseContent": baseline_text, "content": text, "compareMirror": compare_mirror,
                     **({"emptyBaseVersion": row["version_mac"]} if empty_base else {}),
+                    **({"procedureInheritance": procedure_inheritance} if procedure_inheritance else {}),
                     **({"merge": merge} if merge else {}),
                     **({"pageType": page_type} if is_page else {})}
         if is_page:
@@ -701,8 +775,15 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
         if is_page:
             _page(candidate, source_id)
             candidate = json.dumps(candidate, ensure_ascii=False) if wrapped else candidate
-        elif checkout and project_inheritance(candidate, None)["status"] != "INACTIVE":
-            raise ValueError("过程函数不能通过本地编辑更改继承关系")
+        elif checkout:
+            candidate_inheritance = project_inheritance(candidate, product_text)
+            if materialize_procedure:
+                if candidate_inheritance["status"] != "INACTIVE" or not candidate.strip():
+                    raise ValueError("展开后的项目实现必须包含正文并移除活动继承标记")
+            elif (candidate_inheritance["status"] != current_inheritance["status"]
+                  or candidate_inheritance.get("marker") != current_inheritance.get("marker")
+                  or candidate_inheritance["status"] not in {"ACTIVE", "INACTIVE"}):
+                raise ValueError("请保留继承标记，或从「查看继承源码」显式展开到项目源码")
         encoded = encode_source_exact(candidate, file_format)
         if len(encoded) > page_editor.MAX_PAGE_BYTES:
             raise ValueError("保存结果超过源码编辑器的 4 MB 上限")
@@ -716,6 +797,11 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
         if checkout:
             if _bytes(target) != disk_content:
                 raise ValueError("保存前源码发生变化，请重新核对")
+            if materialize_procedure:
+                from common.database_checkout import write
+
+                write(workspace, row, replace(procedure_baseline,
+                                              materialized_from=(_digest(procedure_baseline.content), product_hash)))
             atomic_bytes(target, encoded)
             if _bytes(target) != encoded:
                 raise ValueError("checkout 保存回读与候选不一致")

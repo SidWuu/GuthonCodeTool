@@ -7,6 +7,7 @@ const vm = require('node:vm');
 const runtime = require('../src/tool-runtime');
 const { workspaceRoot } = require('../src/workspace-root');
 const { windowToolHome, workspaceSetupCard, hasWorkspaceConfigFiles, prepareWorkspaceSetup } = require('../src/tool-workspace');
+const { databaseSyncProgress, openDiagnosticLog } = require('../src/output-logging');
 const source = fs.readFileSync(path.join(__dirname, '../src/extension.js'), 'utf8');
 const teamSource = 'ssh://git@example.test/team/guthon-team.git';
 
@@ -46,37 +47,95 @@ test('debug mode prompts only for the pyz and returns settings after preparation
   for (const dialog of dialogs) assert.equal(Object.values(dialog.filters)[0][0], 'pyz');
 });
 
-test('DATABASE source updates reveal live output and report each backend stage before completion', async ()=>{
+test('DATABASE source updates summarize phases and link to the original command output', async t => {
   const start=source.indexOf('async function runToolCommand(');
   const end=source.indexOf('function configuredToolFromSettings()',start);
-  const output=[],messages=[];
+  const output=[],logFiles=[],messages=[];
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus sync logs-'));
+  t.after(() => fs.rmSync(directory, {recursive:true, force:true}));
   let release, entered;
   const running=new Promise(resolve=>{entered=resolve;});
   const pending=new Promise(resolve=>{release=resolve;});
   const context={module:{exports:{}},toolQueue:Promise.resolve(),TOOL_COMMANDS:{setup:'setup'},
     TOOL_LABELS:{'sync-all':'更新 DATABASE 源码'},claimToolRun:()=>()=>{},
-    toolOutput:()=>({show:()=>output.push('shown'),append:value=>output.push(value),appendLine:value=>output.push(value)}),
-    operationTimer:()=>()=> 'elapsed',indexResultSummary:()=>undefined,
-    vscode:{ProgressLocation:{Notification:1},window:{showInformationMessage(){},
+    toolOutput:()=>({show:()=>output.push('shown'),appendLine:value=>output.push(value),
+        showResult:(title, lines)=>output.push(title, ...lines)}),
+    operationTimer:()=>()=> 'elapsed',indexResultSummary:()=>undefined,databaseSyncProgress,
+    vscode:{ProgressLocation:{Notification:1},window:{showInformationMessage(){},showErrorMessage(){},
       withProgress:(options,callback)=>{
         assert.equal(options.cancellable,false);assert.match(options.title,/DATABASE/);
         return callback({report:({message})=>messages.push(message)});
       }}},
   };
   vm.runInNewContext(source.slice(start,end)+'\nmodule.exports=runToolCommand;',context);
-  const client={request:async(_tool,_command,_args,_key,_payload,{onOutput})=>{
+  const tool = {mode:'source-development'};
+  const openLog = operation => {
+    const log = openDiagnosticLog(directory, operation, assert.fail);
+    logFiles.push(log.url);
+    return log;
+  };
+  const run = (client, diagnostic = openLog) => context.module.exports(client,diagnostic,'sync-all',[],false,'ws-db',null,undefined,tool);
+  const result=run({request:async(_tool,_command,_args,_key,_payload,{onOutput})=>{
     onOutput('[19:48:27.500] [DATA');onOutput('BASE] 主库连接成功\n');
     entered();
     await pending;
-    return {ok:true};
-  }};
-  const result=context.module.exports(client,'sync-all',[],false,'ws-db',null,undefined,{mode:'source-development'});
+    onOutput('[19:48:27.600] [DATABASE] 源码同步完成 · 候选 26 项，更新 3 项，清理 0 项\n'
+      + '[19:48:27.601] [DATABASE] [1/6] 拉取 PAGE 与过程函数 · 完成 · 耗时 0.6 秒\n'
+      + '表结构未导出 · TABLE_A · 数据源归属冲突\n'
+      + '[19:48:27.602] [DATABASE] 本地导出对象索引 · 1002 项 · 解析诊断 1 项\n'
+      + '[19:48:27.602] [DATABASE] view · sample.sql · 视图正文为空\n');
+    return {ok:true, stdout:'{"table_count":548,"exported_table_count":547,"exported_table_name":"TABLE_LIST"}\n'
+      + '{"exported_view_count":175}\n{"exported_system_script_count":33}\n{"exported_bill_type_count":247}\n'};
+  }});
   await running;
   assert.deepEqual(messages,['主库连接成功']);
   assert.equal(output[0],'shown');
-  assert(!output.some(value=>String(value).includes('GuthonCodeTool 完成')));
+  assert.doesNotMatch(output.join('\n'), /主库连接成功|源码更新完成/);
+  assert.ok(output[1].includes(`诊断文件 ${logFiles[0]}`));
+  assert.match(fs.readFileSync(new URL(logFiles[0]), 'utf8'), /主库连接成功/);
   release();
   assert.equal(await result,true);
+  const summary = output.join('\n');
+  assert.match(summary, /\[1\/6\] 拉取 PAGE 与过程函数 · 完成/);
+  assert.match(summary, /表结构未导出 · TABLE_A · 数据源归属冲突/);
+  assert.match(summary, /候选 26 项，更新 3 项，清理 0 项/);
+  assert.match(summary, /表结构 547\/548 张 · 视图 175 项 · 系统脚本 33 项 · 单据类型 247 项/);
+  assert.match(summary, /解析诊断 1 项/);
+  assert.match(summary, /view · sample\.sql · 视图正文为空/);
+  assert.match(summary, /总耗时 elapsed/);
+  assert.doesNotMatch(summary, /exported_table_name|TABLE_LIST/);
+  assert.match(fs.readFileSync(new URL(logFiles[0]), 'utf8'), /"exported_table_name":"TABLE_LIST"/);
+
+  output.length = 0;
+  const failure = await run({request:async(_tool,_command,_args,_key,_payload,{onOutput})=>{
+    onOutput('[19:51:00.000] [DATABASE] Fixture · [2/6] 导出表结构 · 开始\n上一步诊断\n'
+      + '[19:51:00.100] [DATABASE] [2/6] 导出表结构 · 完成 · 耗时 0.1 秒\n'
+      + '[19:51:00.101] [DATABASE] Fixture · [3/6] 导出视图 · 开始\n'
+      + '[19:51:00.102] [DATABASE] 读取视图定义\n'
+      + '导出视图失败，退出码 2\n[Errno 13] 无法写入视图导出目录\n'
+      + '[19:51:00.190] [DATABASE] [3/6] 导出视图 · 失败 · 耗时 0.1 秒\n底层诊断尾行');
+    throw Object.assign(new Error('导出视图失败，退出码 2'), {code:'DATABASE_SYNC_STEP_FAILED'});
+  }});
+  assert.equal(failure, false);
+  const failedOutput = output.join('\n');
+  assert.match(failedOutput, /\[DATABASE_SYNC_STEP_FAILED\] 导出视图失败，退出码 2 · \[3\/6\] 导出视图 · 失败/);
+  assert.match(failedOutput, /最后进度：读取视图定义/);
+  assert.match(failedOutput, /后端信息：\[Errno 13\] 无法写入视图导出目录/);
+  assert.match(failedOutput, /后端信息：底层诊断尾行/);
+  assert.doesNotMatch(failedOutput, /上一步诊断|后端信息：导出视图失败，退出码 2/);
+  assert.notEqual(logFiles[0], logFiles[1]);
+  assert.match(fs.readFileSync(new URL(logFiles[1]), 'utf8'), /底层诊断尾行\n/);
+
+  output.length = 0;
+  const blockedDirectory = path.join(directory, 'not-a-directory');
+  fs.writeFileSync(blockedDirectory, '');
+  const failures = [];
+  const fallback = await run({request:async () => ({ok:true, stdout:'{"exported_view_count":175}'})},
+      operation => openDiagnosticLog(blockedDirectory, operation, error => failures.push(error)));
+  assert.equal(fallback, true);
+  assert.equal(failures.length, 1);
+  assert.match(output.join('\n'), /DATABASE 源码更新完成[\s\S]*视图 175 项/);
+  assert.doesNotMatch(output.join('\n'), /诊断文件 file:|exported_view_count/);
 });
 
 test('setup timeouts read back the exact data directory without replaying setup', async t => {
@@ -113,7 +172,7 @@ test('setup timeouts read back the exact data directory without replaying setup'
         if (status instanceof Error) throw status;
         return status;
       } };
-      assert.equal(await context.module.exports(client, 'setup', [], true, '', null, undefined, tool), false);
+      assert.equal(await context.module.exports(client, assert.fail, 'setup', [], true, '', null, undefined, tool), false);
       assert.deepEqual(requests, ['setup', 'configuration-info']);
       assert.match(output.join('\n'), /创建本地 Git 仓库/);
       assert.match(output.find(line => line.includes('初始化超时后回读')), expected);

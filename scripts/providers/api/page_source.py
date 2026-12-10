@@ -416,7 +416,7 @@ def recover_upload_file(store, client, source, result, operation):
     return accepted, submitted, proof
 
 
-def finish_upload(store, client, current, result, operation, snapshot=None):
+def finish_upload(store, client, current, result, operation, snapshot=None, *, expected_source_hash=None):
     """Send at most one native JSON save, then independently read the editor model."""
     from .content import validate_candidate
     from .editor_state import assert_writable
@@ -444,6 +444,8 @@ def finish_upload(store, client, current, result, operation, snapshot=None):
             store.publish([accepted], uploaded_content={path: current["content"]})
             result["stage"] = "ALREADY_REMOTE"
             return
+        if expected_source_hash is not None and current["sourceHash"] != expected_source_hash:
+            raise ApiError("API_SOURCE_STALE", "合并后的 PAGE 源码已变化，请重新审阅合并结果")
         result.update(stage="REMOTE_REQUEST_PREPARED", pageProtocol="native-json", beforeHash=current["baseHash"],
                       submittedHash=current["sourceHash"], submittedModelHash=fingerprint(candidate), nativeBeforeVersion=snapshot.version)
         folder = store.directory / "operations" / operation["operationId"]

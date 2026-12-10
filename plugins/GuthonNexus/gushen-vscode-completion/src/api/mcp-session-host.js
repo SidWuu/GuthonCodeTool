@@ -3,7 +3,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const { workspaceRoot } = require('../workspace-root');
 const crypto=require('node:crypto');
-const ACTIONS=new Set(['systems','data-sources','system-menu','create-function','sync-database','platform-request','module-parameter-load','module-upload','prepare-page-edit']);
+const ACTIONS=new Set(['systems','data-sources','system-menu','create-function','sync-database','platform-request','module-parameter-load','module-upload','prepare-page-edit','upload-reviewed','verify-upload']);
 const descriptorName=key=>'session-'+crypto.createHash('sha256').update(key).digest('hex')+'.json';
 
 class McpSessionHost {
@@ -45,6 +45,15 @@ class McpSessionHost {
       for await(const chunk of request) {size+=chunk.length;if(size>1048576)throw new Error('MCP 请求过大');chunks.push(chunk);}
       const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));
       if(!this.keys.has(body.workspaceKey) || !ACTIONS.has(body.action) || !body.input || typeof body.input!=='object' || Array.isArray(body.input))throw new Error('MCP 项目、动作或参数无效');
+      if (body.action === 'upload-reviewed') {
+          const { paths, expectedHashes, operationId, confirm } = body.input;
+          if (confirm !== true || typeof operationId !== 'string' || !/^[0-9a-f]{32}$/.test(operationId)
+              || !Array.isArray(paths) || !paths.length || !expectedHashes || typeof expectedHashes !== 'object'
+              || Array.isArray(expectedHashes)
+              || paths.some(p => typeof p !== 'string' || !Object.hasOwn(expectedHashes, p))) {
+              throw Object.assign(new Error('上传需要已确认的精确路径、逐项哈希和原操作编号'), { code: 'API_INPUT_INVALID' });
+          }
+      }
       const result=await this.run(body.workspaceKey,body.action,body.input);
       send(200,{result});
     } catch(error) {send(400,{error:{code:error.code || 'API_MCP_SESSION_FAILED',message:error.message}});}

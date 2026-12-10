@@ -4,6 +4,7 @@ const https = require('node:https');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { readArchive, extractArchive } = require('./update-archive');
 
 const UPDATE_SOURCES = {
   github: {
@@ -16,6 +17,8 @@ const UPDATE_SOURCES = {
   },
 };
 const LEGACY_MACOS_ASSET = 'GuthonCodeTool-macos-arm64.zip';
+const WINDOWS_ARCHIVE = 'GuthonCodeTool-windows-x64.zip';
+const WINDOWS_BUNDLE_ROOT = 'GuthonCodeTool/';
 const CHECKSUM_ASSET = 'GuthonCodeTool-checksums.txt';
 const STATE_FILE = 'tool-update-state.json';
 const versionCache = new Map();
@@ -40,7 +43,9 @@ function compareVersions(left, right) {
 }
 
 function assetNameFor(platform = process.platform, arch = process.arch, release) {
-  if (platform === 'win32' && arch === 'x64') return 'GuthonCodeTool-windows-x64.exe';
+  if (platform === 'win32' && arch === 'x64') {
+    return release?.assets?.some(item => item.name === WINDOWS_ARCHIVE) ? WINDOWS_ARCHIVE : 'GuthonCodeTool-windows-x64.exe';
+  }
   if (platform === 'darwin' && arch === 'arm64') {
     const assets = release?.assets || [];
     if (!assets.some(item => item.name === 'GuthonCodeTool')
@@ -283,6 +288,7 @@ async function installRelease({
   normalizeVersion(release.version);
   const assetName = assetNameFor(platform, arch, release);
   const isLegacyMacArchive = assetName === LEGACY_MACOS_ASSET;
+  const isWindowsArchive = assetName === WINDOWS_ARCHIVE;
   const asset = releaseAsset(release, assetName);
   const checksumAsset = releaseAsset(release, CHECKSUM_ASSET);
   onProgress(`读取 ${release.sourceLabel} 校验信息`);
@@ -297,7 +303,7 @@ async function installRelease({
   if(Object.keys(trust.keys).length && signedAsset) {
     updateUrl(signedAsset.url);
     signatureEvidence = verifySignature(release.version, checksumBytes, JSON.parse((await requester(signedAsset.url)).toString('utf8')), trust);
-  } else if(trust.requireSignature) {
+  } else if(trust.requireSignature || isWindowsArchive) {
     throw new Error('发行包缺少必需的独立签名；禁止下载执行');
   } else {
     onProgress('尚未启用独立签名校验；仅使用 HTTPS 与同源摘要，不能抵抗发行账户被接管');
@@ -318,7 +324,7 @@ async function installRelease({
     finalDir,
     platform === 'darwin' ? 'GuthonCodeTool' : 'GuthonCodeTool.exe'
   );
-  if (!isLegacyMacArchive && fs.existsSync(installedExecutable)) {
+  if (!isLegacyMacArchive && !isWindowsArchive && fs.existsSync(installedExecutable)) {
     onProgress('验证已下载版本');
     try {
       if (await sha256Stream(installedExecutable) !== expectedHash) throw new Error('已安装文件 SHA-256 不匹配');
@@ -334,7 +340,7 @@ async function installRelease({
   }
   let recoveryPath = '';
 
-  fs.mkdirSync(stagingDir, { recursive: true });
+  fs.mkdirSync(runtimeRoot, { recursive: true });
   try {
     onProgress(`下载 ${assetName}`);
     const downloadedSize = await downloader(asset.url, archivePath);
@@ -346,7 +352,19 @@ async function installRelease({
     if (actualHash !== expectedHash) throw new Error(`SHA-256 校验失败：${assetName}`);
 
     const executablePath = path.join(stagingDir, path.basename(installedExecutable));
-    if (isLegacyMacArchive) {
+    if (isWindowsArchive) {
+      onProgress('解压并校验 Windows 应用目录');
+      const entries = readArchive(archivePath);
+      const launcher = `${WINDOWS_BUNDLE_ROOT}${path.basename(executablePath)}`;
+      const dependencies = `${WINDOWS_BUNDLE_ROOT}_internal/`;
+      if (entries.get(launcher)?.directory !== false
+          || ![...entries].some(([name, entry]) => name.startsWith(dependencies) && !entry.directory)
+          || [...entries.keys()].some(name => name !== WINDOWS_BUNDLE_ROOT && name !== launcher && !name.startsWith(dependencies))) {
+        throw new Error('Windows 应用压缩包缺少 EXE 或 _internal，或含有额外的顶层文件');
+      }
+      extractArchive(entries, stagingDir, WINDOWS_BUNDLE_ROOT);
+    } else if (isLegacyMacArchive) {
+      fs.mkdirSync(stagingDir);
       onProgress('解压旧版 macOS 应用');
       await processRunner('/usr/bin/ditto', ['-x', '-k', archivePath, stagingDir]);
       if (!fs.existsSync(executablePath)) {
@@ -356,13 +374,13 @@ async function installRelease({
         fs.rmdirSync(path.join(stagingDir, 'dist'));
       }
     } else {
+      fs.mkdirSync(stagingDir);
       fs.copyFileSync(archivePath, executablePath);
     }
     if (platform === 'darwin') fs.chmodSync(executablePath, 0o755);
 
     onProgress('核对版本并运行新版本自检');
     await verifyExecutable(executablePath, release.version, processRunner);
-    fs.mkdirSync(runtimeRoot, { recursive: true });
     if (fs.existsSync(finalDir)) {
       recoveryPath = path.join(runtimeRoot, `.${release.version}-${unique}.recovery`);
       fs.renameSync(finalDir, recoveryPath);
@@ -408,6 +426,28 @@ function writeUpdateState(storageRoot, state) {
   fs.writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
   try { fs.renameSync(temporary, target); }
   finally { fs.rmSync(temporary, { force: true }); }
+}
+
+async function switchPackagedTool(storageRoot, state, selectToolPath) {
+  const previous = readUpdateState(storageRoot);
+  writeUpdateState(storageRoot, state);
+  try { await selectToolPath(state.activePath); }
+  catch (error) { writeUpdateState(storageRoot, previous); throw error; }
+}
+
+// The caller holds the update lock through runtime and UI refresh.
+async function rollbackPackagedTool({ storageRoot, extensionPath, state, currentPath, stopTool, selectToolPath }) {
+  if (JSON.stringify(readUpdateState(storageRoot)) !== JSON.stringify(state)) {
+    throw new Error('确认期间更新状态已变化，请重新发起回退');
+  }
+  await verifyExecutable(state.previousPath, state.previousVersion);
+  await stopTool();
+  const currentVersion = await detectCurrentVersion(extensionPath, storageRoot, currentPath);
+  await switchPackagedTool(storageRoot, {
+    activeVersion: state.previousVersion, activePath: state.previousPath,
+    previousVersion: currentVersion, previousPath: currentPath,
+    source: state.source, updatedAt: new Date().toISOString(),
+  }, selectToolPath);
 }
 
 function versionCachePath(storageRoot, resolvedPath) {
@@ -471,6 +511,8 @@ module.exports = {
   parseChecksums,
   readBundledVersion,
   readUpdateState,
+  rollbackPackagedTool,
+  switchPackagedTool,
   releaseAsset,
   sha256,
   writeUpdateState,

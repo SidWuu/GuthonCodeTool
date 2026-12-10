@@ -15,6 +15,7 @@ from common.workspace_identity import WORKSPACE_KEY_PATTERN
 from . import documents, index
 from .client import ApiError
 from .local_mutation import invocation_attempt
+from .sync import SOURCE_HASH_PATTERN, UPLOAD_OPERATION_ID_PATTERN
 
 PROTOCOL_VERSION = "2025-11-25"
 SUPPORTED_PROTOCOL_VERSIONS = {"2025-03-26", "2025-06-18", PROTOCOL_VERSION}
@@ -23,6 +24,7 @@ MAX_RESULT_CHARS = 131_072
 MAX_PENDING_TOOL_REQUESTS = 64
 S = {"type": "string", "maxLength": 4096}
 PATH = {"type": "string", "minLength": 1, "maxLength": 4096}
+UPLOAD_OPERATION_ID = {"type": "string", "pattern": UPLOAD_OPERATION_ID_PATTERN, "minLength": 32, "maxLength": 32}
 LIMIT = {"type": "integer", "minimum": 1, "maximum": 100}
 OFFSET = {"type": "integer", "minimum": 0}
 CHARS = {"type": "integer", "minimum": 1, "maximum": 50000}
@@ -254,6 +256,29 @@ TOOLS = [
 ]
 TOOLS.append(_tool("load_module_parameter", "按清单身份读取一个模块参数详情到本地缓存；不修改平台，随后用 read_source 分页读取返回路径的完整正文。",
                    {**W, "systemId": PATH, "configId": PATH}, ["workspaceKey", "systemId", "configId"], open_world=True))
+SOURCE_UPLOAD_TOOLS = [
+    _tool(
+        "upload_sources",
+        "使用已登录的 Nexus 会话上传本批已审阅普通 API 源码。先核对目标及差异并取得用户授权；在调用前记录操作编号。中断时按原编号查回执和回读。",
+        {
+            **W, "operationId": UPLOAD_OPERATION_ID,
+            "paths": {"type": "array", "minItems": 1, "maxItems": 200, "items": PATH},
+            "expectedHashes": {"type": "object", "additionalProperties": {
+                "type": "string", "minLength": 64, "maxLength": 64, "pattern": SOURCE_HASH_PATTERN,
+            }},
+            "confirm": {"type": "boolean", "enum": [True]}, "remark": S,
+        },
+        ["workspaceKey", "operationId", "paths", "expectedHashes", "confirm"],
+        write=True, open_world=True,
+    ),
+    _tool(
+        "verify_source_upload",
+        "通过 Nexus 会话回读原普通 API 源码上传操作并核验结果。平台只读回查，可推进本地基线及回执。",
+        {**W, "operationId": UPLOAD_OPERATION_ID},
+        ["workspaceKey", "operationId"],
+        write=True, open_world=True,
+    ),
+]
 WRITE_TOOLS = [
     _tool("preview_module_parameter_upload", "读取平台并生成绑定内容与签出状态的模块参数上传预览，不修改平台。", {**W,"paths":{"type":"array","items":PATH,"minItems":1,"maxItems":50}}, ["workspaceKey","paths"], write=True),
     _tool("upload_module_parameters", "确认准确的模块参数上传预览；普通签出、保存并回读，不强制、不自动签入。", {**W,"planId":S,"planHash":S,"confirm":{"type":"boolean"}}, ["workspaceKey","planId","planHash","confirm"], write=True,open_world=True),
@@ -533,11 +558,13 @@ def _batch_receipt(record, limit=10, offset=0):
 
 
 class ApiMcpServer:
-    def __init__(self, home, version, *, enable_writes=True):
+    def __init__(self, home, version, *, enable_writes=True, enable_source_upload=False):
         self.home = Path(home).expanduser().resolve()
         self.version = version
         self.enable_writes = enable_writes
         self.tools = TOOLS + (WRITE_TOOLS if enable_writes else [])
+        if enable_writes and enable_source_upload:
+            self.tools += SOURCE_UPLOAD_TOOLS
         self.initialized = False
         self.ready = False
         self.protocol_version = PROTOCOL_VERSION
@@ -617,6 +644,12 @@ class ApiMcpServer:
             if name in {"preview_module_parameter_upload","upload_module_parameters","verify_module_parameter_upload"}:
                 action={"preview_module_parameter_upload":"preview","upload_module_parameters":"upload","verify_module_parameter_upload":"verify"}[name]
                 return self._online(workspace,"module-upload",{key:value for key,value in {**args,"action":action}.items() if key!="workspaceKey"})
+            if name in {"upload_sources", "verify_source_upload"}:
+                from . import session_proxy
+
+                payload = {key: value for key, value in args.items() if key != "workspaceKey"}
+                action = "upload-reviewed" if name == "upload_sources" else "verify-upload"
+                return session_proxy.execute_source_upload(workspace, action, payload)
             if name == "load_module_parameter":
                 return self._online(workspace, "module-parameter-load", {"systemId": args["systemId"], "configId": args["configId"]})
             if name == "read_platform_reference":
@@ -958,6 +991,8 @@ class ApiMcpServer:
                 operation_ok = body.get("stage") in {"VERIFIED", "ROLLED_BACK"}
             elif tool["name"] in {"apply_page_lifecycle", "resume_page_lifecycle_operation"}:
                 operation_ok = body.get("state") == "SUCCEEDED"
+            elif tool["name"] in {"upload_sources", "verify_source_upload"}:
+                operation_ok = body.get("complete") is True
             elif tool["name"] == "resume_document_operation":
                 operation_ok = body.get("phase") == "VERIFIED"
             envelope = {

@@ -19,6 +19,13 @@ class Baseline:
     content: bytes
     ancestor: bytes | None = None
     publication_id: str = ""
+    procedure_product: bytes | None = None
+    materialized_from: tuple[str, str] | None = None
+
+
+def procedure_product_hash(product: bytes) -> str:
+    """Keep the product hash stable across native and source database line endings."""
+    return hashlib.sha256(product.replace(b"\r\n", b"\n").replace(b"\r", b"\n")).hexdigest()
 
 
 def baseline_root(workspace):
@@ -41,10 +48,14 @@ def read(workspace, row):
     except FileNotFoundError:
         return None
     header, _, content = payload.partition(b"\n")
-    version, size, has_ancestor, publication_id = json.loads(header)
-    if size < 0 or size > len(content):
+    version, size, has_ancestor, publication_id, *procedure = json.loads(header)
+    product_size, materialized = procedure or (None, None)
+    source_size = len(content) if product_size is None else len(content) - product_size
+    if not 0 <= size <= source_size <= len(content):
         raise ValueError("DATABASE 基线正文无效")
-    return Baseline(version, content[:size], content[size:] if has_ancestor else None, publication_id)
+    return Baseline(version, content[:size], content[size:source_size] if has_ancestor else None, publication_id,
+                    content[source_size:] if product_size is not None else None,
+                    tuple(materialized) if materialized else None)
 
 
 def write(workspace, row, baseline):
@@ -53,7 +64,10 @@ def write(workspace, row, baseline):
     path = _path(workspace, row)
     content = baseline.content
     header = [baseline.version, len(content), baseline.ancestor is not None, baseline.publication_id]
-    payload = json.dumps(header).encode() + b"\n" + content + (baseline.ancestor or b"")
+    product = baseline.procedure_product
+    if product is not None or baseline.materialized_from is not None:
+        header.extend((len(product) if product is not None else None, baseline.materialized_from))
+    payload = json.dumps(header).encode() + b"\n" + content + (baseline.ancestor or b"") + (product or b"")
     prepare_path(path, regular_file=True)
     atomic_bytes(path, zlib.compress(payload))
     record_checkout_versions([path])
@@ -66,8 +80,8 @@ def require(workspace, row):
     return baseline
 
 
-def procedure_is_writable(workspace, row, path, baseline):
-    """Verify the original inheritance state even when checkout shows expanded code."""
+def procedure_is_writable(workspace, row, path, baseline, *, allow_inherited=False):
+    """Verify the registered project source, including product provenance for controlled edits."""
     from common.legacy_source_read import _source_metadata
 
     metadata = _source_metadata(path)
@@ -75,7 +89,9 @@ def procedure_is_writable(workspace, row, path, baseline):
         metadata.get("workspaceKey") == workspace["workspaceKey"]
         and all(metadata.get(field) == row[field] for field in ("source_table", "source_id", "fun_id", "change_key"))
         and metadata.get("source_content_hash") == hashlib.sha256(baseline).hexdigest()
-        and metadata.get("source_inheritance") == "INACTIVE"
+        and (metadata.get("source_inheritance") == "INACTIVE"
+             or allow_inherited and metadata.get("source_inheritance") == "ACTIVE"
+             and require(workspace, row).procedure_product is not None)
     )
 
 
@@ -116,11 +132,13 @@ def merge(row, base, local, incoming):
     return encode_source_exact(merged, file_format)
 
 
-def reconcile(workspace, row, previous, local, incoming, publication_id="", reviewed=None, submitted=None):
+def reconcile(workspace, row, previous, local, incoming, publication_id="", reviewed=None, submitted=None,
+              *, procedure_product=None, migrating_expanded_source=False):
     """Record actual upstream bytes and preserve only outstanding local changes."""
     baseline = read(workspace, row)
     version = row.get("version_mac") or ""
     ancestor = None
+    materialized_from = baseline.materialized_from if baseline is not None else None
     if local is None:
         if baseline is not None and baseline.content and previous is not None:
             raise ValueError("已登记的 DATABASE 源码文件缺失，请先恢复该文件")
@@ -137,12 +155,22 @@ def reconcile(workspace, row, previous, local, incoming, publication_id="", revi
         ancestor = reviewed if after_review is None else submitted
         if working is None and after_review is not None:
             local = after_review
+        materialized_from = None
+    elif migrating_expanded_source and not same_workcopy_source(row, baseline.content, local):
+        # Edits against the old expanded view need to be applied to project source explicitly.
+        ancestor = baseline.ancestor if baseline.ancestor is not None else baseline.content
+        working = None
+    elif (procedure_product is not None and baseline.ancestor is not None and baseline.content == incoming
+          and not same_workcopy_source(row, local, incoming)):
+        ancestor = baseline.ancestor
+        working = None
     else:
         ancestor = baseline.ancestor if baseline.ancestor is not None else baseline.content
         working = merge(row, ancestor, local, incoming)
         if baseline.content == incoming and baseline.version == version:
             publication_id = baseline.publication_id
-    write(workspace, row, Baseline(version, incoming, ancestor if working is None else None, publication_id))
+    write(workspace, row, Baseline(version, incoming, ancestor if working is None else None, publication_id,
+                                  procedure_product, materialized_from))
     return local if working is None else working
 
 
