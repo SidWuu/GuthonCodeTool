@@ -9,6 +9,7 @@ from common.runtime_paths import tool_home, workspace_root
 
 
 SOURCE_UPLOAD_ACTIONS = ("upload-reviewed", "verify-upload")
+NEXUS_ACTIONS = ("session", *SOURCE_UPLOAD_ACTIONS)
 _UPLOAD_TIMEOUTS = {
     action: metadata["timeoutMs"] / 1000
     for action, metadata in json.loads(files("common").joinpath("command_metadata.json").read_text(encoding="utf-8"))["apiActions"].items()
@@ -16,15 +17,19 @@ _UPLOAD_TIMEOUTS = {
 }
 
 
-def execute_source_upload(workspace, action, payload):
-    """Share the reviewed upload and recovery route between CLI and MCP."""
-    from .sync import existing_reviewed_upload
-
+def execute_nexus_action(workspace, action, payload):
+    """Share session verification, reviewed upload and recovery between CLI and MCP."""
     if workspace.get("sourceMode", "api") != "api":
-        raise ApiError("API_SOURCE_MODE_REQUIRED", "Nexus 会话上传需要 API 工作区")
+        raise ApiError("API_SOURCE_MODE_REQUIRED", "Nexus 会话委派需要 API 工作区")
+    if action not in NEXUS_ACTIONS:
+        raise ApiError("API_INPUT_INVALID", "不支持通过此入口委派该动作")
     if not isinstance(payload, dict):
         raise ApiError("API_INPUT_INVALID", "输入必须是 JSON 对象")
+    if action == "session" and payload:
+        raise ApiError("API_INPUT_INVALID", "核验 Nexus 登录状态无需输入参数")
     if action == "upload-reviewed":
+        from .sync import existing_reviewed_upload
+
         existing = existing_reviewed_upload(workspace, payload)
         if existing is not None:
             return existing
@@ -41,7 +46,10 @@ def execute(home, workspace_key, action, payload):
     try:
         descriptor = json.loads(path.read_text(encoding='utf-8'))
     except FileNotFoundError as error:
-        raise ApiError('API_MCP_SESSION_REQUIRED', '请使用同一本地数据目录打开对应项目的 Nexus 窗口并登录') from error
+        raise ApiError(
+            "API_MCP_SESSION_REQUIRED",
+            "找不到项目的 Nexus 会话登记，请核对本地数据目录和项目，并在对应 Nexus 窗口刷新项目状态",
+        ) from error
     except (ValueError, OSError) as error:
         raise ApiError('API_MCP_SESSION_INVALID', 'Nexus 会话登记无法读取，请刷新对应 Nexus 项目') from error
     url = urlsplit(descriptor.get('url', ''))
@@ -50,6 +58,17 @@ def execute(home, workspace_key, action, payload):
             or url.path != '/mcp-api' or url.username or url.password or url.query or url.fragment
             or not isinstance(descriptor.get('token'), str) or len(descriptor['token']) != 64):
         raise ApiError('API_MCP_SESSION_INVALID', 'Nexus 会话身份或地址无效，请刷新对应 Nexus 项目')
+    advertised_actions = descriptor.get('actions')
+    if advertised_actions is not None:
+        if not isinstance(advertised_actions, list) or any(not isinstance(item, str) for item in advertised_actions):
+            raise ApiError('API_MCP_SESSION_INVALID', 'Nexus 会话能力声明无效，请刷新对应 Nexus 项目')
+        if action not in advertised_actions:
+            owner_pid = descriptor.get('pid')
+            pid_hint = f'（PID {owner_pid}）' if isinstance(owner_pid, int) else ''
+            raise ApiError(
+                'API_MCP_SESSION_FAILED',
+                f'当前登记的 Nexus 会话{pid_hint}不支持动作 {action}，请升级该窗口的 Nexus 扩展或在已更新的 Nexus 窗口刷新项目状态',
+            )
     connection = http.client.HTTPConnection('127.0.0.1', url.port, timeout=_UPLOAD_TIMEOUTS.get(action, 120))
     try:
         connection.request('POST', '/mcp-api', json.dumps({'workspaceKey': workspace_key, 'action': action, 'input': payload}),
@@ -60,11 +79,21 @@ def execute(home, workspace_key, action, payload):
             raise ApiError('API_MCP_RESULT_TOO_LARGE', '在线结果过大，请缩小范围；请求未重放')
         result = json.loads(raw)
         if 'error' in result:
-            raise ApiError(result['error'].get('code', 'API_MCP_SESSION_FAILED'), result['error'].get('message', 'MCP 在线操作失败'))
+            code = result['error'].get('code', 'API_MCP_SESSION_FAILED')
+            message = result['error'].get('message', 'MCP 在线操作失败')
+            if code == 'API_MCP_SESSION_FAILED' and message == 'MCP 项目、动作或参数无效' and action in NEXUS_ACTIONS:
+                owner_pid = descriptor.get('pid')
+                pid_hint = f'（PID {owner_pid}）' if isinstance(owner_pid, int) else ''
+                message = f'{message}；当前会话由其他或旧版 Nexus 窗口{pid_hint}登记，可能不支持 {action}，请升级该 IDE 的 Nexus 扩展或在新版 Nexus 窗口刷新项目状态'
+            raise ApiError(code, message)
         if response.status != 200 or 'result' not in result:
             raise ApiError('API_MCP_SESSION_INVALID', 'MCP 在线操作未返回有效回执，请核对原操作')
         return result['result']
     except (OSError, http.client.HTTPException, ValueError) as error:
+        if action == "session":
+            raise ApiError(
+                "API_MCP_SESSION_DISCONNECTED", "Nexus 会话连接中断，请确认对应窗口仍打开并刷新项目状态",
+            ) from error
         raise ApiError('API_MCP_SESSION_DISCONNECTED', 'Nexus 会话连接中断；在线操作结果可能未知，请核对原操作，不直接重试') from error
     finally:
         connection.close()

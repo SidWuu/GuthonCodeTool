@@ -40,6 +40,33 @@ test('session descriptor is private and old windows cannot delete a replacement 
   await b.sync(home,['projects.B']);assert.equal(fs.existsSync(file),false);
 });
 
+test('closing or switching the latest owner restores only projects still open in another window', async t => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'guthon-session-return-'));
+    const a = new McpSessionHost({ run: async key => ({ owner: 'A', key }) });
+    const b = new McpSessionHost({ run: async key => ({ owner: 'B', key }) });
+    const key = 'projects.A';
+    const file = path.join(home, 'var', 'nexus', 'mcp', descriptorName(key));
+    t.after(async () => {
+        await b.close();
+        await a.close();
+        fs.rmSync(home, { recursive: true, force: true });
+    });
+    await a.sync(home, [key]);
+    for (const leave of [() => b.sync(home, []), () => b.close()]) {
+        await b.sync(home, [key, 'projects.B']);
+        assert.deepEqual(await query(home, key), { owner: 'B', key });
+        await leave();
+        const deadline = Date.now() + 3000;
+        while (!fs.existsSync(file) && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        assert.deepEqual(await query(home, key), { owner: 'A', key });
+        assert.equal((await query(home, 'projects.B')).error, 'API_MCP_SESSION_REQUIRED');
+    }
+    await a.close();
+    assert.equal(fs.existsSync(file), false);
+});
+
 test('generated stdio finds the exact workspace mode without an online session',async t=>{
   const {execFile}=require('node:child_process'),{promisify}=require('node:util');
   const {configurationText,probeMcp}=require('../src/api/mcp-configuration');
@@ -121,7 +148,7 @@ print(json.dumps(fixtures))
     };
     const checked=await generateConfiguration({vscode,getTool:async()=>tool,workspaceKey:workspace.workspaceKey,
       selectWorkspace:async key=>{assert.equal(key,workspace.workspaceKey);return workspace;}});
-    assert.equal(checked.workspaceTools,60);
+    assert.equal(checked.workspaceTools,61);
     assert.equal(checked.platformTools,true);
     const written=fs.readFileSync(path.join(opened,client.file),'utf8');
     assert.equal(written,preview);
@@ -192,6 +219,83 @@ test('the Nexus session forwards exact PAGE edit preparation without exposing ge
   assert.deepEqual(calls,[{key,action:'prepare-page-edit',input}]);
 });
 
+test('CLI and read-only MCP verify the live Nexus session for the selected API project', async t => {
+    const { execFile } = require('node:child_process');
+    const { promisify } = require('node:util');
+    const { activateApi } = require('../src/api/activate');
+    const { ToolProcessClient } = require('../src/tool-process-client');
+    const root = path.resolve(__dirname, '../../../..');
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'guthon-nexus-status-'));
+    const key = 'projects.fixture';
+    const python = path.join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+    const entry = path.join(root, 'scripts/guthon_tool.py');
+    const env = { ...process.env, PYTHONDONTWRITEBYTECODE: '1' };
+    const run = promisify(execFile);
+    const cli = async (args, input) => {
+        const child = run(python, [entry, '--home', home, '--json', ...args], { env });
+        child.child.stdin.end(input === undefined ? undefined : JSON.stringify(input));
+        const { stdout } = await child.catch(error => {
+            if (!error.stdout) throw error;
+            return error;
+        });
+        return JSON.parse(stdout);
+    };
+    const session = ['--workspace', key, 'api', 'session'];
+    const check = async () => {
+        const messages = [
+            { id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
+            { method: 'notifications/initialized' },
+            { id: 2, method: 'tools/call', params: {
+                name: 'api_get_nexus_session', arguments: { workspaceKey: key },
+            } },
+        ];
+        const child = run(python, [entry, 'mcp', '--home', home, '--', '--stdio', '--provider', 'auto', '--read-only'], { env });
+        child.child.stdin.end(messages.map(message => JSON.stringify({ jsonrpc: '2.0', ...message })).join('\n') + '\n');
+        const { stdout } = await child;
+        return stdout.trim().split('\n').map(JSON.parse).find(reply => reply.id === 2).result.structuredContent;
+    };
+    let status = { authenticated: true, session: { userName: 'Fixture', mainVersion: '2.0.0' } };
+    t.mock.method(ToolProcessClient.prototype, 'request', async (_tool, command, args, workspaceKey, input) => {
+        assert.equal(command, 'api');
+        assert.deepEqual(args, ['session']);
+        assert.equal(workspaceKey, key);
+        assert.equal(input, undefined);
+        return { ok: true, ...status };
+    });
+    const api = activateApi({
+        vscode: { workspace: { textDocuments: [] }, commands: { registerCommand: () => ({ dispose() {} }) }, window: {} },
+        context: { subscriptions: [] }, getTool: async () => ({ toolPath: python, toolEntry: entry, toolHome: home }),
+        loginStore: { canRestore: false },
+    });
+    t.after(async () => { await api.dispose(); fs.rmSync(home, { recursive: true, force: true }); });
+    assert.equal((await cli(['setup', '--no-team-sync'])).ok, true);
+    assert.equal((await cli(['workspace-create'], { id: key, name: 'Fixture' })).ok, true);
+    assert.equal((await cli(['--workspace', key, 'api', 'configure', '--stdin'], {
+        serverUrl: 'https://fixture.invalid', systemIds: ['fixture'],
+    })).ok, true);
+
+    const independent = await cli(session);
+    assert.equal(independent.authenticated, false);
+    assert.equal(independent.sessionScope, 'process');
+    assert.match(independent.hint, /api session --nexus-session/);
+    assert.equal((await check()).error.code, 'API_MCP_SESSION_REQUIRED');
+
+    await api.syncWorkspaces([key], '');
+    const delegated = await cli([...session, '--nexus-session']);
+    assert.equal(delegated.sessionScope, 'nexus');
+    assert.equal(delegated.authenticated, true);
+    assert.deepEqual((await check()).data, { authenticated: true });
+    assert.equal((await query(home, key, 'session', { localOnly: true })).error, 'API_INPUT_INVALID');
+    assert.equal((await query(home, 'projects.other', 'session')).error, 'API_MCP_SESSION_REQUIRED');
+
+    status = { authenticated: false, session: null };
+    assert.deepEqual((await check()).data, { authenticated: false });
+    status = { ...status, error: { code: 'API_CONNECTION_FAILED', message: 'Fixture platform unavailable' } };
+    const failed = await check();
+    assert.equal(failed.error.code, 'API_CONNECTION_FAILED');
+    assert.equal(failed.data, undefined);
+});
+
 test('the Nexus session accepts exact reviewed uploads and original receipt checks', async t => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'guthon-reviewed-upload-'));
     const calls = [];
@@ -250,4 +354,35 @@ test('the Nexus session accepts exact reviewed uploads and original receipt chec
         { key, action: 'upload-reviewed', input },
         { key, action: 'verify-upload', input: { operationId: input.operationId } },
     ]);
+});
+
+test('refreshing a newer Nexus host reclaims a session descriptor overwritten by an older host without allowing capability downgrade', async t => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'guthon-session-reclaim-'));
+    const newer = new McpSessionHost({ run: async (_key, action) => ({ owner: 'newer', action }) });
+    const older = new McpSessionHost({
+        run: async (_key, action) => ({ owner: 'older', action }),
+        actions: ['systems', 'data-sources', 'prepare-page-edit'],
+    });
+    t.after(async () => { await newer.close(); await older.close(); fs.rmSync(home, { recursive: true, force: true }); });
+    const key = 'projects.A';
+    const file = path.join(home, 'var', 'nexus', 'mcp', descriptorName(key));
+    await newer.sync(home, [key]);
+    const initial = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.ok(initial.actions.includes('upload-reviewed'));
+    assert.ok(initial.actions.includes('verify-upload'));
+    // Simulate a legacy external IDE process (without actions field) clobbering the descriptor on disk.
+    await older.sync(home, [key]);
+    const legacyDescriptor = JSON.parse(fs.readFileSync(file, 'utf8'));
+    delete legacyDescriptor.actions;
+    fs.writeFileSync(file, JSON.stringify(legacyDescriptor));
+    assert.equal((await query(home, key, 'verify-upload', { operationId: 'a'.repeat(32) })).error, 'API_MCP_SESSION_FAILED');
+    // Re-syncing the already-registered newer host must reclaim the descriptor on disk.
+    await newer.sync(home, [key]);
+    assert.deepEqual(await query(home, key, 'verify-upload', { operationId: 'a'.repeat(32) }), { owner: 'newer', action: 'verify-upload' });
+    // An older host from another live PID must not downgrade a strictly broader live registration.
+    const liveNewer = JSON.parse(fs.readFileSync(file, 'utf8'));
+    liveNewer.pid = process.ppid;
+    fs.writeFileSync(file, JSON.stringify(liveNewer));
+    await older.sync(home, [key]);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).token, newer.token);
 });

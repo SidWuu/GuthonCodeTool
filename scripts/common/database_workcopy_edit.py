@@ -159,7 +159,7 @@ def _create_page_workcopy(conn, workspace, config, row, source, target, expected
         return {**result, **identity, "matchesAfter": True, "writeArtifacts": artifacts}
 
 
-def record_cli_file_versions(workspace, source_id, target, expected):
+def record_workcopy_file_versions(workspace, source_id, target, expected):
     """Attest only bytes produced by this save, while its Workcopy lock is held."""
     records = {}
     for path, digest in expected.items():
@@ -229,7 +229,7 @@ def _revert_workcopy(workspace, row, source_path, source, target, action, review
                 write(workspace, row, replace(snapshot, materialized_from=None))
     except (OSError, ValueError) as error:
         result["receiptWarning"] = f"Workcopy 已恢复，编辑基线记录更新失败：{error}"
-    warning = record_cli_file_versions(workspace, row["source_id"], target, {target: mirror_hash})
+    warning = record_workcopy_file_versions(workspace, row["source_id"], target, {target: mirror_hash})
     if warning:
         result["receiptWarning"] = "\n".join(filter(None, (result.get("receiptWarning"), warning)))
     _refresh_checkout(workspace, row, target, mirror)
@@ -319,15 +319,14 @@ def _merge_workcopy(workspace, row, source_path, source, target, action, payload
         result["receiptWarning"] = f"Workcopy 合并后未能更新编辑基线：{error}"
         result["state"] = "BASELINE_PENDING"
     if candidate != current:
-        warning = record_cli_file_versions(workspace, source_id, target, {target: candidate_hash})
+        warning = record_workcopy_file_versions(workspace, source_id, target, {target: candidate_hash})
         if warning:
             result["receiptWarning"] = "\n".join(filter(None, (result.get("receiptWarning"), warning)))
         _refresh_checkout(workspace, row, target, candidate)
     return result
 
 
-def run(workspace, config, action, payload, *, include_write_artifacts=False, rebind_index_record=False,
-        record_cli_save=False):
+def run(workspace, config, action, payload, *, include_write_artifacts=False, rebind_index_record=False):
     if not isinstance(payload, dict):
         raise ValueError("需要明确的 DATABASE 源码身份")
     record_id, source_id, source_path = (payload.get(key) for key in ("recordId", "sourceId", "sourcePath"))
@@ -447,7 +446,7 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
             if review_id != payload.get("reviewId") or current != _bytes(target):
                 raise ValueError("源码或重新应用候选已变化，请重新审阅")
             atomic_bytes(target, candidate)
-            warning = record_cli_file_versions(workspace, source_id, target, {target: _digest(candidate)})
+            warning = record_workcopy_file_versions(workspace, source_id, target, {target: _digest(candidate)})
             _refresh_checkout(workspace, row, target, candidate)
             return {"state": "APPLIED", "sourceHash": _digest(candidate), "path": str(target),
                     **({"receiptWarning": warning} if warning else {})}
@@ -805,7 +804,7 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
             atomic_bytes(target, encoded)
             if _bytes(target) != encoded:
                 raise ValueError("checkout 保存回读与候选不一致")
-            warning = record_cli_file_versions(workspace, source_id, target, {target: candidate_hash}) if record_cli_save else None
+            warning = record_workcopy_file_versions(workspace, source_id, target, {target: candidate_hash})
             _refresh_checkout(workspace, row, target, encoded)
             return {**result, "sourceHash": candidate_hash, "path": str(target),
                     **({"receiptWarning": warning} if warning else {}),
@@ -855,9 +854,8 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
             result["writeArtifacts"] = [
                 {"path": str(file), "sourceHash": _digest(file.read_bytes())} for file in sorted(artifact_hashes)
             ]
-        if record_cli_save:
-            warning = record_cli_file_versions(workspace, source_id, target, {**artifact_hashes, target: candidate_hash})
-            if warning:
-                result["receiptWarning"] = warning
+        warning = record_workcopy_file_versions(workspace, source_id, target, {**artifact_hashes, target: candidate_hash})
+        if warning:
+            result["receiptWarning"] = warning
     hub._auto_add_work_copy(config, folder, new_paths)
     return {**result, "sourceHash": candidate_hash, "workcopy": True, "path": str(target)}

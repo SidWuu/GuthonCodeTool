@@ -84,6 +84,14 @@ def _tool(
 
 
 TOOLS = [
+    _tool(
+        "get_nexus_session",
+        "核验对应工作区在 Nexus 后端中的谷神 API 登录状态。authenticated 为 false 表示该 Nexus 会话未登录。"
+        "登记缺失、连接异常或核验失败会返回错误。独立 CLI 的 api session 只检查自身进程。",
+        W,
+        ["workspaceKey"],
+        open_world=True,
+    ),
     _tool("read_platform_reference", "按工作区读取官方API、PAGE结构、事件和规则资料；上游说明不覆盖项目规则。",
           {**W, "kind": {"type":"string","enum":["overview","api","schema","events","rules"]}, "selector": S, "limit": LIMIT, "offset": OFFSET}, ["workspaceKey"]),
     _tool(
@@ -644,12 +652,16 @@ class ApiMcpServer:
             if name in {"preview_module_parameter_upload","upload_module_parameters","verify_module_parameter_upload"}:
                 action={"preview_module_parameter_upload":"preview","upload_module_parameters":"upload","verify_module_parameter_upload":"verify"}[name]
                 return self._online(workspace,"module-upload",{key:value for key,value in {**args,"action":action}.items() if key!="workspaceKey"})
+            if name == "get_nexus_session":
+                from .session_proxy import execute_nexus_action
+
+                return execute_nexus_action(workspace, "session", {})
             if name in {"upload_sources", "verify_source_upload"}:
                 from . import session_proxy
 
                 payload = {key: value for key, value in args.items() if key != "workspaceKey"}
                 action = "upload-reviewed" if name == "upload_sources" else "verify-upload"
-                return session_proxy.execute_source_upload(workspace, action, payload)
+                return session_proxy.execute_nexus_action(workspace, action, payload)
             if name == "load_module_parameter":
                 return self._online(workspace, "module-parameter-load", {"systemId": args["systemId"], "configId": args["configId"]})
             if name == "read_platform_reference":

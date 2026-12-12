@@ -232,7 +232,7 @@ def assert_no_registered_drafts(workspace):
 
 def advance_workcopy_baseline(workspace, indexed, *, base_version, reviewed_workcopy_hash=None,
                               merged_workcopy=False, platform_differs=False):
-    from common.database_workcopy_edit import _bytes, _digest, _page, record_cli_file_versions
+    from common.database_workcopy_edit import _bytes, _digest, _page, record_workcopy_file_versions
     from common.source_format import decode_source
     from common import legacy_source as hub
 
@@ -262,7 +262,7 @@ def advance_workcopy_baseline(workspace, indexed, *, base_version, reviewed_work
                 return "CONFLICT"
             atomic_bytes(copy, published)
             candidate_hash = _digest(published)
-            warning = record_cli_file_versions(workspace, indexed["source_id"], copy, {copy: candidate_hash})
+            warning = record_workcopy_file_versions(workspace, indexed["source_id"], copy, {copy: candidate_hash})
             if warning:
                 raise ValueError(warning)
         workcopy_baseline(workspace, indexed, relative, candidate_hash, capture=published, candidate_hash=candidate_hash)

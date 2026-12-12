@@ -93,7 +93,7 @@ def parser():
     )
     result.add_argument(
         "--nexus-session", action="store_true",
-        help="reuse the selected project's Nexus login for upload-reviewed or verify-upload",
+        help="check the selected project's Nexus login with session, or reuse it for upload-reviewed or verify-upload",
     )
     return result
 
@@ -567,11 +567,11 @@ def run(workspace, args):
     parsed = argument_parser.parse_args(args)
     handler = execute
     if parsed.nexus_session:
-        from .session_proxy import SOURCE_UPLOAD_ACTIONS, execute_source_upload
+        from .session_proxy import NEXUS_ACTIONS, SOURCE_UPLOAD_ACTIONS, execute_nexus_action
 
-        if parsed.action not in SOURCE_UPLOAD_ACTIONS or not parsed.stdin:
-            argument_parser.error("--nexus-session requires upload-reviewed or verify-upload with --stdin")
-        handler = execute_source_upload
+        if parsed.action not in NEXUS_ACTIONS or (parsed.action in SOURCE_UPLOAD_ACTIONS and not parsed.stdin):
+            argument_parser.error("--nexus-session requires session, or upload-reviewed or verify-upload with --stdin")
+        handler = execute_nexus_action
     payload = json.load(sys.stdin) if parsed.stdin else {}
     # The Nexus ToolHost records delegated operations, including partial outcomes.
     publishes_source = not parsed.nexus_session and (parsed.action in _SOURCE_PULL_ACTIONS or parsed.action in {"upload", "upload-reviewed"}) and not (
@@ -582,6 +582,10 @@ def run(workspace, args):
 
         with operation(workspace["workspaceKey"], parsed.action):
             result = handler(workspace, parsed.action, payload)
+            if parsed.action == "session":
+                result["sessionScope"] = "nexus" if parsed.nexus_session else "process"
+                if not parsed.nexus_session and not result["authenticated"]:
+                    result["hint"] = "此结果仅属于当前后端进程。核验项目的 Nexus 登录请使用 api session --nexus-session。"
             if parsed.action != "status":
                 state = "部分完成，请核对结果" if result.get("complete") is False else "已返回处理结果"
                 emit(state)

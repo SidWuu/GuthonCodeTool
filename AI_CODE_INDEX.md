@@ -98,7 +98,7 @@ runtimeVar                   = <toolHome>/<workspaceDirectory>  私有谷神工�
 
 - `plugins/GuthonNexus/gushen-vscode-completion/src/api/upload-review.js`：原生多选审阅、逐项差异和取消；上传仍由 `plugins/GuthonNexus/gushen-vscode-completion/src/api/source-ui.js` 核对快照并执行。
 - `plugins/GuthonNexus/gushen-vscode-completion/src/api/tree-filter.js`：共用全项目与分组关键词过滤，按节点路径限制分组范围并保留原节点；源码状态与资源管理器装饰共用 `plugins/GuthonNexus/gushen-vscode-completion/src/api/source-ui.js`。
-- `plugins/GuthonNexus/gushen-vscode-completion/src/api/mcp-session-host.js` 与 `scripts/providers/api/session_proxy.py`：独立 MCP 在线工具及带 `--nexus-session` 的上传与回读 CLI 委派到明确项目的 Nexus 登录会话；普通源码上传沿用界面共同的写前检查，经 `api upload-reviewed` 绑定操作编号、精确路径和已审阅哈希，原操作可回读核对。
+- `plugins/GuthonNexus/gushen-vscode-completion/src/api/mcp-session-host.js` 与 `scripts/providers/api/session_proxy.py`：按本地数据目录和工作区将 MCP 在线操作与带 `--nexus-session` 的 CLI 操作委派到 Nexus。`api_get_nexus_session` 和 `api session --nexus-session` 复用项目卡片的实时登录核验。普通源码上传沿用界面共同的写前检查，经 `api upload-reviewed` 绑定操作编号、精确路径和已审阅哈希，原操作可回读核对。
 - `plugins/GuthonNexus/gushen-vscode-completion/src/api/mcp-configuration.js`：实际运行入口的 JSONC 配置预览合并、备份及工具发现/在线只读检查。
 - `plugins/GuthonNexus/gushen-vscode-completion/src/api/page-custom-editor.js`：原生 PAGE 编辑器入口，复用 `plugins/GuthonNexus/gushen-vscode-completion/src/page-editor/controller.js` 的页面会话。
 - `plugins/GuthonNexus/gushen-vscode-completion/src/official-assessment.js` 与 `plugins/GuthonNexus/gushen-vscode-completion/data/official-compatibility.json`：官方命令、编辑器、API 和接口差异评估，供 `plugins/GuthonNexus/gushen-vscode-completion/src/official-update.js` 报告使用。

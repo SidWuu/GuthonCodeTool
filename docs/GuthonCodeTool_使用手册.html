@@ -458,7 +458,7 @@ p code,li code,h3 code,h4 code{overflow-wrap:anywhere;word-break:break-word}
 <li>选择所需能力。只查源码选“仅查询”，需要本地编辑选“允许受控本地修改”，任务涉及可用的平台工具时选“完整 MCP 能力”。具体能力见<a href="GuthonCodeTool_全功能说明.html#9-1-入口与能力">源码 MCP 参考</a>。</li>
 <li>核对配置预览中的目录和能力，确认合并 <code>guthon-source-helper</code> 服务。</li>
 </ol>
-<p>让 AI 编辑 API PAGE 时，在当前 Nexus 项目登录。AI 打开编辑租约时会按需加载该页的原生源码，再用租约返回的版本预览和保存。已有本地差异或冲突时，先在 Nexus 核对目标页，再请 AI 重新读取。<a href="GuthonCodeTool_全功能说明.html#api-mcp-page-prepare">原生 PAGE 准备条件</a>。</p>
+<p>让 AI 编辑 API PAGE 时，在当前 Nexus 项目登录。若 AI 提示未登录，让它先用 <code>api_get_nexus_session</code> 核验当前项目的登录状态。AI 打开编辑租约时会按需加载该页的原生源码，再用租约返回的版本预览和保存。已有本地差异或冲突时，先在 Nexus 核对目标页，再请 AI 重新读取。<a href="GuthonCodeTool_QA.html?q=api_get_nexus_session">登录提示排查</a>。<a href="GuthonCodeTool_全功能说明.html#api-mcp-page-prepare">原生 PAGE 准备条件</a>。</p>
 <p>修改带 <code>@inherit()</code> 或 <code>inherit()</code> 的事件时，告诉 AI 具体页面和项目事件，请它读取完整继承逻辑、预览该事件的差异，再保存并回读本地源码。<a href="GuthonCodeTool_全功能说明.html#api-mcp-page-inheritance">继承事件的 MCP 接口</a>。</p>
 <h4 id="codex-mcp-setup">Codex 的 MCP 配置与切换</h4>
 <p>Codex 使用原生 MCP 配置。将示例中的路径替换为发行应用启动文件及本地数据目录。开发模式和 pyz 模式使用 Python 可执行文件，并在 <code>mcp</code> 前传入脚本或 pyz 路径。</p>

@@ -355,7 +355,8 @@ const JOB_OPERATIONS = {
   "query-procedure-callers": { run: runProcedureCallers },
 };
 const JOB_DIR = path.join(BRIDGE_STATE_DIR, "jobs");
-const jobs = new Map();
+const activeJobs = new Map();
+const historyCreatedAt = new Map();
 const jobLoadErrors = [];
 const JOB_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 fs.mkdirSync(JOB_DIR, { recursive: true, mode: 0o700 });
@@ -366,21 +367,43 @@ function writeJob(job) {
   fs.writeFileSync(temporary, JSON.stringify(job), { mode: 0o600 });
   fs.renameSync(temporary, target);
 }
-// Durable identity records prevent automatic re-execution after a service crash.
+function readJob(id) {
+    const target = path.join(JOB_DIR, id + ".json");
+    const stat = fs.lstatSync(target);
+    if (!stat.isFile() || stat.size > 2 * MAX_BODY_BYTES) throw new Error("invalid job file");
+    const job = JSON.parse(fs.readFileSync(target, "utf8"));
+    if (job.id !== id || requestJobIdentity(job) !== id || !Number.isSafeInteger(job.createdAt)
+        || !Number.isSafeInteger(job.updatedAt) || !/^[a-f0-9]{64}$/.test(job.fingerprint || "")
+        || !Object.hasOwn(JOB_OPERATIONS, job.operation)
+        || !["QUEUED", "RUNNING", "COMPLETED", "FAILED", "UNKNOWN"].includes(job.state)) {
+        throw new Error("invalid job identity/state");
+    }
+    return job;
+}
+
+// Keep the seven-day deduplication window without retaining all result bodies in memory.
+function lookupJob(id) {
+    if (activeJobs.has(id)) return activeJobs.get(id);
+    if (!historyCreatedAt.has(id)) return;
+    try {
+        return readJob(id);
+    } catch {
+        historyCreatedAt.delete(id);
+        jobLoadErrors.push({ jobId: id, code: "INVALID_JOB_RECORD" });
+    }
+}
+
 // Old queued/running jobs are unknown; they are never enqueued on startup.
 for (const name of fs.readdirSync(JOB_DIR)) {
   if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
   const target = path.join(JOB_DIR, name);
+  const id = name.slice(0, -5);
   let job;
   try {
-    if(fs.lstatSync(target).isSymbolicLink() || fs.statSync(target).size>2*MAX_BODY_BYTES)throw new Error("invalid job file");
-    job=JSON.parse(fs.readFileSync(target,"utf8"));
-    if(job.id!==name.slice(0,-5) || requestJobIdentity(job)!==job.id || !Number.isSafeInteger(job.createdAt)
-        || !Number.isSafeInteger(job.updatedAt) || !/^[a-f0-9]{64}$/.test(job.fingerprint || "")
-        || !Object.hasOwn(JOB_OPERATIONS,job.operation) || !["QUEUED","RUNNING","COMPLETED","FAILED","UNKNOWN"].includes(job.state))throw new Error("invalid job identity/state");
+      job = readJob(id);
   } catch {
-    jobLoadErrors.push({jobId:name.slice(0,-5),code:"INVALID_JOB_RECORD"});
-    continue;
+      jobLoadErrors.push({ jobId: id, code: "INVALID_JOB_RECORD" });
+      continue;
   }
   if (Date.now() - job.createdAt > JOB_RETENTION_MS) { fs.unlinkSync(target); continue; }
   if (["QUEUED", "RUNNING"].includes(job.state)) {
@@ -388,7 +411,7 @@ for (const name of fs.readdirSync(JOB_DIR)) {
     job.message = "Bridge 已重启，任务结果未知；请检查工作副本或导出结果，不会自动重新执行";
     writeJob(job);
   }
-  jobs.set(job.id, job);
+  historyCreatedAt.set(job.id, job.createdAt);
 }
 function jobId(requestId, workspaceKey, pageOrigin) {
   return crypto.createHash("sha256").update(JSON.stringify([requestId, workspaceKey, pageOrigin])).digest("hex");
@@ -414,22 +437,25 @@ function submitJob(body) {
   if (!body.payload || typeof body.payload !== "object" || Array.isArray(body.payload)) throw new Error("任务参数必须是 JSON 对象");
   const payload = { ...(body.payload || {}), workspaceKey: body.workspaceKey, pageOrigin: body.pageOrigin };
   const fingerprint = crypto.createHash("sha256").update(JSON.stringify([body.operation, payload])).digest("hex");
+  const existing = lookupJob(id);
   if(jobLoadErrors.some(record=>record.jobId===id))throw new Error("任务记录损坏，禁止重用请求标识或自动重放；请核查输出");
-  const existing = jobs.get(id);
   if (existing) {
     if (existing.fingerprint !== fingerprint) throw new Error("同一请求标识不能用于不同操作或参数");
     return publicJob(existing);
   }
   const submittedAt = Number(body.requestId.split("_")[0]);
   if (Date.now() - submittedAt > 24 * 60 * 60 * 1000 || submittedAt > Date.now() + 60_000) throw new Error("请求标识已过期，禁止自动重放任务");
-  for (const [key, job] of jobs) {
-    if (Date.now() - job.createdAt > JOB_RETENTION_MS) { jobs.delete(key); fs.unlinkSync(path.join(JOB_DIR, `${key}.json`)); }
+  const expiresBefore = Date.now() - JOB_RETENTION_MS;
+  for (const [key, createdAt] of historyCreatedAt) {
+      if (createdAt >= expiresBefore) continue;
+      fs.unlinkSync(path.join(JOB_DIR, key + ".json"));
+      historyCreatedAt.delete(key);
   }
-  if (jobs.size >= 256 || workspaceQueue.size >= 32) throw new Error("Bridge 任务容量已满，请先等待或清理过期记录");
+  if (workspaceQueue.size >= workspaceQueue.limit) throw new Error("Bridge 任务队列已满，请等待当前任务完成");
   const job = { id, requestId: body.requestId, workspaceKey: body.workspaceKey, pageOrigin: body.pageOrigin,
     fingerprint, operation: body.operation, state: "QUEUED", createdAt: Date.now(), updatedAt: Date.now() };
   writeJob(job);
-  jobs.set(id, job);
+  activeJobs.set(id, job);
   void enqueue(async () => {
     job.state = "RUNNING"; job.updatedAt = Date.now(); writeJob(job);
     try {
@@ -451,7 +477,18 @@ function submitJob(body) {
       if (operation.pullType) appendPullLog({ pullType: operation.pullType, summary: operation.summary(payload), payload, ok: false, message: error.message });
     }
     job.updatedAt = Date.now(); writeJob(job);
-  }, job.workspaceKey).catch((error) => { job.state = "UNKNOWN"; job.message = error.message; job.updatedAt = Date.now(); writeJob(job); });
+  }, job.workspaceKey).catch(error => {
+      job.state = "UNKNOWN";
+      job.message = error.message;
+      job.updatedAt = Date.now();
+      writeJob(job);
+  }).then(() => {
+      historyCreatedAt.set(id, job.createdAt);
+      activeJobs.delete(id);
+  }, error => {
+      // Keep the unknown result available in memory if even its recovery record could not be written.
+      console.error("无法保存 Bridge 任务回执", id, error.message);
+  });
   return publicJob(job);
 }
 
@@ -617,7 +654,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const id = requestJobIdentity(body);
       if (req.url === "/submitJob") return sendJson(res, 202, submitJob(body));
-      const job = jobs.get(id);
+      const job = lookupJob(id);
       if (!job && jobLoadErrors.some(record=>record.jobId===id)) return sendJson(res,200,{ok:true,jobId:id,requestId:body.requestId,workspaceKey:body.workspaceKey,state:'UNKNOWN',message:'任务记录损坏，执行结果未知；请核查输出，禁止自动重放'});
       if (!job) return sendJson(res, 404, { ok: false, jobNotFound: true, message: "未找到任务记录，请保持请求标识并核查提交状态" });
       return sendJson(res, 200, publicJob(job));

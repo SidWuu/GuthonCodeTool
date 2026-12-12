@@ -201,6 +201,11 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
     }
   };
   const runSessionAction = async (key, action, input) => {
+      if (action === 'session') {
+          const { authenticated, error } = await run(key, action);
+          if (error) throw Object.assign(new Error(error.message), { code: error.code });
+          return { authenticated };
+      }
       let result;
       if (action === 'upload-reviewed') {
           const { checkoutPath } = await ui.ensureWorkspace(key);
