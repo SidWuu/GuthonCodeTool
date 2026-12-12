@@ -20,6 +20,23 @@ test('API refresh rechecks identity and capability, forwards one target and repo
     process.stdout.write(JSON.stringify({type:'result',id:r.id,ok:true,result})+'\\n');
   });`);
   const listener=http.createServer();await new Promise(resolve=>listener.listen(0,'127.0.0.1',resolve));const port=listener.address().port;await new Promise(resolve=>listener.close(resolve));
+  const crypto = require('node:crypto');
+  const directory = path.join(home, 'var/nexus/bridge/jobs');
+  fs.mkdirSync(directory, { recursive: true });
+  const prior = [];
+  for (let i = 0; i < 257; i++) {
+      const requestId = Date.now() + '_' + crypto.randomUUID();
+      const workspaceKey = 'projects.demo', pageOrigin = 'https://platform.test';
+      const operation = 'refresh-api-source', payload = { sourceType: 'page', pageId: 'PG-' + i };
+      const id = crypto.createHash('sha256').update(JSON.stringify([requestId, workspaceKey, pageOrigin])).digest('hex');
+      const fingerprint = crypto.createHash('sha256').update(JSON.stringify([operation, { ...payload, workspaceKey, pageOrigin }])).digest('hex');
+      const item = { requestId, workspaceKey, pageOrigin, operation, payload };
+      prior.push(item);
+      fs.writeFileSync(path.join(directory, id + '.json'), JSON.stringify({
+          ...item, id, fingerprint, state: i === 256 ? 'RUNNING' : 'COMPLETED',
+          createdAt: Date.now(), updatedAt: Date.now(),
+      }));
+  }
   const child=spawn(process.execPath,['server.js'],{cwd:__dirname,env:{...process.env,GUTHON_TOOL_HOME:home,GUTHON_TOOL_PATH:process.execPath,GUTHON_TOOL_ENTRY:host,GUTHON_BRIDGE_PORT:String(port)},stdio:'ignore'});
   try {
     const base=`http://127.0.0.1:${port}`;const deadline=Date.now()+5000;
@@ -28,9 +45,14 @@ test('API refresh rechecks identity and capability, forwards one target and repo
     const post=async(route,body)=>{const r=await fetch(base+route,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(body)});return {status:r.status,...await r.json()};};
     const job=(payload,operation='refresh-api-source')=>({requestId:`${Date.now()}_${require('node:crypto').randomUUID()}`,workspaceKey:'projects.demo',pageOrigin:'https://platform.test',operation,payload});
     const wait=async body=>{let r;for(let i=0;i<100;i++){r=await post('/jobStatus',body);if(['COMPLETED','FAILED','UNKNOWN'].includes(r.state))return r;await new Promise(resolve=>setTimeout(resolve,20));}throw new Error('job did not finish');};
+    assert.equal((await post('/submitJob', prior[0])).state, 'COMPLETED');
+    assert.equal((await post('/submitJob', prior[256])).state, 'UNKNOWN');
+    assert.equal((await post('/submitJob', { ...prior[1], payload: {} })).status, 400);
     const selected=job({sourceType:'procedure',sourceId:'PR-1',procedureId:'PR-1',alias:'demo.pkg',funId:'save',dataSourceId:'DS',force:true});
     assert.equal((await post('/submitJob',selected)).status,202);
     const done=await wait(selected);assert.equal(done.state,'FAILED');assert.match(done.result.message,/冲突/);assert.equal(done.result.conflicts[0].path,'local.gss');
+    assert.deepEqual((await post('/submitJob', selected)).result, done.result);
+    assert.equal((await post('/jobStatus', prior[0])).state, 'COMPLETED');
     const logged=fs.readFileSync(requests,'utf8').trim().split('\n').map(JSON.parse);const command=logged.find(r=>r.command==='api');
     assert.deepEqual(command.args,['refresh','--stdin']);assert.equal(command.workspaceKey,'projects.demo');
     assert.deepEqual(command.input,{sourceType:'procedure',sourceId:'PR-1',procedureId:'PR-1',alias:'demo.pkg',funId:'save',dataSourceId:'DS'});

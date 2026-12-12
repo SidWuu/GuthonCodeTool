@@ -158,12 +158,19 @@ class DatabaseWorkcopyReceiptTest(LegacyDatabaseWorkspaceCase):
         revision = {field: request[field] for field in ("workspaceKey", "recordId", "sourceId", "sourcePath")}
         draft = {**revision, "pointer": "/compScript", "sourceHash": request["baselineSourceHash"],
                  "content": "#return(3)"}
-        preview = self.call(self.server, "preview_workcopy", draft)["data"]
-        save = self.call(self.server, "save_workcopy", {**draft, "candidateSourceHash": preview["candidateSourceHash"]})["data"]
         target = Path(created["workcopyPath"])
+        receipt_name = hashlib.sha256(target.as_posix().encode("utf-8")).hexdigest() + ".json"
+        receipt_path = self.workspace["workcopySaveReceiptDirs"][0] / receipt_name
+        preview = self.call(self.server, "preview_workcopy", draft)["data"]
+        self.assertFalse(receipt_path.exists())
+        save = self.call(self.server, "save_workcopy", {**draft, "candidateSourceHash": preview["candidateSourceHash"]})["data"]
         self.assertEqual("#return(3)", json.loads(target.read_bytes())["compScript"])
         self.assertEqual((True, preview["candidateSourceHash"], []),
                          (save["matchesAfter"], save["sourceHash"], save["writeArtifacts"]))
+        stamp = target.stat()
+        self.assertEqual({"workspaceKey": self.key, "sourceId": "PG-ONE", "path": str(target),
+                          "sourcePath": request["sourcePath"], "sourceHash": save["sourceHash"],
+                          "inode": stamp.st_ino, "mtimeNs": stamp.st_mtime_ns}, json.loads(receipt_path.read_bytes()))
         self.assertEqual(original, readonly.read_bytes())
         self.assertFalse((target.parent / "scripts").exists())
 
