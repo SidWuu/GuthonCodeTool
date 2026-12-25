@@ -1,0 +1,146 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {registerLegacyProjects} = require('../src/legacy-project');
+
+const workspace = {capabilities:{'workcopy.open':true}, workspaceKey:'projects.db', sourceMode:'database', root:'/fixture/db',
+  displayName:'Fixture', databaseCheckout:true, checkoutPath:'/fixture/db/checkout'};
+const fn = {sourceId:'PR-1', funId:'sample', alias:'pkg', sourceType:'procedure', sourcePath:'pkg/sample/source.vm'};
+const page = {sourceId:'PG-1', sourceType:'page', sourcePath:'page/raw.json'};
+const saved = {workspaceKey:workspace.workspaceKey, operationId:'a'.repeat(64), state:'MIRROR_PENDING',
+  target:{sourceId:fn.sourceId, funId:fn.funId, procedureAlias:fn.alias}, sourcePath:fn.sourcePath};
+const savedPage = {...saved, operationId:'b'.repeat(64), target:{sourceId:page.sourceId,pageId:page.sourceId},
+  sourcePath:page.sourcePath};
+
+function fixture(t, {records=[fn], operations=[saved], current=workspace, documents=[], mode='manual', verifyResult, onNotice, onConfirm}={}) {
+  const subscriptions=[], checks=[], notices=[], errors=[], reports=[], menus=[], preflights=[], publishes=[];
+  const group = {};
+  const control = {inputBox:{},createResourceGroup:id=>id==='database-changes'?group:{},dispose(){}};
+  const origin = 'https://example.test';
+  const legacy = registerLegacyProjects({
+    context:{subscriptions}, getTool:()=>({toolHome:'/fixture'}), getSelected:async()=>current,
+    getWorkspaces:async()=>[workspace], sourceTree:{refresh(){}},
+    getOutput:()=>({appendLine(){},showResult:(_title,lines)=>reports.push(lines.join('\n'))}),
+    databasePublicationMode:async()=>mode,
+    reviewDatabaseUpload:async(_v, entries)=>entries.map(entry=>entry.path),
+    async databasePublicationRequest(_home, route, input) {
+      if (route === '/databaseProcedureOperations') {
+        assert.equal(input.pendingOnly,true);
+        return {operations};
+      }
+      if (route === '/databaseProcedurePublish') {
+        publishes.push(input.sourcePath);
+        return {state:'VERIFIED',target:input.native};
+      }
+      assert.equal(route,'/databaseProcedureVerify');
+      checks.push(input.operationId);
+      if (verifyResult) return verifyResult(checks.length);
+      return {...operations.find(x=>x.operationId===input.operationId),state:'VERIFIED',workcopyState:'CLEAN'};
+    },
+    async databaseBridgeRequest(_home,route,input) {
+      if (route.startsWith('/pageContext?')) return {contexts:[{contextId:'tab',pageOrigin:origin}]};
+      assert.equal(route,'/databaseSourcePreflight');
+      preflights.push(input.sourcePath);
+      return {native:{origin,procedureAlias:'pkg',funId:'next',version:'v1',
+        ...(input.sourceId === fn.sourceId ? {merge:{state:'ALREADY_CURRENT'}} : {})}};
+    },
+    processClient:{async request(_tool,_command,[action]) {
+      if (action==='review-workcopies') return {ok:true,items:records};
+      return {ok:true,pageOrigins:[origin],sourceHash:'hash',reviewId:'r',databaseIdentity:{data_source_id:'D'}};
+    }},
+    vscode:{scm:{createSourceControl:()=>control},Uri:{from:value=>value},EventEmitter:class {event=()=>({dispose(){}});fire(){}dispose(){}},
+      workspace:{textDocuments:documents},window:{
+        showQuickPick:async items=>{menus.push(items);return items[0];},
+        showInformationMessage:async message=>{notices.push(message);return onNotice?.();},
+        showWarningMessage:async(_message,_options,confirm)=>onConfirm ? onConfirm(confirm) : confirm,
+        showErrorMessage:message=>errors.push(message),
+      }},
+  });
+  t.after(()=>subscriptions.forEach(s=>s.dispose()));
+  return {legacy,group,run:action=>legacy.action(workspace,action),checks,notices,errors,reports,menus,preflights,publishes};
+}
+
+test('local modification offers verification for that file only even when upload is disabled',async t=>{
+  const f=fixture(t,{operations:[savedPage,saved],mode:'closed'});
+  await f.run('changes');
+  assert.match(f.menus[0][0].description,/已保存.*待核验/);
+  assert.match(f.menus[1][0].label,/核验原上传记录/);
+  assert.deepEqual(f.checks,[saved.operationId]);
+  assert.deepEqual(f.publishes,[]);
+  assert.deepEqual(f.errors,[]);
+});
+
+test('mixed batch verifies only pending objects and publishes only the separate reviewed candidate',async t=>{
+  const other={...fn,sourceId:'PR-2',sourcePath:'other/sample/source.vm'};
+  const f=fixture(t,{records:[fn,page,other],operations:[saved,savedPage]});
+  await f.run('upload');
+  assert.deepEqual(f.errors,[]);
+  assert.deepEqual(f.checks,[saved.operationId,savedPage.operationId]);
+  assert.deepEqual(f.preflights,[other.sourcePath]);
+  assert.deepEqual(f.publishes,[other.sourcePath]);
+  assert.match(f.reports.at(-1),/已完成 3 项/);
+});
+
+test('no publication or automatic closure on ambiguous, unknown or missing operation evidence',async t=>{
+  for(const operations of [[],[saved,{...saved,operationId:'c'.repeat(64)}],
+      [{...saved,state:'PLATFORM_UNKNOWN'}],[{...saved,sourcePath:'elsewhere'}]]) {
+    const f=fixture(t,{operations});
+    await f.run('upload');
+    assert.deepEqual(f.errors,[]);
+    assert.deepEqual(f.checks,[]);
+    assert.deepEqual(f.publishes,[]);
+    assert.match(f.reports.at(-1),/已完成 0 项/);
+    assert.match(f.reports.at(-1),operations.length ? /未核验的原上传记录/ : /同步此节点/);
+  }
+});
+
+test('pending verification protects unsaved files and rejects a switched workspace',async t=>{
+  for(const options of [{current:{...workspace,workspaceKey:'projects.other'}},
+      {documents:[{isDirty:true,uri:{scheme:'file',fsPath:workspace.checkoutPath+'/'+fn.sourcePath}}]}]) {
+    const f=fixture(t,options);
+    await f.run('upload');
+    assert.deepEqual(f.checks,[]);
+    assert.deepEqual(f.publishes,[]);
+    assert.match(f.errors[0],/已切换|未保存/);
+  }
+});
+
+test('SCM resource verification filters other pending files even for the same project',async t=>{
+  const f=fixture(t,{operations:[savedPage,saved],mode:'closed'});
+  await f.legacy.sync(workspace,[workspace]);
+  await f.legacy.databaseScmAction('verify',[f.group.resourceStates[0]]);
+  assert.deepEqual(f.checks,[saved.operationId]);
+  assert.deepEqual(f.publishes,[]);
+});
+
+test('SCM pending notification releases the lock and retries only the original operation', {timeout:3000}, async t=>{
+  let retry;
+  const f=fixture(t,{
+    verifyResult:count=>count===1 ? saved : {...saved,state:'VERIFIED',workcopyState:'CLEAN'},
+    onNotice:()=>new Promise(resolve=>{retry=resolve;}),
+  });
+  await f.legacy.sync(workspace,[workspace]);
+  await f.legacy.databaseScmAction('upload',[]);
+  retry('重新核验并更新本地源码');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(f.errors,[]);
+  assert.deepEqual(f.checks,[saved.operationId,saved.operationId]);
+  assert.deepEqual(f.publishes,[]);
+});
+
+test('SCM upload unlocks after cancellation and a rejected confirmation',async t=>{
+  const records=[2,3].map(i=>({...fn,sourceId:'PR-'+i,sourcePath:i+'/sample/source.vm'}));
+  let attempts=0;
+  const f=fixture(t,{records,operations:[],onConfirm:confirm=>{
+    attempts++;
+    if(attempts===1) return undefined;
+    if(attempts===2) throw new Error('confirmation failed');
+    return confirm;
+  }});
+  await f.legacy.sync(workspace,[workspace]);
+  const upload=()=>f.legacy.databaseScmAction('upload-all',[]);
+  await upload();
+  await assert.rejects(upload(),/confirmation failed/);
+  assert.deepEqual(f.publishes,[]);
+  await upload();
+  assert.deepEqual(f.publishes,records.map(r=>r.sourcePath));
+});

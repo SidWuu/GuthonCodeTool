@@ -85,7 +85,7 @@ def workspace_config_digest(config, workspace):
     payload = {
         "workspace": workspace_config,
         "sourceMode": workspace["sourceMode"],
-        "datasource": workspace["datasource"],
+        "datasource": {k: v for k, v in workspace["datasource"].items() if k != "_socks5"},
         "rules": config.get("sync", {}).get("rules") or {},
         "sourceTables": config.get("source_tables") or {},
     }
@@ -101,7 +101,7 @@ def legacy_workspace_config_digest(config, workspace):
     workspace_config["source_mode"] = workspace["sourceMode"]
     payload = {
         "workspace": workspace_config,
-        "datasource": workspace["datasource"],
+        "datasource": {k: v for k, v in workspace["datasource"].items() if k != "_socks5"},
         "rules": config.get("sync", {}).get("rules") or {},
         "sourceTables": config.get("source_tables") or {},
     }

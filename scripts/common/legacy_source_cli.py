@@ -263,6 +263,7 @@ def _run(command, args, config, workspace):
             print(json.dumps({"ok":True,"workspaceKey":workspace["workspaceKey"],**result},ensure_ascii=False))
             return 0
         if args and args[0] in {"edit-read", "edit-preview", "edit-save", "edit-comparison",
+                                 "excluded-read", "excluded-discard",
                                  "publish-preview", "publish-confirm", "revert-preview", "revert-confirm",
                                  "merge-preview", "merge-confirm", "reapply-preview", "reapply-confirm"}:
             from common.database_workcopy_edit import run as workcopy_edit
@@ -304,6 +305,7 @@ def _run(command, args, config, workspace):
         parser = argparse.ArgumentParser(prog="guthon_tool.py legacy-source")
         parser.add_argument("action", choices=["catalog", "callers", "read", "locate", "file", "fragments", "search", "local-changes"])
         parser.add_argument("--type", default="")
+        parser.add_argument("--folders")
         parser.add_argument("--after", type=int, default=0)
         parser.add_argument("--limit", type=int, default=100)
         parser.add_argument("--record-id", type=int, default=0)
@@ -322,7 +324,9 @@ def _run(command, args, config, workspace):
                 raise ValueError("本地改动查询需要 DATABASE 工作区")
             result = legacy_source_read.local_changes(workspace)
         elif parsed.action == "catalog":
-            result = legacy_source_read.catalog(workspace, source_type=parsed.type, after=parsed.after, limit=parsed.limit, config=config)
+            groups = json.loads(parsed.folders) if parsed.folders is not None else None
+            result = legacy_source_read.catalog(workspace, source_type=parsed.type, after=parsed.after,
+                                                limit=parsed.limit, config=config, groups=groups)
         elif parsed.action == "locate":
             result = legacy_source_read.locate(workspace, source_type=parsed.type, source_id=parsed.source_id,
                                                 alias=parsed.alias, fun_id=parsed.fun_id)

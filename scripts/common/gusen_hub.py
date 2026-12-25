@@ -135,7 +135,9 @@ def resolve_datasource(config, name=None, workspace=None):
     item = (config.get("datasource", {}).get("datasource") or {}).get(name)
     if not item:
         raise SystemExit("明确选择只读诊断数据源，API源码同步不使用数据库连接")
-    return name, item
+    from common.database_proxy import selected, with_proxy
+    key = workspace["workspaceKey"] if workspace else _CURRENT_WORKSPACE.get() or os.environ.get(WORKSPACE_ENV)
+    return name, with_proxy(item, selected(config, key))
 
 
 def source_dir(workspace=None):
@@ -311,6 +313,7 @@ def _scalar(value: str):
 
 def db_connect(ds: dict):
     from common.database_readonly import resolve_password
+    from common.database_proxy import driver_endpoint, mysql_connect
 
     ds = dict(ds)
     ds["password"] = resolve_password(ds)
@@ -346,22 +349,17 @@ def db_connect(ds: dict):
 
             return make_row
 
-        return psycopg.connect(
-            host=ds["host"],
-            port=int(ds["port"]),
-            dbname=ds["database"],
-            user=ds["username"],
-            password=ds["password"],
-            row_factory=flexible_dict_row,
-            connect_timeout=60,
-        )
+        endpoint = {"host": ds["host"], "port": int(ds["port"])}
+        with driver_endpoint(ds.get("_socks5"), endpoint, 60, postgres=True) as address:
+            return psycopg.connect(**address, dbname=ds["database"], user=ds["username"],
+                                   password=ds["password"], row_factory=flexible_dict_row, connect_timeout=60)
     if database_type != "mysql":
         raise SystemExit(f"Unsupported datasource type: {database_type}")
     try:
         import pymysql  # type: ignore
     except ModuleNotFoundError as exc:
         raise SystemExit("Missing dependency: pip install pymysql") from exc
-    return pymysql.connect(
+    return mysql_connect(pymysql, ds.get("_socks5"),
         host=ds["host"],
         port=int(ds["port"]),
         database=ds["database"],

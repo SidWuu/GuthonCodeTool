@@ -8,6 +8,7 @@ const {WorkspaceRegistry}=require('../src/workspace-registry');
 const {WindowWorkspaceSelection,windowToolHome,workspaceSetupCard}=require('../src/tool-workspace');
 const {ApiSourceUI}=require('../src/api/source-ui');
 const {ApiEditorState}=require('../src/api/editor-state');
+const {ToolProcessClient}=require('../src/tool-process-client');
 
 function fixture(t) {
   const extension=path.resolve(__dirname,'../src/extension.js'),requireFromExtension=createRequire(extension);
@@ -44,7 +45,7 @@ function fixture(t) {
     return run(key,'status');
   }};
   const localWorkspaceFolders=()=>vscode.workspace.workspaceFolders.map(item=>item.uri.fsPath);
-  const sandbox=vm.createContext({path,vscode,context,WorkspaceRegistry,WindowWorkspaceSelection,
+  const sandbox=vm.createContext({path,vscode,context,WorkspaceRegistry,WindowWorkspaceSelection,ToolProcessClient,
     localWorkspaceFolders,windowToolHome,workspaceSetupCard,
     configuredToolFromSettings:()=>windowToolHome(vscode.workspace.getConfiguration(),localWorkspaceFolders())?tool:undefined,
     processClient:{request:async()=>{registryReads++;if(response instanceof Error)throw response;return response;}},
@@ -441,6 +442,7 @@ test('DATABASE upload shows one approval and rechecks the reviewed mirror before
             assert.fail('unexpected Bridge route');
         },
         async databasePublicationRequest(_home, route, input) {
+            if (route === '/databaseProcedureOperations') return {operations:[]};
             assert.equal(route, '/databaseProcedurePublish');
             uploads.push(input);
             return {target, state:'VERIFIED'};
@@ -571,8 +573,8 @@ test('DATABASE SCM releases completed uploads and reverts while their notificati
     const { registerLegacyProjects } = require('../src/legacy-project');
     const { group, scm } = databaseScmFixture();
     const workspace = { workspaceKey:'projects.db', sourceMode:'database', displayName:'Fixture',
-        root:'/fixture/project', capabilities:{'workcopy.open':true} };
-    const records = new Map(['upload', 'revert-one', 'revert-two'].map((name, index) => {
+        root:'/fixture/project', databaseCheckout:true, checkoutPath:'/fixture/project/checkout', capabilities:{'workcopy.open':true} };
+    const records = new Map(['upload', 'next', 'revert-one', 'revert-two'].map((name, index) => {
         const sourcePath = `${name}/source.vm`;
         return [sourcePath, { recordId:index + 1, sourceId:name, sourceType:'procedure', sourcePath, name }];
     }));
@@ -587,9 +589,10 @@ test('DATABASE SCM releases completed uploads and reverts while their notificati
         databaseBridgeRequest:async (_home, route) => route.startsWith('/pageContext?')
             ? {contexts:[{contextId:'paired', pageOrigin:origin}]} : {native:target},
         async databasePublicationRequest(_home, _route, input) {
+            if (_route === '/databaseProcedureOperations') return {operations:[]};
             records.delete(input.sourcePath);
             saves.push(input.sourceId);
-            return {target, state:'VERIFIED'};
+            return {target, state:'VERIFIED', canCompareReadback:true};
         },
         vscode:{scm, Uri:{from:value => value},
             EventEmitter:class {event = () => ({dispose() {}}); fire() {} dispose() {}},
@@ -597,7 +600,8 @@ test('DATABASE SCM releases completed uploads and reverts while their notificati
                 registerTextDocumentContentProvider() {return {dispose() {}};}},
             window:{
                 async showWarningMessage(_message, _options, button) {return button;},
-                showInformationMessage(message) {
+                showInformationMessage(message, ...actions) {
+                    if (saves.length > notices.length) assert.deepEqual(actions, ['查看上传回读差异']);
                     notices.push(message);
                     return new Promise(() => {});
                 },
@@ -619,12 +623,21 @@ test('DATABASE SCM releases completed uploads and reverts while their notificati
     });
     t.after(() => subscriptions.forEach(subscription => subscription.dispose()));
     await legacy.sync(workspace, [workspace]);
+    const first = legacy.databaseScmAction('upload', [group.resourceStates[0]]);
+    await Promise.all([
+        legacy.databaseScmAction('upload', []),
+        legacy.databaseScmAction('upload-all', []),
+        legacy.databaseScmAction('upload', [{resourceUri:{query:'path=removed'}}]),
+    ]);
+    await assert.rejects(legacy.databaseScmAction('revert', []), /正在审阅/);
+    await first;
+    assert.deepEqual(saves, ['upload']);
     await legacy.databaseScmAction('upload', [group.resourceStates[0]]);
     await legacy.databaseScmAction('revert', [group.resourceStates[0]]);
     await legacy.databaseScmAction('revert', [group.resourceStates[0]]);
-    assert.deepEqual(saves, ['upload']);
+    assert.deepEqual(saves, ['upload', 'next']);
     assert.deepEqual(reverts, ['revert-one', 'revert-two']);
-    assert.equal(notices.length, 3);
+    assert.equal(notices.length, 4);
     assert.deepEqual(group.resourceStates, []);
 });
 
@@ -788,6 +801,7 @@ test('DATABASE SCM uploads the intended group without a picker and binds staged 
                 funId:input.sourceId, version:'v1'}};
         },
         async databasePublicationRequest(_home, route, input) {
+            if (route === '/databaseProcedureOperations') return {operations:[]};
             assert.equal(route, '/databaseProcedurePublish');
             if (input.sourceId === 'second') {
                 return {state:'NOT_WRITTEN', reason:'CHECKED_OUT_BY_OTHER', target:{procedureAlias:'pkg.fixture',funId:'second'}};
@@ -904,6 +918,7 @@ test('DATABASE SCM batches selected PAGE and procedure uploads with one confirma
             assert.fail(route);
         },
         async databasePublicationRequest(_home, route, input) {
+            if (route === '/databaseProcedureOperations') return {operations:[]};
             assert.equal(route, '/databaseProcedurePublish');
             sends.push(input.sourceId);
             return input.sourceId === page.sourceId ? {target:nativePage, state:'VERIFIED',
@@ -1157,6 +1172,40 @@ test('DATABASE can close an unchanged upload only after the user confirms the ve
     await legacy.action(workspace, 'changes');
     assert.deepEqual(checks, [undefined, undefined, true]);
     assert.match(notices.at(-1), /上传记录已关闭/);
+});
+
+test('DATABASE retries only the pending mirror operation after connection recovery', async t => {
+    const {registerLegacyProjects} = require('../src/legacy-project');
+    const workspace = {workspaceKey:'projects.db', sourceMode:'database', root:'/fixture/db', databaseCheckout:true};
+    const item = {operationId:'a'.repeat(64), state:'MIRROR_PENDING', target:{procedureAlias:'pkg', funId:'fn'},
+        canCompareReadback:true, reason:'MIRROR_FAILED', mirrorMessage:'源库连接被拒绝（localhost:3306）'};
+    const subscriptions = [], notices = [], checks = [];
+    const legacy = registerLegacyProjects({
+        context:{subscriptions}, getTool:() => ({toolHome:'/fixture'}), getSelected:async () => workspace,
+        getOutput:() => ({showResult() {}}), sourceTree:{refresh() {}}, databasePublicationMode:async () => 'closed',
+        async databasePublicationRequest(_home, route, input) {
+            if (route === '/databaseProcedureOperations') return {operations:[item]};
+            assert.equal(route, '/databaseProcedureVerify');
+            checks.push(input);
+            return checks.length === 1 ? item : {state:'VERIFIED', target:item.target};
+        },
+        processClient:{async request() {return {ok:true,items:[]};}},
+        vscode:{EventEmitter:class {event = () => ({dispose() {}}); fire() {} dispose() {}},
+            workspace:{textDocuments:[]}, window:{
+                showQuickPick:async (items, options) => options.canPickMany ? items : items[0],
+                showInformationMessage:async (message, ...actions) => {
+                    notices.push([message,...actions]);
+                    return actions[0];
+                },
+                showErrorMessage:assert.fail,
+            }},
+    });
+    t.after(() => subscriptions.forEach(subscription => subscription.dispose()));
+    await legacy.action(workspace, 'changes');
+    assert.deepEqual(checks, Array(2).fill({workspaceKey:workspace.workspaceKey, operationId:item.operationId}));
+    assert.match(notices[0][0], /源库连接被拒绝.*3306/);
+    assert.deepEqual(notices[0].slice(1), ['重新核验并更新本地源码','查看上传回读差异']);
+    assert.match(notices[1][0], /谷神与本地源码均已更新/);
 });
 
 test('DATABASE verifies selected upload records and confirms closure only for unchanged source', async t => {

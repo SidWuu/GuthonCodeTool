@@ -201,7 +201,7 @@ def _publish_downloaded(store, client, files, **options):
     targets = {
         (item.path, item.metadata.get("nativeVersion") or item.metadata.get("versionMac")): position
         for position, item in enumerate(files)
-        if item.kind == "page" and page_source.structured(item.metadata, item.path)
+        if item.kind == "page"
     }
     if not targets or not store.path.is_file():
         return store.publish(files, **options)
@@ -528,13 +528,21 @@ def refresh(workspace, client, payload):
                         identity = (kind, *(str(metadata.get(key, "")) for key in identity_keys[kind]))
                         if identity in incoming and incoming[identity] != previous_path:
                             raise ApiError("API_REMOTE_PATH_CHANGED", "远端对象路径已变化，请更新当前范围并核对迁移；未创建重复源码")
-            result = _publish_downloaded(store, client, files, scope={"prefixes": prefixes})
+            # A complete procedure listing also covers packages with no remaining functions.
+            includes_procedures = any(
+                re.fullmatch(r"datasources/[^/]+(?:/procedures(?:/.*)?)?", prefix)
+                for prefix in prefixes
+            )
+            result = _publish_downloaded(
+                store, client, files, scope={"prefixes": prefixes}, authoritative=includes_procedures,
+                authoritative_source_types={"procedure", "procedure-inherit"},
+            )
             menu, menu_result = _fetch_page_menu(client, files, scope["systemIds"], systems)
             if menu is not None:
                 save_project(workspace, menu_tree=menu)
             from .index import update
 
-            result["index"] = update(workspace, [item.path for item in files])
+            result["index"] = update(workspace, [item.path for item in files] + result["deleted"])
             result["downloadComplete"] = result["complete"]
             result["complete"] = result["complete"] and result["index"]["complete"]
             return {**result, **menu_result, "prefixes": prefixes, "downloadedFiles": len(files),
@@ -728,7 +736,7 @@ def upload(workspace, client, payload, *, reviewed=False):
                 if current["readonly"] or current["metadata"]["sourceType"] not in UPLOADS:
                     raise ApiError("API_SOURCE_READONLY", "选择包含继承或不可上传资料")
                 validate_candidate(path, current["metadata"], store.baseline(path), current["content"])
-                if page_source.structured(current["metadata"], path):
+                if page_source.service_component(current["metadata"]) or page_source.structured(current["metadata"], path):
                     native_pages[path] = page_source.check_before_upload(client, current, store.baseline(path))
                 if current["metadata"].get("remoteDeleted"):
                     raise ApiError("API_REMOTE_DELETED", "远端已删除的对象不能作为现有对象上传")
@@ -1054,7 +1062,7 @@ def verify_upload(workspace, client, operation_id):
                 submitted = (
                     store.directory / "operations" / operation_id
                     / ("submitted-" + digest(result["path"]) + ".txt")
-                ).read_text(encoding="utf-8")
+                ).read_bytes().decode("utf-8")
                 if digest(submitted) != result["submittedHash"]:
                     raise ApiError("API_OPERATION_INVALID", "提交记录正文与哈希不一致")
                 published = store.publish(

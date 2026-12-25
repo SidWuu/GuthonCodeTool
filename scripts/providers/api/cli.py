@@ -388,7 +388,7 @@ def _execute(workspace, action, payload):
             result = index.update(workspace, selected)
             return {**result, "ignoredCount": ignored, "skipped": False}
         if action == "catalog":
-            result = index.catalog(workspace, limit, offset)
+            result = index.catalog(workspace, limit, offset, tree=payload.get("tree") is True)
             project = project_metadata(workspace, include_menu=True) if offset == 0 else None
             if project is not None:
                 scope = active_scope(workspace)

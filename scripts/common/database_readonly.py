@@ -247,7 +247,7 @@ def build_diagnosis_config(config: dict, workspace_key: str, payload: dict) -> t
     return value, credential_ref
 
 
-def connection_for_target(config: dict, target: dict) -> dict:
+def connection_for_target(config: dict, target: dict, *, workspace_key=None) -> dict:
     connection_ref = str(target.get("connectionRef") or "")
     if not connection_ref:
         raise DatabaseReadonlyError(
@@ -258,10 +258,18 @@ def connection_for_target(config: dict, target: dict) -> dict:
     if not connection:
         raise DatabaseReadonlyError("CONNECTION_MISSING", f"内置连接不存在: {connection_ref}")
     connection["password"] = resolve_password(connection)
+    if workspace_key:
+        from common import config_store, database_proxy
+        from common.runtime_paths import tool_home
+        home = tool_home()
+        if config_store.unified(home):
+            return database_proxy.with_proxy(connection, database_proxy.selected(config_store.read(home), workspace_key))
     return connection
 
 
 def connect(connection: dict):
+    from common.database_proxy import driver_endpoint, mysql_connect, ProxyError
+    profile = connection.get("_socks5")
     engine = connection["engine"]
     common = {
         "host": connection["host"],
@@ -276,7 +284,7 @@ def connect(connection: dict):
         except ModuleNotFoundError as error:
             raise DatabaseReadonlyError("DRIVER_MISSING", "缺少 MySQL 驱动 pymysql") from error
         try:
-            return pymysql.connect(
+            return mysql_connect(pymysql, profile,
                 **common,
                 database=connection["database"],
                 charset="utf8mb4",
@@ -286,6 +294,8 @@ def connect(connection: dict):
                 write_timeout=30,
                 autocommit=False,
             )
+        except ProxyError as error:
+            raise DatabaseReadonlyError("PROXY_FAILED", str(error)) from error
         except Exception as error:
             raise DatabaseReadonlyError(
                 "CONNECTION_FAILED",
@@ -299,13 +309,11 @@ def connect(connection: dict):
         except ModuleNotFoundError as error:
             raise DatabaseReadonlyError("DRIVER_MISSING", "缺少 PostgreSQL 驱动 psycopg") from error
         try:
-            return psycopg.connect(
-                **common,
-                dbname=connection["database"],
-                connect_timeout=timeout,
-                row_factory=dict_row,
-                autocommit=False,
-            )
+            with driver_endpoint(profile, common, timeout, postgres=True) as address:
+                return psycopg.connect(**address, dbname=connection["database"], connect_timeout=timeout,
+                                       row_factory=dict_row, autocommit=False)
+        except ProxyError as error:
+            raise DatabaseReadonlyError("PROXY_FAILED", str(error)) from error
         except Exception as error:
             raise DatabaseReadonlyError(
                 "CONNECTION_FAILED",
@@ -318,13 +326,12 @@ def connect(connection: dict):
         except ModuleNotFoundError as error:
             raise DatabaseReadonlyError("DRIVER_MISSING", "缺少 Oracle 驱动 oracledb") from error
         try:
-            db = oracledb.connect(
-                **common,
-                service_name=connection["database"],
-                tcp_connect_timeout=timeout,
-            )
+            with driver_endpoint(profile, common, timeout) as address:
+                db = oracledb.connect(**address, service_name=connection["database"], tcp_connect_timeout=timeout)
             db.call_timeout = 30_000
             return db
+        except ProxyError as error:
+            raise DatabaseReadonlyError("PROXY_FAILED", str(error)) from error
         except Exception as error:
             raise DatabaseReadonlyError(
                 "CONNECTION_FAILED",

@@ -67,7 +67,8 @@ async function prepareLocalUpdate(local, plan, root, { pythonPath, importedHosts
   if (local.origin !== 'local') throw new Error('本地更新必须来自明确源码快照');
   const now = localRelease(local.sourceRoot);
   if (now.fingerprint !== local.fingerprint) throw new Error('本地源码已改变，请重新检查后构建');
-  const work = ownedDirectory(root, 'local-builds', crypto.randomUUID());
+  // npm can redact UUID path segments in its parseable dependency list, breaking VSCE file discovery.
+  const work = ownedDirectory(root, 'local-builds', crypto.randomBytes(16).toString('hex'));
   function write(files, directory) {
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     for (const [name, bytes] of files) {

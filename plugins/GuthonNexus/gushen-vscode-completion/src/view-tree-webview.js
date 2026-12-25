@@ -6,7 +6,7 @@ const glyphs={'pass-filled':'●',project:'◇',warning:'!',folder:'▰','folder
   'symbol-structure':'▥','settings-gear':'⚙︎','symbol-enum':'≣','list-selection':'☷',book:'▣',files:'▧',
   file:'□','file-code':'□','symbol-field':'⊞','symbol-event':'ϟ',database:'◉','folder-library':'▰',
   json:'{}',info:'ⓘ',error:'⊗'};
-let generation, rows=[], elements=new Map(), selected, pendingMenu;
+let generation, rows=[], elements=new Map(), rowById=new Map(), selected, pendingMenu;
 const send=(type,params={})=>vscode.postMessage({type,generation,...params});
 
 function select(id,{focus=false,scroll=false,notify=true,mark=true}={}) {
@@ -14,7 +14,6 @@ function select(id,{focus=false,scroll=false,notify=true,mark=true}={}) {
   if(!node)return;
   const previous=elements.get(selected);
   if(previous) {previous.tabIndex=-1;previous.setAttribute('aria-selected','false');}
-  for(const child of tree.querySelectorAll('[tabindex="0"]'))child.tabIndex=-1;
   selected=id;
   node.tabIndex=0;
   node.setAttribute('aria-selected',String(mark));
@@ -69,7 +68,18 @@ function render(message) {
     notice.textContent=message.error || message.notice;
     content.append(notice);
   }
-  for(const row of rows) {
+  rowById=new Map(rows.map(row=>[row.id,row]));
+  for(const row of rows) content.append(renderRow(row));
+  tree.replaceChildren(content);
+  tree.scrollTop=scroll;
+  selected=undefined;
+  tree.tabIndex=rows.length?-1:0;
+  const selectedId=message.reveal || message.selected;
+  if(rows.length)select(selectedId || rows[0].id,
+    {focus:restoreFocus || !!message.focus,scroll:!!message.reveal,notify:false,mark:!!selectedId});
+  send('presented');
+}
+function renderRow(row) {
     const node=document.createElement('div');
     node.dataset.id=row.id;
     if(row.status)node.classList.add('status-row');
@@ -105,16 +115,38 @@ function render(message) {
       node.append(detail);
     }
     elements.set(row.id,node);
-    content.append(node);
-  }
-  tree.replaceChildren(content);
-  tree.scrollTop=scroll;
-  selected=undefined;
-  tree.tabIndex=rows.length?-1:0;
-  const selectedId=message.reveal || message.selected;
-  if(rows.length)select(selectedId || rows[0].id,
-    {focus:restoreFocus || !!message.focus,scroll:!!message.reveal,notify:false,mark:!!selectedId});
-  send('presented');
+    return node;
+}
+function patchBranch({id,open,loading,rows:children,selected:hostSelection}) {
+    const parent=elements.get(id);
+    const row=rowById.get(id);
+    if(!parent || !row)return;
+    row.open=open;
+    parent.setAttribute('aria-expanded',String(open));
+    parent.setAttribute('aria-busy',String(loading));
+    parent.firstElementChild.textContent=loading?'…':open?'⌄':'›';
+    if(loading)return;
+
+    const start=rows.indexOf(row)+1;
+    let end=start;
+    while(end<rows.length && rows[end].depth>row.depth)end++;
+    let restoreFocus=false;
+    for(const child of rows.slice(start,end)) {
+        const element=elements.get(child.id);
+        restoreFocus ||= element===document.activeElement;
+        if(pendingMenu?.id===child.id)closeMenu();
+        element.remove();
+        elements.delete(child.id);
+        rowById.delete(child.id);
+    }
+    const content=document.createDocumentFragment();
+    for(const child of children) {
+        rowById.set(child.id,child);
+        content.append(renderRow(child));
+    }
+    parent.after(content);
+    rows.splice(start,end-start,...children);
+    if(!elements.has(selected))select(hostSelection || id,{focus:restoreFocus,notify:false});
 }
 function activate(row,toggle=false) {
   if(row.capable && (toggle || !row.action))send('toggle',{id:row.id});
@@ -122,7 +154,7 @@ function activate(row,toggle=false) {
 }
 tree.addEventListener('click',event=>{
   const id=event.target.closest('[role=treeitem]')?.dataset.id;
-  const row=rows.find(item=>item.id===id);
+  const row=rowById.get(id);
   if(!row)return;
   select(id,{focus:true});
   activate(row,event.target.classList.contains('twisty'));
@@ -163,6 +195,7 @@ menu.addEventListener('keydown',event=>{
 document.addEventListener('pointerdown',event=>{if(!menu.contains(event.target))closeMenu();});
 window.addEventListener('message',({data})=>{
   if(data.type==='tree' && (generation===undefined || data.generation>generation))render(data);
+  if(data.type==='branch' && data.generation===generation)patchBranch(data);
   if(data.type==='menu' && data.generation===generation && pendingMenu?.id===data.id)
     showMenu(data.items,pendingMenu.x,pendingMenu.y,data.id);
 });

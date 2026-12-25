@@ -1,6 +1,7 @@
 """Local DATABASE source editor. The synchronized files are immutable baselines."""
 from __future__ import annotations
 
+import base64
 from contextlib import nullcontext
 from dataclasses import replace
 from difflib import SequenceMatcher
@@ -326,6 +327,45 @@ def _merge_workcopy(workspace, row, source_path, source, target, action, payload
     return result
 
 
+def _excluded_source(workspace, row, target, action, payload):
+    from common import database_checkout
+
+    discard = action == "excluded-discard"
+    with hub.index_connection(workspace, action=action, readonly=not discard) as conn:
+        transaction = (hub.source_transaction(conn, workspace) if discard
+                       else hub.file_lock(workspace["contextDir"] / ".source-write.lock"))
+        with transaction, hub.file_lock(workspace["contextDir"] / ".workcopy.lock"):
+            latest = conn.execute("SELECT * FROM gusen_source_record WHERE record_id=?", (row["record_id"],)).fetchone()
+            if latest != row or target.resolve() != target or not target.is_file():
+                raise ValueError("同步范围或源码已变化，请刷新后重试")
+            current = target.read_bytes()
+            if payload.get("sourceHash") != _digest(current):
+                raise ValueError("本地源码已变化，请重新核对")
+            if not discard:
+                if payload.get("export") is True:
+                    return {"bytes": base64.b64encode(current).decode("ascii")}
+                baseline = database_checkout.read(workspace, row)
+                return {"content": decode_source(current)[0],
+                        "baseContent": decode_source(baseline.content)[0] if baseline and baseline.version == (row["version_mac"] or "") else None}
+            folder = target.parent
+            allowed = {target.name, "meta.json"}
+            scripts = folder / "scripts"
+            if row["source_table"] == "page" and scripts.is_dir() and scripts.resolve() == scripts:
+                if any(not file.is_file() or file.is_symlink() or file.suffix not in {".vm", ".js", ".sql"}
+                       for file in scripts.iterdir()):
+                    raise ValueError("页面脚本目录含有其他文件，请先移出后再清理")
+                allowed.add("scripts")
+            if any(child.name not in allowed or child.is_symlink() or child != scripts and not child.is_file()
+                   for child in folder.iterdir()):
+                raise ValueError("源码目录含有其他文件或链接，请先移出后再清理")
+            identity = tuple(row[key] for key in ("source_layer", "scope_id", "project_id",
+                                                   "source_table", "source_id", "fun_id"))
+            hub.prepare_path(database_checkout._path(workspace, row), regular_file=True)
+            hub.remove_source_path(folder, workspace)
+            hub._remove_indexed_database_source(conn, identity, None, workspace)
+            return {"state": "DISCARDED"}
+
+
 def run(workspace, config, action, payload, *, include_write_artifacts=False, rebind_index_record=False):
     if not isinstance(payload, dict):
         raise ValueError("需要明确的 DATABASE 源码身份")
@@ -380,6 +420,14 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                     or workcopy_root != workspace["workcopyDir"]):
                 raise ValueError("仅支持从登记目录下的普通 Readonly PAGE 创建 Workcopy")
             return _create_page_workcopy(conn, workspace, config, row, source, target, payload["baselineSourceHash"])
+    if action in {"excluded-read", "excluded-discard"}:
+        if (not checkout or indexed != source or target != source or row["record_id"] != record_id
+                or row["status"] != "OUT_OF_SCOPE" or readonly_root != workspace["checkoutPath"]):
+            raise ValueError("该源码已不属于移出范围的本地记录，请刷新后重试")
+        return _excluded_source(workspace, row, target, action, payload)
+    if row["status"] == "OUT_OF_SCOPE" and action in {
+            "merge-preview", "merge-confirm", "revert-preview", "revert-confirm", "publish-preview", "publish-confirm"}:
+        raise ValueError("该源码已移出谷神同步范围，请选择“处理已移出同步范围的源码”")
     pointer = payload.get("pointer", "")
     if not isinstance(pointer, str) or pointer and (not is_page or not pointer.startswith("/") or len(pointer) > 4096):
         raise ValueError("无效的源码分块路径")
@@ -506,8 +554,6 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
             if not current_inheritance["materializable"] and payload.get("controlFlowConfirmed") is not True:
                 raise ValueError("展开 return inherit() 前请核对项目控制流和返回值")
         if reviewing_publish:
-            if row["status"] == "OUT_OF_SCOPE":
-                raise ValueError("该源码已移出谷神同步范围")
             if (not existing or not row["source_alias_id"]
                     or (is_page and not row["system_id"])
                     or (not is_page and (not row["data_source_id"] or not row["fun_id"]))):

@@ -1,6 +1,7 @@
 """Single DATABASE checkout through synchronization, editing, and verified readback."""
 
 from contextlib import closing, nullcontext
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -34,9 +35,10 @@ class DatabaseCheckoutTest(WorkspaceCase):
         }
         self.conn = self.enterContext(closing(legacy_source.connect_index_for_workspace(self.workspace)))
 
-    def sync(self, pages=(), procedures=()):
+    def sync(self, pages=(), procedures=(), inventory=None):
         cursor = Mock()
-        cursor.fetchall.side_effect = [list(pages), list(procedures), list(pages)]
+        cursor.fetchall.side_effect = [list(pages), list(procedures), list(pages),
+                                       list(procedures) if inventory is None else inventory]
         remote = Mock()
         remote.cursor.return_value = nullcontext(cursor)
         with (patch.object(legacy_source, "db_connect", return_value=nullcontext(remote)),
@@ -56,6 +58,109 @@ class DatabaseCheckoutTest(WorkspaceCase):
 
     def changes(self):
         return self.tool("legacy-source", key=self.key, args=["review-workcopies"])["items"]
+
+    def test_excluded_page_review_export_and_transactional_discard(self):
+        original = '{"pageId":"PG","pageType":1}'
+        self.sync(pages=[{**self.page, "source_content": original, "version_mac": "v1"}])
+        identity = self.identity("page")
+        path = self.workspace["checkoutPath"] / identity["sourcePath"]
+        local = b'{"pageId":"PG","pageType":1,"name":"draft"}'
+        path.write_bytes(local)
+        self.sync()
+        change, = self.changes()
+        self.assertTrue(change["outOfScope"])
+        self.assertFalse(change["needsReview"] or change["needsMerge"])
+        request = {**identity, "sourceHash": change["sourceHash"]}
+        self.assertEqual(original, self.local("excluded-read", request)["baseContent"])
+        exported = self.local("excluded-read", request, export=True)
+        self.assertEqual(local, base64.b64decode(exported["bytes"]))
+        with self.assertRaisesRegex(ValueError, "已移出"):
+            database_workcopy_edit.run(self.workspace, self.config, "publish-preview", request)
+        with self.assertRaisesRegex(ValueError, "已变化"):
+            database_workcopy_edit.run(self.workspace, self.config, "excluded-discard", {**request, "sourceHash": "old"})
+        with patch.object(legacy_source, "_delete_call_index", side_effect=RuntimeError("rollback")):
+            with self.assertRaisesRegex(RuntimeError, "rollback"):
+                database_workcopy_edit.run(self.workspace, self.config, "excluded-discard", request)
+        self.assertEqual(original, self.local("excluded-read", request)["baseContent"])
+        self.assertEqual(local, path.read_bytes())
+        baseline, = database_checkout.baseline_root(self.workspace).glob("*.zlib")
+        baseline.unlink()
+        self.assertIsNone(self.local("excluded-read", request)["baseContent"])
+        self.assertEqual("DISCARDED", self.local("excluded-discard", request)["state"])
+        self.assertFalse(path.exists())
+        self.assertEqual([], self.changes())
+        self.assertEqual([], self.tool("legacy-source", key=self.key, args=["catalog", "--type", "page"])["items"])
+
+    def test_incremental_procedure_deletion_keeps_unchanged_sibling_and_local_edits(self):
+        row = dict(self.procedure, source_content="original();", version_mac="v1")
+        sibling = dict(row, fun_id="sibling")
+        self.sync(procedures=[row, sibling])
+        paths = {r["funId"]: self.workspace["checkoutPath"] / r["sourcePath"]
+                 for r in self.tool("legacy-source", key=self.key, args=["catalog", "--type", "procedure"])["items"]}
+        with patch.object(legacy_source, "_delete_call_index", side_effect=RuntimeError("rollback")):
+            with self.assertRaisesRegex(RuntimeError, "rollback"):
+                self.sync(inventory=[sibling])
+        self.assertTrue(paths["sample"].is_file())
+        self.assertIsNotNone(database_checkout.read(self.workspace, row))
+        self.assertEqual(1, self.sync(inventory=[sibling])["deleted"])
+        self.assertIsNone(database_checkout.read(self.workspace, row))
+        self.assertFalse(paths["sample"].exists())
+        self.assertTrue(paths["sibling"].is_file())
+        self.identity("procedure")
+        paths["sibling"].write_bytes(b"local();")
+        self.assertEqual(0, self.sync()["deleted"])
+        self.assertEqual(b"local();", paths["sibling"].read_bytes())
+        self.assertTrue(self.changes()[0]["outOfScope"])
+
+    def test_restored_procedure_scope_prevents_stale_cleanup(self):
+        row = {**self.procedure, "source_content": "original();", "version_mac": "v1"}
+        self.sync(procedures=[row])
+        identity = self.identity("procedure")
+        path = self.workspace["checkoutPath"] / identity["sourcePath"]
+        path.write_bytes(b"local();")
+        self.scope["data_source_ids"] = ["OTHER"]
+        self.sync()
+        change, = self.changes()
+        self.assertTrue(change["outOfScope"])
+        request = {**identity, "sourceHash": change["sourceHash"]}
+        self.assertEqual("original();", self.local("excluded-read", request)["baseContent"])
+        self.scope["data_source_ids"] = ["DS"]
+        self.sync(procedures=[row])
+        self.assertFalse(self.changes()[0].get("outOfScope"))
+        with self.assertRaisesRegex(ValueError, "移出范围"):
+            database_workcopy_edit.run(self.workspace, self.config, "excluded-discard", request)
+        self.assertEqual(b"local();", path.read_bytes())
+
+    def test_source_tree_catalog_reads_only_direct_children_of_the_requested_branch(self):
+        pages = [
+            {**self.page, "source_id": key, "source_name": key, "page_type": page_type,
+             "mk_name": module, "source_content": json.dumps({"pageId": key, "pageType": page_type}),
+             "version_mac": "v1"}
+            for key, module, page_type in (("PG1", "A", 1), ("PG2", "A", 0), ("PG3", "B", 1))
+        ]
+        self.sync(pages=pages)
+        complete = self.tool("legacy-source", key=self.key, args=["catalog", "--type", "page"])["items"]
+        root = self.tool("legacy-source", key=self.key, args=["catalog"])
+        self.assertTrue(root["branchCatalog"])
+
+        def branch(groups, cursor=0):
+            return self.tool("legacy-source", key=self.key, args=[
+                "catalog", "--type", "page", "--folders", json.dumps(groups), "--limit", "1", "--after", str(cursor),
+            ])
+
+        parent = next(row["groups"] for row in complete if row["sourceId"] == "PG1")
+        with patch.object(legacy_source_read, "_source_metadata", wraps=legacy_source_read._source_metadata) as metadata:
+            self.assertEqual([{"group": parent[0], "scopeCode": "SYS"}], branch([])["folders"])
+            self.assertIn(parent[1], [folder["group"] for folder in branch(parent[:1])["folders"]])
+            metadata.assert_not_called()
+        first = branch(parent)
+        second = branch(parent, first["next"])
+        self.assertEqual([], first["folders"])
+        self.assertIsNone(second["next"])
+        records = first["items"] + second["items"]
+        self.assertEqual({"PG1": "1", "PG2": "0"}, {row["sourceId"]: row["pageType"] for row in records})
+        self.assertEqual([row["sourcePath"] for row in complete if row["groups"] == parent],
+                         [row["sourcePath"] for row in records])
 
     def test_mcp_initializes_empty_inherited_page_events_and_reads_back_saved_source(self):
         prefix = "/pageSetup/pageEvents/"
@@ -219,14 +324,14 @@ class DatabaseCheckoutTest(WorkspaceCase):
         procedure = {**self.procedure, "source_content": "#return(1)", "version_mac": "v1"}
         session = MagicMock()
         cursor = session.__enter__.return_value.cursor.return_value.__enter__.return_value
-        cursor.fetchall.side_effect = [[page], [procedure], [page]]
+        cursor.fetchall.side_effect = [[page], [procedure], [page], [procedure]]
         started = "2026-12-05T01:00:00+00:00"
         watermark_sql = "SELECT state_value FROM gusen_sync_state WHERE state_key='last_success_time'"
         upsert_source = legacy_source.upsert_source
 
         def write_and_index(*args, **kwargs):
             session.__exit__.assert_called_once_with(None, None, None)
-            self.assertEqual(3, cursor.execute.call_count)
+            self.assertEqual(4, cursor.execute.call_count)
             clock.return_value = "2026-12-05T01:30:00+00:00"
             return upsert_source(*args, **kwargs)
 
@@ -243,7 +348,7 @@ class DatabaseCheckoutTest(WorkspaceCase):
 
             cursor.reset_mock()
             upsert.reset_mock()
-            cursor.fetchall.side_effect = [[{**page, "version_mac": "v2"}], [], ConnectionError("inventory connection lost")]
+            cursor.fetchall.side_effect = [[{**page, "version_mac": "v2"}], [], [page], ConnectionError("inventory connection lost")]
             with self.assertRaisesRegex(ConnectionError, "inventory connection lost"):
                 self.tool("sync-source", key=self.key, json_output=False)
             self.assertEqual(("2026-12-05 00:50:00", "2026-12-05 00:50:00"), cursor.execute.call_args_list[0].args[1][:2])

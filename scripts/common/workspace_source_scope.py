@@ -33,6 +33,35 @@ def _database_systems(workspace, selected=None):
     return systems
 
 
+def verify_database_address(workspace, connection, password):
+    from common.legacy_source import resolve_system_scope
+
+    mappings = workspace["systemMappings"]
+    if not mappings:
+        raise CommandError("DATABASE_SOURCE_ALREADY_BOUND", "缺少原库子系统信息，无法核对新地址，请先在原库配置同步范围")
+    from common.database_proxy import ProxyError, with_proxy
+    try:
+        source = with_proxy({**connection, "password": password}, workspace["datasource"].get("_socks5"))
+        found = _database_systems({**workspace, "datasource": source}, list(mappings))
+    except ProxyError:
+        raise
+    except (Exception, SystemExit) as error:
+        raise CommandError("DATABASE_SOURCE_LOGIN_FAILED", "无法核对新地址的子系统，请检查连接、只读权限和子系统别名是否唯一") from error
+    for alias, mapping in mappings.items():
+        system, source = mapping.get("system_id"), mapping.get("data_source_id")
+        if not system or not source:
+            # Older projects may only store aliases in configuration.
+            scope = resolve_system_scope(None, None, workspace["datasourceName"],
+                                         {**workspace, "systemMappings": {alias: mapping}}, allow_remote=False)
+            if not scope or len(scope["system_ids"]) != 1 or len(scope["data_source_ids"]) != 1:
+                raise CommandError("DATABASE_SOURCE_ALREADY_BOUND", "缺少原库子系统标识，请先在原地址更新源码")
+            system = system or scope["system_ids"][0]
+            source = source or scope["data_source_ids"][0]
+        actual = found.get(alias)
+        if not actual or (actual["system_id"], actual["data_source_id"]) != (str(system), str(source)):
+            raise CommandError("DATABASE_SOURCE_ALREADY_BOUND", f"新地址的子系统 {alias} 或数据源与原库不一致，未保存连接")
+
+
 def _svn_directories(workspace, *, include_names=False):
     from providers.svn.checkout import run_remote_svn
 

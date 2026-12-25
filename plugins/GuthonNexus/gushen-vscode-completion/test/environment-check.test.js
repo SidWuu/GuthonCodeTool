@@ -9,9 +9,9 @@ function fixture(value, select) {
   const calls = [];
   return {calls, options: {workspaceKey: value.workspaceKey || '',
     client: {async run(...args) {calls.push({request: args}); return value;}},
-    vscode: {ProgressLocation: {Window: 1}, commands: {async executeCommand(...args) {calls.push({command: args});}},
+    vscode: {StatusBarAlignment: {Left: 1}, commands: {async executeCommand(...args) {calls.push({command: args});}},
       workspace: {async openTextDocument(document) {calls.push({document}); return document;}},
-      window: {async withProgress(_options, action) {return action();}, async showQuickPick(items) {return select?.(items);},
+      window: {createStatusBarItem: () => ({show(){}, dispose(){}}), async showQuickPick(items) {return select?.(items);},
         async showTextDocument(document) {return document;}}}}};
 }
 

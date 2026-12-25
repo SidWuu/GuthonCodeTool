@@ -13,6 +13,37 @@ function isServiceComponent(record) {
     return record?.sourceType === 'page' && String(record.pageType) === '0';
 }
 
+function folderNode(parent, segment, scopeCode, byName) {
+    const {sourceType,workspace,navigationGroups,indexedBranch}=parent;
+    const depth=parent.groups?.length || 0;
+    const groups=[...(parent.groups || []),segment];
+    const order=sourceType==='page' && depth>0 ? /^(\d{3,})_(.+)$/.exec(segment) : undefined;
+    const byDatasource=depth===0 && ['procedure','table','view','bill-type'].includes(sourceType);
+    const scope=byDatasource ? /^(\d{4})_(.+)$/.exec(segment) : undefined;
+    const display=scope?.[2] || order?.[2] || segment;
+    const code=depth===0 ? (scopeCode || scope?.[1]) : undefined;
+    const datasourceOrderId=depth===0 && !byName
+        ? sourceGroupDatasourceId(navigationGroups,SOURCE_CATEGORIES[sourceType],code,display) : undefined;
+    return {sourceType,workspace,navigationGroups,indexedBranch,id:JSON.stringify([sourceType,groups]),branchKey:segment,kind:'legacy-database-folder',
+        label:byDatasource?datasourceTreeName(display):display,groups,code,datasourceOrderId,sortKey:code || segment,
+        parent,modified:false,conflict:false};
+}
+
+function objectNode(record, parent, change) {
+    return {kind:'legacy-database-object',label:label(record),record,parent,workspace:parent.workspace,
+        sortKey:record.funId || record.sourceId,modified:!!change,outOfScope:change?.outOfScope,conflict:change?.needsMerge,needsReview:change?.needsReview,
+        object:{name:record.name,sourceId:record.sourceId,funId:record.funId,path:record.sourcePath}};
+}
+
+function sortChildren(children, byName) {
+    return children.sort((a,b)=>Number(b.kind==='legacy-database-folder')-Number(a.kind==='legacy-database-folder')
+        || compareDatasourceIds(a.datasourceOrderId,b.datasourceOrderId)
+        || Number(isServiceComponent(a.record))-Number(isServiceComponent(b.record))
+        || (byName ? a.label.localeCompare(b.label,'zh-CN') : 0)
+        || a.sortKey.localeCompare(b.sortKey,'zh-CN',{numeric:true})
+        || a.label.localeCompare(b.label,'zh-CN',{numeric:true}));
+}
+
 function buildTree(records, category, byName, changes) {
   const directories=new Map();
   category.children=[];
@@ -21,25 +52,14 @@ function buildTree(records, category, byName, changes) {
     for(const [depth,segment] of (record.groups || []).entries()) {
       const id=JSON.stringify([category.sourceType,record.groups.slice(0,depth+1)]);
       if(!directories.has(id)) {
-        const order=category.sourceType==='page' && depth>0 ? /^(\d{3,})_(.+)$/.exec(segment) : undefined;
-        const byDatasource=depth===0 && ['procedure','table','view','bill-type'].includes(category.sourceType);
-        const scope=byDatasource ? /^(\d{4})_(.+)$/.exec(segment) : undefined;
-        const display=scope?.[2] || order?.[2] || segment;
-        const code=depth===0?(record.scopeCode || scope?.[1]):undefined;
-        const datasourceOrderId=depth===0 && !byName
-          ? sourceGroupDatasourceId(category.navigationGroups,SOURCE_CATEGORIES[category.sourceType],code,display) : undefined;
-        const folder={...category,id,branchKey:segment,kind:'legacy-database-folder',label:byDatasource?datasourceTreeName(display):display,
-          groups:record.groups.slice(0,depth+1),
-          code,datasourceOrderId,sortKey:code || segment,children:[],parent,modified:false,conflict:false};
+        const folder=folderNode(parent,segment,record.scopeCode,byName);
+        folder.children=[];
         directories.set(id,folder);
         parent.children.push(folder);
       }
       parent=directories.get(id);
     }
-    const change = changes.get(record.sourcePath);
-    const node={kind:'legacy-database-object',label:label(record),record,parent,workspace:category.workspace,
-      sortKey:record.funId || record.sourceId,modified:!!change,conflict:change?.needsMerge,needsReview:change?.needsReview,
-      object:{name:record.name,sourceId:record.sourceId,funId:record.funId,path:record.sourcePath}};
+    const node=objectNode(record,parent,changes.get(record.sourcePath));
     if(node.modified) {
         for(let folder=parent;folder && folder!==category;folder=folder.parent) {
             folder.modified=true;
@@ -48,27 +68,48 @@ function buildTree(records, category, byName, changes) {
     }
     parent.children.push(node);
   }
-  for(const node of [category,...directories.values()]) {
-    node.children.sort((a,b)=>Number(!!b.children)-Number(!!a.children)
-      || compareDatasourceIds(a.datasourceOrderId,b.datasourceOrderId)
-      || Number(isServiceComponent(a.record))-Number(isServiceComponent(b.record))
-      || (byName ? a.label.localeCompare(b.label,'zh-CN') : 0)
-      || a.sortKey.localeCompare(b.sortKey,'zh-CN',{numeric:true})
-      || a.label.localeCompare(b.label,'zh-CN',{numeric:true}));
-  }
+  for(const node of [category,...directories.values()])sortChildren(node.children,byName);
   return category.children;
 }
 
-function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelected,getTool,edit,openCopy,compareSource,resolveConflict}) {
+function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelected,getTool,edit,openCopy,compareSource,resolveConflict,
+    readStatus,onStatusChanged}) {
   const catalog=new Map();
+  const roots=new Map();
+  const branches=new Map();
   const changes=new Map();
   const fragments=new Map();
   const query=(workspace,...args)=>run(workspace,'legacy-source',args);
+    const workspaceIdentity=workspace=>[getTool()?.toolHome,workspace.workspaceKey,workspace.root,
+        workspace.workspaceBinding?.digest,workspace.index?.generation];
+    const byName=()=>vscode.workspace.getConfiguration?.('gushenCompletion')?.get('sourceTreeOrder')==='name';
+    function cached(cache,key,read) {
+        if(!cache.has(key)) {
+            const pending=read();
+            cache.set(key,pending);
+            pending.catch(()=>{if(cache.get(key)===pending)cache.delete(key);});
+        }
+        return cache.get(key);
+    }
+    function status(workspace) {
+        const key=JSON.stringify(workspaceIdentity(workspace));
+        if(!changes.has(key)) {
+            const state={items:[]};
+            changes.set(key,state);
+            state.pending=(async()=>{
+                try {
+                    state.items=(readStatus ? await readStatus(workspace) : (await query(workspace,'local-changes')).items) || [];
+                } catch(error) {
+                    state.diagnostic=`DATABASE 本地改动读取失败：${error.message}`;
+                }
+                if(changes.get(key)===state && (state.items.length || state.diagnostic))onStatusChanged?.(workspace);
+                return state;
+            })();
+        }
+        return changes.get(key);
+    }
   function loadChanges(workspace) {
-    const key=JSON.stringify([getTool()?.toolHome,workspace.workspaceKey,workspace.root]);
-    if(!changes.has(key)) changes.set(key,query(workspace,'local-changes').then(result=>({items:result.items || []}),
-      error=>({items:[],diagnostic:`DATABASE 本地改动读取失败：${error.message}`})));
-    return changes.get(key);
+    return status(workspace).pending;
   }
   const identityArgs=record=>record.exportKey ? ['--export-key',record.exportKey]
     : ['--record-id',String(record.recordId),'--source-id='+record.sourceId];
@@ -95,13 +136,16 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
   async function children(workspace,item,{text,scope}={}) {
     if (!workspace.index?.ready) return [{kind:'message',label:'本地索引尚未建立，请先更新源码'}];
     if(!item) {
-      const [result,local]=await Promise.all([query(workspace,'catalog'),loadChanges(workspace)]);
+      const pending=status(workspace);
+      const result=await cached(roots,JSON.stringify(workspaceIdentity(workspace)),()=>query(workspace,'catalog'));
+      const local=result.branchCatalog ? pending : await pending.pending;
       const populated=new Set(result.categories);
       const modifiedTypes=new Set(local.items.map(entry=>entry.sourceType));
       const conflictTypes=new Set(local.items.filter(entry=>entry.needsMerge).map(entry=>entry.sourceType));
       const categories=Object.keys(MODULE_STYLES).map(key=>Object.keys(SOURCE_CATEGORIES)
         .find(type=>SOURCE_CATEGORIES[type]===key && populated.has(type))).filter(Boolean).map(sourceType=>({sourceType,branchKey:sourceType,kind:'legacy-database-category',workspace,
         label:MODULE_STYLES[SOURCE_CATEGORIES[sourceType]].label,navigationGroups:result.navigationGroups,
+        indexedBranch:result.branchCatalog && ['page','procedure'].includes(sourceType),deferredStatus:result.branchCatalog,
         modified:modifiedTypes.has(sourceType),conflict:conflictTypes.has(sourceType)}));
       if(text && !scope) await Promise.all(categories.map(category=>load(workspace,category)));
       return [...filterChildren(categories,text,undefined,scope),...(local.diagnostic ? [{kind:'message',label:local.diagnostic}] : []),...(result.exportIndexReady ? [] : [{
@@ -109,19 +153,48 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
         command:'gushenCompletion.reindexCalls',
       }])];
     }
+    if(item.indexedBranch && !text)return loadBranch(workspace,item);
     if(item.kind==='legacy-database-category') return filterChildren(await load(workspace,item),text,item,scope);
     if(item.children) return filterChildren(item.children,text,item,scope);
     if(item.kind!=='legacy-database-object' || item.record.sourceType!=='page') return [];
     const result=await loadFragments(workspace,item.record);
     const modified=new Set(result.modifiedPointers);
-    const raw={...item,kind:'legacy-database-preview',label:'查看原始 JSON',parent:item,modified:false,conflict:false,needsReview:false};
+    const raw={...item,kind:'legacy-database-preview',label:'查看原始 JSON',parent:item,modified:false,outOfScope:false,conflict:false,needsReview:false};
     return [raw,...result.fragments.map(fragment=>({...raw,...fragment,kind:'legacy-database-fragment',modified:modified.has(fragment.pointer)})),
       ...(result.diagnostic ? [{kind:'message',label:result.diagnostic}] : [])];
   }
+    async function loadBranch(workspace,item) {
+        const groups=item.groups || [];
+        const key=JSON.stringify([...workspaceIdentity(workspace),item.sourceType,groups]);
+        const {folders,records}=await cached(branches,key,async()=>{
+            const records=[];
+            let folders,after=0;
+            do {
+                const page=await query(workspace,'catalog','--type',item.sourceType,'--folders',JSON.stringify(groups),
+                    '--after',String(after),'--limit','500');
+                folders ||= page.folders;
+                records.push(...page.items);
+                after=page.next;
+            } while(after);
+            return {folders,records};
+        });
+        const modified=status(workspace).items.filter(entry=>entry.sourceType===item.sourceType);
+        const byPath=new Map(modified.map(entry=>[entry.sourcePath,entry]));
+        const sortByName=byName();
+        const directories=folders.map(({group,scopeCode})=>{
+            const child=folderNode(item,group,scopeCode,sortByName);
+            const [system,...path]=child.groups;
+            const prefix=[system,item.sourceType,...path].join('/')+'/';
+            const changes=modified.filter(entry=>entry.sourcePath.startsWith(prefix));
+            child.modified=changes.length>0;
+            child.conflict=changes.some(entry=>entry.needsMerge);
+            return child;
+        });
+        return sortChildren([...directories,...records.map(record=>objectNode(record,item,byPath.get(record.sourcePath)))],sortByName);
+    }
   async function load(workspace,item) {
-    const cacheKey=JSON.stringify([getTool()?.toolHome,workspace.workspaceKey,workspace.index?.generation,item.sourceType]);
-    if(!catalog.has(cacheKey)) {
-      const pending=(async()=>{
+    const cacheKey=JSON.stringify([...workspaceIdentity(workspace),item.sourceType]);
+    const records=await cached(catalog,cacheKey,async()=>{
         const records=[];
         let after=0;
         do {
@@ -130,17 +203,25 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
           after=page.next;
         } while(after);
         return records;
-      })();
-      catalog.set(cacheKey,pending);
-      pending.catch(()=>{if(catalog.get(cacheKey)===pending)catalog.delete(cacheKey);});
-    }
-    const [records,local]=await Promise.all([catalog.get(cacheKey),loadChanges(workspace)]);
+    });
+    const local=item.deferredStatus ? status(workspace) : await loadChanges(workspace);
     const modified=new Map(local.items.filter(entry=>entry.sourceType===item.sourceType).map(entry=>[entry.sourcePath,entry]));
-    return buildTree(records,item,vscode.workspace.getConfiguration?.('gushenCompletion')?.get('sourceTreeOrder')==='name',modified);
+    return buildTree(records,item,byName(),modified);
   }
   async function findSource(workspace,record) {
     const category=(await children(workspace)).find(item=>item.sourceType===record.sourceType);
     if(!category)return;
+    if(category.indexedBranch) {
+        const [system,kind,...parts]=record.sourcePath.split('/');
+        if(kind!==record.sourceType)return;
+        let parent=category;
+        for(const group of [system,...parts.slice(0,-2)]) {
+            parent=(await loadBranch(workspace,parent)).find(child=>child.branchKey===group);
+            if(!parent)return;
+        }
+        return (await loadBranch(workspace,parent)).find(child=>child.record?.sourcePath===record.sourcePath
+            && child.record.sourceId===record.sourceId);
+    }
     const visit=nodes=>{
       for(const node of nodes) {
         if(node.record?.sourcePath===record.sourcePath && node.record.sourceId===record.sourceId)return node;
@@ -174,7 +255,7 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
       const color = item.conflict ? 'gitDecoration.conflictingResourceForeground' : 'gitDecoration.modifiedResourceForeground';
       node.iconPath=new vscode.ThemeIcon(node.iconPath.id,new vscode.ThemeColor(color));
     }
-    node.description=[item.conflict?'C · 本地和谷神均有改动':item.needsReview?'待核对 · 基线未知':item.modified?'M · 本地修改':'',
+    node.description=[item.outOfScope?'已移出同步范围':item.conflict?'C · 本地和谷神均有改动':item.needsReview?'待核对 · 基线未知':item.modified?'M · 本地修改':'',
       item.inherited?'继承 · 只读':''].filter(Boolean).join(' · ') || undefined;
     const record=item.record;
     node.id=JSON.stringify([item.kind,item.id,item.workspace.workspaceKey,sourceType,record?.sourceId,record?.funId,
@@ -185,10 +266,12 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
       node.tooltip=[record.sourcePath,item.pointer].filter(Boolean).join('\n');
       if(!branch || item.kind==='legacy-database-object')node.command={command:'gushenCompletion.openLegacyDocument',title:'打开本地源码',arguments:[item]};
       if(item.kind==='legacy-database-object') {
+        if (item.outOfScope) node.command = {command:'gushenCompletion.handleExcludedDatabaseSource',
+            title:'处理已移出同步范围的源码', arguments:[item]};
         if(sourceType==='page')node.contextValue='guthonDatabasePage';
         if(sourceType==='procedure')node.contextValue='guthonDatabaseProcedure';
         if(['page','procedure'].includes(sourceType) && item.workspace.capabilities?.['workcopy.open'])
-          node.contextValue+=item.conflict || item.needsReview ? '.merge' : '.workcopy';
+          node.contextValue+=item.outOfScope ? '.excluded' : item.conflict || item.needsReview ? '.merge' : '.workcopy';
       }
     }
     return node;
@@ -243,7 +326,7 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
     if(!workspace.capabilities?.['workcopy.open'])throw new Error('当前项目没有 DATABASE Workcopy 能力');
     const record=item.record;
     if (diff) {
-        if (item.conflict || item.needsReview) return resolveConflict(workspace, record);
+        if (item.outOfScope || item.conflict || item.needsReview) return resolveConflict(workspace, record);
         return compareSource(workspace,item,true);
     }
     if (!workspace.databaseCheckout) {
@@ -259,14 +342,17 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
       throw new Error('请在源码分类、目录或过程包上同步');
     return {sourceType:item.sourceType,groups:item.groups || []};
   }
-  return {children,treeItem,open,search,workcopy,syncTarget,findSource,
+  return {children,treeItem,open,search,workcopy,syncTarget,findSource,loadChanges,
     refreshChanges(workspaceKey,paths) {
       changes.clear();
+      roots.clear();
+      branches.clear();
+      catalog.clear();
       for(const [key,entry] of fragments) {
         if((workspaceKey===undefined || entry.workspaceKey===workspaceKey) && (!paths || paths.has(entry.sourcePath)))fragments.delete(key);
       }
     },
-    refresh(){catalog.clear();changes.clear();fragments.clear();}};
+    refresh(){roots.clear();branches.clear();catalog.clear();changes.clear();fragments.clear();}};
 }
 
 module.exports={createDatabaseSourceTree};

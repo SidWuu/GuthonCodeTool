@@ -288,3 +288,53 @@ def assert_no_pending_publications(workspace):
         if (record["workspaceKey"] == workspace["workspaceKey"] and record["state"] == "PLATFORM_UNKNOWN"
                 and not any(path.with_suffix(path.suffix + suffix).is_file() for suffix in (".verified", ".rejected"))):
             raise CommandError("DATABASE_PUBLICATION_PENDING", "当前项目有待核验的源码上传，请先查询原操作")
+
+
+def register_recovery(document, previous, current):
+    """Called only after verifying the changed address against the original system mappings."""
+    key = previous["workspaceKey"]
+    old = previous["workspaceBinding"]
+    new = current["workspaceBinding"]
+    if old == new:
+        return
+    from common.workspace_registry import workspace_binding
+    from common.config_store import resolve_document
+
+    # A concurrent scope, schema or account change must never inherit this exception.
+    restored = {**current["datasource"], **{k: previous["datasource"][k] for k in ("host", "port")}}
+    config = resolve_document(previous["configDir"].parent, document)
+    if workspace_binding(config, {**current, "datasource": restored}) != old:
+        raise ValueError("除主机和端口外的项目来源已变化，不能迁移上传记录")
+    directory = previous["spaceRoot"] / "nexus" / "bridge" / "database-publication"
+    bindings = document["datasource"].get("publicationRecovery", {}).get(key, {})
+    pending = {}
+    for path in directory.glob("*.json.mirror"):
+        if path.is_symlink() or path.with_suffix(".verified").exists():
+            continue
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if record.get("workspaceKey") != key or record.get("state") != "MIRROR_PENDING":
+            continue
+        operation = record["operationId"]
+        original = record["databaseIdentity"]["workspaceBinding"]
+        if original == old or bindings.get(operation) == {"from": original, "to": old}:
+            pending[operation] = {"from": original, "to": new}
+    if pending:
+        document["datasource"].setdefault("publicationRecovery", {})[key] = pending
+    else:
+        document["datasource"].get("publicationRecovery", {}).pop(key, None)
+
+
+def check_recovery(config, workspace, operation_id, binding, identity=None, version=None):
+    key = workspace["workspaceKey"]
+    allowed = config.get("datasource", {}).get("publicationRecovery", {}).get(key, {}).get(operation_id)
+    if not operation_id or allowed != {"from": binding, "to": workspace["workspaceBinding"]}:
+        raise ValueError("发布以后项目来源或数据源配置已变化")
+    name = hashlib.sha256(f"{key}\n{operation_id}".encode()).hexdigest()
+    path = workspace["spaceRoot"] / "nexus" / "bridge" / "database-publication" / f"{name}.json.mirror"
+    if path.resolve() != path:
+        raise ValueError("上传回执路径包含链接")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if (record.get("operationId") != operation_id or record.get("workspaceKey") != key
+            or record.get("state") != "MIRROR_PENDING" or record["databaseIdentity"]["workspaceBinding"] != binding
+            or identity is not None and (record["databaseIdentity"] != identity or record["platformVersion"] != version)):
+        raise ValueError("原上传操作的身份或回读版本不一致")

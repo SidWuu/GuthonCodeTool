@@ -49,6 +49,10 @@ class ApiRequestTimeoutTest(WorkspaceCase):
                         if identity in identities:
                             continuations.wait()
                         data = [package(2)] if identity == "D1" else [page(identity, 2)]
+                    elif endpoint == "getPageModuleXml.htm":
+                        form = dict(parse_qsl(request.data.decode(), keep_blank_values=True))
+                        data = {"bean": {"pageId": form["pageId"], "pageType": 0,
+                                         "compScript": f"source {form['pageId']}"}, "version": "v1"}
                     else:
                         self.assertIn(endpoint, {"getTables.htm", "getViews.htm", "getSystemScripts.htm", "getConfigs.htm"})
                         data = []

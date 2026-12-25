@@ -38,6 +38,8 @@ from .workspace import active_scope, settings
 # Bump when source indexing or catalog projection changes require a fresh snapshot.
 _PULL_INDEX_VERSION = 1
 _PULL_INCREMENTAL_LIMIT = 200
+TREE_CATALOG_PAGE_SIZE = 500
+_TREE_CATALOG_PAGE_BYTES = 4 * 1024 * 1024
 
 
 def _bound(limit, offset, maximum=100):
@@ -1126,14 +1128,24 @@ def _result(workspace, conn, rows, limit, offset, key="items"):
     }
 
 
-def catalog(workspace, limit=100, offset=0):
-    _bound(limit, offset)
+def catalog(workspace, limit=100, offset=0, *, tree=False):
+    _bound(limit, offset, TREE_CATALOG_PAGE_SIZE if tree else 100)
     with closing(_connection(workspace)) as conn:
         rows = conn.execute(
             "SELECT c.*,json_extract(s.metadata_json,'$.pageSource') AS pageSource,json_extract(s.metadata_json,'$.nativeState') AS nativeState FROM api_source_catalog c LEFT JOIN gusen_source_record s ON s.source_path=c.path ORDER BY c.path,c.dataSourceId,c.sourceId,c.lineNumber LIMIT ? OFFSET ?",
             (limit + 1, offset),
         ).fetchall()
-        return _result(workspace, conn, rows, limit, offset, "objects")
+        result = _result(workspace, conn, rows, limit, offset, "objects")
+    if not tree:
+        return result
+    objects = result["objects"]
+    size = 0
+    for count, item in enumerate(objects):
+        size += len(json.dumps(item, ensure_ascii=False).encode("utf-8")) + 2
+        if count and size > _TREE_CATALOG_PAGE_BYTES:
+            result.update(objects=objects[:count], nextOffset=offset + count, complete=False, truncated=True)
+            break
+    return {**result, "treePageSize": TREE_CATALOG_PAGE_SIZE}
 
 
 def search(workspace, query, limit=20, offset=0, *, source_type=""):

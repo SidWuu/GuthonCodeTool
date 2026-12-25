@@ -97,7 +97,7 @@ test('competing confirms use the latest equivalent version for a single write', 
       assert.deepEqual(target, request.target);
       assert.deepEqual(evidence, {workspaceKey:request.workspaceKey, operationId:request.operationId,
         baseVersion:'db-v1', version:'v2', content:'candidate\n'});
-      if (!mirrorVisible) throw new Error('mirror temporarily unavailable');
+      if (!mirrorVisible) throw new Error('[COMMAND_FAILED] 源库连接被拒绝（localhost:3306），请检查数据库服务或端口转发');
       return {verified:true};
     },
   };
@@ -107,7 +107,10 @@ test('competing confirms use the latest equivalent version for a single write', 
   assert.equal(writes, 1);
   assert.equal(first.status(request.workspaceKey, request.operationId).reviewedVersion, 'v1');
   assert.equal(first.status(request.workspaceKey, request.operationId).expectedVersion, 'v1-current');
-  assert.equal((await other.verify(request.workspaceKey, request.operationId)).state, 'MIRROR_PENDING');
+  const pending = require('./database-publication').publicationStatus(await other.verify(request.workspaceKey, request.operationId));
+  assert.equal(pending.state, 'MIRROR_PENDING');
+  assert.equal(pending.reason, 'MIRROR_FAILED');
+  assert.match(pending.mirrorMessage, /源库连接被拒绝.*localhost:3306/);
   await assert.rejects(other.publish({ ...request, content: 'different' }), /已绑定/);
   mirrorVisible = true;
   assert.equal((await other.verify(request.workspaceKey, request.operationId)).state, 'VERIFIED');

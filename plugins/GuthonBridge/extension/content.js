@@ -580,7 +580,7 @@ function installTreeAutoScroll() {
     const button = event.target?.closest?.(
       ".location-bnt, .gd-function-head button, .function.head button, .procedure-script-editor button, .tool-menu.tool-box button, .work-context button"
     );
-    if (button) {
+    if (button && !button.classList.contains("guthon-bridge-procedure-locate")) {
       scheduleCurrentTreeScroll();
     }
   }, true);

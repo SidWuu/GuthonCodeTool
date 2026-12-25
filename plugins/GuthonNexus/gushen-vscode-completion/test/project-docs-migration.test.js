@@ -61,14 +61,14 @@ test('uses the registered target and stops when the current project changes duri
   const options = {
     workspace, getTool: () => ({ toolHome: f.home }), getCurrentWorkspace: async () => current,
     vscode: {
-      ProgressLocation: { Notification: 1 },
+      StatusBarAlignment: { Left: 1 },
       Uri: { file: fsPath => ({ fsPath, scheme: 'file' }) },
       window: {
         showOpenDialog: async options => {
           assert.equal(options.defaultUri.fsPath, f.backupWorkspace);
           return [{ scheme: 'file', fsPath: f.originalProject }];
         },
-        withProgress: async (_options, task) => task(),
+        createStatusBarItem: () => ({ show() {}, dispose() {} }),
         showInformationMessage: async message => message,
       },
     },

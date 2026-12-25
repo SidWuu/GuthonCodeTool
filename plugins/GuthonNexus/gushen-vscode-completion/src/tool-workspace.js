@@ -59,6 +59,29 @@ function windowToolHome(config, folders = []) {
   return directories.every(belongs) ? home : '';
 }
 
+async function muteWorkspaceSounds(vscode, folders) {
+    if (!folders?.length) return;
+    const nexus = vscode.workspace.getConfiguration('gushenCompletion');
+    const home = windowToolHome({ get: () => nexus.get('toolHome', '') }, folders);
+    if (!hasWorkspaceConfiguration(home)) return;
+
+    const settings = vscode.workspace.getConfiguration(undefined, null);
+    const scope = vscode.ConfigurationTarget.Workspace;
+    const volumeKey = ['accessibility.signalOptions.volume', 'audioCues.volume']
+        .find(key => typeof settings.inspect(key)?.defaultValue === 'number');
+    if (volumeKey && settings.get(volumeKey) !== 0) {
+        await settings.update(volumeKey, 0, scope);
+    }
+    const progressKey = 'accessibility.signals.progress';
+    const progress = settings.get(progressKey);
+    if (progress && progress.sound !== 'off') {
+        await settings.update(progressKey, { ...progress, sound: 'off' }, scope);
+    }
+    if (settings.get('terminal.integrated.enableBell') === true) {
+        await settings.update('terminal.integrated.enableBell', false, scope);
+    }
+}
+
 function workspaceSetupCard(folders, attachedHome) {
   if (hasWorkspaceConfigFiles(attachedHome)) {
     return { title: '工具入口不可用', message: '请为这个工作区选择可用的 GuthonCodeTool 后端。',
@@ -307,6 +330,7 @@ module.exports = {
   hasWorkspaceConfigFiles,
   prepareWorkspaceSetup,
   windowToolHome,
+  muteWorkspaceSounds,
   parentToolHome,
   workspaceSetupCard,
   promptWorkspaceCreation,

@@ -84,7 +84,9 @@ test('first open and expand clicks survive a tree refresh until the new view is 
   assert.deepEqual(calls,[['openProcedure',procedure]]);
   await tree.receive({type:'toggle',generation,id:rows[0].id});
   const current=messages.at(-1);
-  assert.deepEqual(current.rows.map(item=>item.label),['PAGE','脚本','过程函数']);
+  assert.equal(current.type,'branch');
+  assert.equal(current.id,rows[0].id);
+  assert.deepEqual(current.rows.map(item=>item.label),['脚本']);
   release();
   await refreshing;
   await tree.receive({type:'presented',generation:current.generation});
@@ -95,6 +97,45 @@ test('first open and expand clicks survive a tree refresh until the new view is 
   await tree.receive({type:'open',generation:current.generation,id:rows[1].id});
   assert.equal(calls.length,1);
   tree.dispose();
+});
+
+test('an expanded branch loads and collapses independently of another pending branch',async()=>{
+    const pages={label:'页面'},procedures={label:'过程函数'};
+    const calls=[],messages=[];
+    const disposable={dispose(){}};
+    let started,finish;
+    const pending=new Promise(resolve=>{finish=resolve;});
+    const reading=new Promise(resolve=>{started=resolve;});
+    const tree=new ViewTree({
+        vscode:{window:{registerWebviewViewProvider:()=>disposable}},
+        id:'gushenCompletion.sourceView',title:'项目源码',extensionPath:path.resolve(__dirname,'..'),
+        provider:{
+            async getChildren(item) {
+                calls.push(item?.label);
+                if(item===procedures){started();return pending;}
+                return item===pages?[{label:'子系统'}]:[pages,procedures];
+            },
+            getTreeItem:item=>({label:item.label,collapsibleState:Number(item===pages || item===procedures)}),
+        },
+    });
+    tree.resolveWebviewView({onDidDispose(){},webview:{onDidReceiveMessage:()=>disposable,
+        async postMessage(message){messages.push(structuredClone(message));}}});
+    await tree.receive({type:'ready'});
+    const {generation,rows:[page,procedure]}=messages.at(-1);
+    const toggle=id=>tree.receive({type:'toggle',generation,id});
+    const outstanding=toggle(procedure.id);
+    await reading;
+    assert.equal(messages.at(-1).loading,true);
+    await toggle(page.id);
+    assert.deepEqual(messages.at(-1).rows.map(row=>row.label),['子系统']);
+    await toggle(procedure.id);
+    finish([{label:'旧分支响应'}]);
+    await outstanding;
+    assert.deepEqual(calls,[undefined,'过程函数','页面']);
+    assert.equal(messages.filter(message=>message.type==='tree').length,1);
+    assert.equal(messages.at(-1).open,false);
+    assert.equal(tree.nodes.has(messages.find(message=>message.id===page.id && !message.loading).rows[0].id),true);
+    tree.dispose();
 });
 
 test('a click from the previous tree cannot open a removed or ambiguous node',async()=>{

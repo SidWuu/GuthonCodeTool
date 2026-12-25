@@ -786,7 +786,7 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
     const priorReadbacks = readbacks;
     await stopBridge();
     await startBridge(true, false);
-    choice = 'verify';
+    choice = isService || differs ? 'candidate' : 'verify';
     await openChanges();
     assert.deepEqual(errors, []);
     assert.match(messages.at(-1), differs ? /保存结果与上传候选不同.*查看上传回读差异/
@@ -903,6 +903,10 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
   assert.equal(JSON.stringify(operation).includes('提交候选'), false);
   assert.equal(fs.readFileSync(workcopy, 'utf8'), frozen);
   assert.match(submittedApproval.confirmationId, /^[a-z0-9-]{36}$/);
+  const competing = await bridge('/databaseProcedurePublish', {...submittedApproval, confirmationId:webcrypto.randomUUID()});
+  assert.equal(competing.state, 'NOT_WRITTEN');
+  assert.equal(competing.originalOperationId, operation.operationId);
+  assert.equal((await list()).operations.length, 1);
   assert.equal((await bridge('/databaseProcedurePublish', submittedApproval)).operationId, operation.operationId);
   assert.equal(writes, 1);
 
@@ -916,7 +920,13 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
   await openChanges();
   assert.deepEqual(errors, []);
   assert.match(messages.at(-1), /本地源码待核验更新.*继续检查上传结果/);
-  assert.equal((await list()).operations[0].state, 'MIRROR_PENDING');
+  const pendingRecord = (await list()).operations[0];
+  assert.equal(pendingRecord.state, 'MIRROR_PENDING');
+  assert.equal(pendingRecord.canCompareReadback, true);
+  const snapshots = await bridge('/databaseProcedureDifferences', {workspaceKey:key, operationId:operation.operationId});
+  assert.equal(snapshots.actualContent, platform.content);
+  assert.equal(snapshots.submittedContent, frozen.replaceAll('\r\n', '\n'));
+  assert.equal(writes, 1);
   for (const [command, input] of [['workspace-source-mode', {expectedMode:'database',sourceMode:'api'}],['workspace-delete', {}]]) {
     await assert.rejects(call(command, [], {workspaceKey:key, checkOnly:true, ...input}), /待核验的源码上传/);
   }
@@ -938,8 +948,12 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
     /数据源配置已变化/);
   assert.equal(fs.readFileSync(workcopy, 'utf8'), later);
   fs.writeFileSync(config, originalConfig);
+  const priorPreflights = preflightReceipts.length;
+  choice = 'candidate';
   await openChanges();
   assert.deepEqual(errors, []);
+  assert.equal(preflightReceipts.length, priorPreflights);
+  assert.deepEqual((await bridge('/databaseProcedureOperations', {workspaceKey:key, pendingOnly:true})).operations, []);
   assert.match(messages.at(-1), /谷神与本地源码均已更新.*上传后新增的本地修改已保留/);
   assert.equal(writes, 1);
   assert.equal(readbacks, readbacksBeforeMirror);

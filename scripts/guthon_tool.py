@@ -617,11 +617,19 @@ def run(
         print(json.dumps(config_store.info(home), ensure_ascii=False))
         return 0
     if command == "workspace-source-settings":
-        if extra_args or not selected_workspace:
-            raise SystemExit("workspace-source-settings 需要 --workspace 和 stdin JSON")
+        if extra_args:
+            raise SystemExit("workspace-source-settings 只接受 stdin JSON")
         from common.workspace_source_settings import run as source_settings
 
-        result = source_settings(home, selected_workspace, json.load(sys.stdin), gusen_hub)
+        payload = json.load(sys.stdin)
+        if not selected_workspace and isinstance(payload, dict) and payload.get("action") in (
+                "proxy-list", "proxy-test", "proxy-save", "proxy-delete"):
+            from common.database_proxy import configure
+            result = configure(home, "", payload)
+        else:
+            if not selected_workspace:
+                raise SystemExit("workspace-source-settings 需要 --workspace 和 stdin JSON")
+            result = source_settings(home, selected_workspace, payload, gusen_hub)
         print(json.dumps(result, ensure_ascii=False))
         return 0
     if command in {"workspace-create", "workspace-delete", "workspace-source-mode"}:

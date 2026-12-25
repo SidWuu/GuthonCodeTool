@@ -165,6 +165,18 @@ test('catalog tree loads every page and rejects a changing index generation',asy
   f.ui.invalidate('projects.a');f.ui.run=async(_key,_action,input)=>({indexGeneration:String(input.offset),objects:[],nextOffset:input.offset===0?100:null});
   await assert.rejects(f.ui.getChildren(),/索引已变化/);
 });
+test('source tree uses the larger catalog pages advertised by the backend',async()=>{
+    const f=fixture(),requests=[];
+    f.ui.run=async (_key,action,input)=>{
+        assert.equal(action,'catalog');
+        requests.push(input);
+        return {objects:[],indexGeneration:'current',treePageSize:500,nextOffset:input.offset ? null : 100};
+    };
+    f.ui.syncWorkspaces(['projects.a']);
+    await f.ui.getChildren();
+    assert.deepEqual(requests,[{limit:100,offset:0,tree:true},{limit:500,offset:100,tree:true}]);
+});
+
 test('catalog requests are shared, status redraws reuse them, and a new index generation invalidates them',async()=>{
   const f=fixture(),calls=[];let release,version='g1';const gate=new Promise(resolve=>{release=resolve;});
   f.ui.run=async(_key,action,input)=>{assert.equal(action,'catalog');calls.push([version,input.offset]);if(calls.length===1)await gate;

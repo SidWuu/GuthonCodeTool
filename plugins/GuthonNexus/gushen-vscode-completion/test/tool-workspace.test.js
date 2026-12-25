@@ -6,11 +6,59 @@ const test = require('node:test');
 const {
   prepareWorkspaceSetup,
   windowToolHome,
+  muteWorkspaceSounds,
   workspaceSetupCard,
   promptWorkspaceCreation,
   WindowWorkspaceSelection,
   workspaceActions,
 } = require('../src/tool-workspace');
+
+test('Nexus mutes IDE signal sounds and the terminal bell only in its local workspace', async t => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-workspace-sounds-'));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    const root = path.join(home, 'develop');
+    fs.mkdirSync(root);
+    fs.mkdirSync(path.join(home, 'config'));
+    fs.writeFileSync(path.join(home, 'config', 'guthon.json'), JSON.stringify({
+        schemaVersion: 3, workspaceDirectory: 'develop'
+    }));
+
+    for (const volumeKey of ['accessibility.signalOptions.volume', 'audioCues.volume']) {
+        const bell = 'terminal.integrated.enableBell';
+        const progress = 'accessibility.signals.progress';
+        const initialProgress = volumeKey === 'accessibility.signalOptions.volume'
+            ? { sound: 'auto', announcement: 'auto' } : undefined;
+        const values = { [volumeKey]: 70, [bell]: true, [progress]: initialProgress, 'editor.accessibilitySupport': 'on' };
+        const writes = [];
+        const nexus = { get: () => home, inspect: () => ({ workspaceValue: home }) };
+        const configuration = {
+            inspect(key) { return key === volumeKey ? { defaultValue: 70 } : undefined; },
+            get(key) { return values[key]; },
+            async update(key, value, scope) {
+                writes.push([key, value, scope]);
+                values[key] = value;
+            }
+        };
+        const vscode = {
+            ConfigurationTarget: { Global: 1, Workspace: 2 },
+            workspace: { getConfiguration: section => section === 'gushenCompletion' ? nexus : configuration }
+        };
+
+        await muteWorkspaceSounds(vscode, [path.join(home, 'unrelated')]);
+        await muteWorkspaceSounds(vscode, [root, path.join(home, 'unrelated')]);
+        await muteWorkspaceSounds(vscode, null);
+        assert.deepEqual(writes, []);
+
+        await muteWorkspaceSounds(vscode, [root]);
+        await muteWorkspaceSounds(vscode, [root]);
+        assert.deepEqual(writes, [
+            [volumeKey, 0, 2],
+            ...(initialProgress ? [[progress, { sound: 'off', announcement: 'auto' }, 2]] : []),
+            [bell, false, 2]
+        ]);
+        assert.equal(values['editor.accessibilitySupport'], 'on');
+    }
+});
 
 test('only the corresponding folders inherit the global data directory',()=>{
   const config={get:()=>'/work/old'};

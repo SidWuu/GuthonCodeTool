@@ -37,7 +37,7 @@ class DatabaseProcedureLinksTest(WorkspaceCase):
 
     def sync(self, selected, version):
         cursor = Mock()
-        cursor.fetchall.side_effect = [[], [self.row(version)], []]
+        cursor.fetchall.side_effect = [[], [self.row(version)], [], [self.row(version)]]
         remote = Mock()
         remote.cursor.return_value = nullcontext(cursor)
         scope = legacy_source._build_system_scope(self.systems, selected)

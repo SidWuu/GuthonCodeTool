@@ -13,6 +13,7 @@ const {SvnInheritanceView,SCHEME:SVN_INHERITANCE_SCHEME}=require('./svn/inherita
 const { showPullHistory } = require('./pull-history-view');
 const { createDatabaseSourceTree } = require('./database-source-tree');
 const {DatabaseSourceEditor,SCHEME:DATABASE_SCHEME,databaseEditIdentity,ownsWorkcopyDocument}=require('./database-source-editor');
+const {handleExcludedSource} = require('./database-excluded');
 const { DatabaseScm, changeLabel, changeState, sameSource } = require('./database-scm');
 const { UPLOAD_DISABLED } = require('./workspace-source-upload');
 const { showWorkspaceSearch } = require('./workspace-search');
@@ -36,7 +37,7 @@ function describeDatabaseConflicts(merge) {
     return [`发现 ${merge.conflictCount} 处三方合并冲突`, ...rows, ...(omitted > 0 ? [`另有 ${omitted} 处，打开差异继续核对`] : [])].join('\n');
 }
 
-function registerLegacyProjects({ vscode, context, getTool, processClient, sourceTree, getWorkspaces, getSelected, refreshProjects, runTool, getOutput, openToolDiagnostic, onStatus, databaseBridgeRequest, databasePublicationRequest, databasePublicationMode, reviewDatabaseUpload = selectUploadFiles }) {
+function registerLegacyProjects({ vscode, context, getTool, processClient, databaseStatusProcessClient, sourceTree, getWorkspaces, getSelected, refreshProjects, runTool, getOutput, openToolDiagnostic, onStatus, databaseBridgeRequest, databasePublicationRequest, databasePublicationMode, reviewDatabaseUpload = selectUploadFiles }) {
   const client = new ToolJsonClient({ getTool, processClient });
   const backend = new SvnBackendClient({ getTool, processClient });
   const catalog = new SvnCatalogTreeProvider({ vscode, backend, listSvnWorkspaces: async () => {
@@ -97,7 +98,13 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
   ];
   const run = (workspace, command, args, input) => client.run(workspace.workspaceKey, command, args, input);
   const readDatabaseChanges = async workspace => (await run(workspace,'legacy-source',['review-workcopies'])).items;
-  const databaseScm = new DatabaseScm(vscode, readDatabaseChanges);
+    const databaseStatusClient=databaseStatusProcessClient && new ToolJsonClient({getTool,processClient:databaseStatusProcessClient});
+    const readDatabaseStatus=databaseStatusClient && (async workspace=>{
+        const action=workspace.databaseCheckout ? 'review-workcopies' : 'local-changes';
+        return (await databaseStatusClient.run(workspace.workspaceKey,'legacy-source',[action])).items;
+    });
+  const databaseScm = new DatabaseScm(vscode, async workspace=>workspace.databaseCheckout && readDatabaseStatus
+    ? readDatabaseStatus(workspace) : readDatabaseChanges(workspace));
   const databaseSyncs = new Set();
   let databaseEditor,databaseRegistration,databaseWatch,svnCodeSaved;
   const pageEditors=new Map();
@@ -106,7 +113,17 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
     const scope = databaseScm.scope;
     if (!scope || scope.workspace.workspaceKey !== key || scope.home !== getTool()?.toolHome
         || databaseSyncs.has(databaseScope(scope.workspace,scope.home))) return;
-    try { await databaseScm.refresh(scope); }
+    try {
+        if(!readDatabaseStatus || !scope.workspace.databaseCheckout) {
+            await databaseScm.refresh(scope);
+            return;
+        }
+        const version=++scope.version;
+        const status=await databaseTree.loadChanges(scope.workspace);
+        if(databaseScm.scope!==scope || scope.version!==version)return;
+        if(status.diagnostic)throw new Error(status.diagnostic);
+        databaseScm.render(scope,status.items);
+    }
     catch (error) { getOutput?.()?.appendLine(`DATABASE 源代码管理刷新：${error.message}`); }
   }
   function refreshDatabaseChanges(key,paths) {
@@ -232,7 +249,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
     const reverting=action==='revert-preview' || action==='revert-confirm';
     const merging=action==='merge-preview' || action==='merge-confirm';
     const reapplying=action==='reapply-preview' || action==='reapply-confirm';
-    if (action==='edit-save' || publishing || reverting || merging || reapplying) assertSavedDatabaseWorkcopy(workspace, identity, action!=='edit-save');
+    if (action.startsWith('excluded-') || action==='edit-save' || publishing || reverting || merging || reapplying) assertSavedDatabaseWorkcopy(workspace, identity, action!=='edit-save');
     const {recordId,sourceId,sourcePath}=identity;
     const result = await run(workspace,'legacy-source',[action],{recordId,sourceId,sourcePath,...payload});
     if (result.receiptWarning) vscode.window.showWarningMessage(result.receiptWarning);
@@ -402,6 +419,20 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
       await checkScope();
       const fresh = (await readDatabaseChanges(workspace)).find(item => item.sourcePath === record.sourcePath
           && item.sourceId === record.sourceId && item.sourceType === record.sourceType);
+      if (fresh?.outOfScope) {
+          await checkScope();
+          const identity = databaseEditIdentity(workspace, {record:fresh}, home);
+          return handleExcludedSource({
+              vscode, workspace, record:fresh, checkScope, diffEditor:databaseDiffEditor,
+              request:(operation, payload) => databaseRequest(identity, operation, payload),
+              configure:() => action(workspace, 'scope'),
+              refresh:async () => {
+                  databaseTree.refresh();
+                  sourceTree.refresh();
+                  await refreshDatabaseScm(workspace.workspaceKey);
+              },
+          });
+      }
       if (!fresh || !(fresh.needsMerge || fresh.needsReview)) {
           return vscode.window.showInformationMessage('此源码没有需要处理的双边改动');
       }
@@ -468,6 +499,9 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
       if (result.state === 'MERGED') return vscode.window.showInformationMessage('本地合并已完成');
   }
   const databaseTree=createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelected,getTool,
+    readStatus:readDatabaseStatus,onStatusChanged:workspace=>{
+        if(selected?.workspaceKey===workspace.workspaceKey && selected?.root===workspace.root)sourceTree.refresh();
+    },
     edit:editDatabase,compareSource:compareDatabaseSource,resolveConflict:resolveDatabaseMerge,
     openCopy:(workspace,item)=>databaseCodeEditor().open(databaseEditIdentity(workspace,item,getTool()?.toolHome))});
   function sourceSettingsRequest(workspace) {
@@ -970,11 +1004,16 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
       PLATFORM_BASE_UNCHANGED:result.state === 'CLOSED_UNCHANGED'
           ? '可从「上传源码」重新审阅' : '已回读谷神，当前版本和正文仍与上传前一致',
       PAGE_DRAFT_PENDING:'谷神页面设计器里还有未保存的编辑。请先处理设计器中的草稿，再同步并审阅',
+      MIRROR_FAILED:result.mirrorMessage || '源库核验与本地更新失败',
+      MIRROR_VERSION_MISSING:'源库未查到谷神保存的版本，请检查源码连接、同步延迟及是否已有后续版本',
+      MIRROR_CONTENT_CHANGED:'源库正文与谷神回读不一致，请核对保存版本及源码差异',
       MIRROR_VERSION_CHANGED:workspace?.databaseCheckout ? '本地已同步到其他版本。请比较当前本地源码与同步基线'
         : '本地已同步到其他版本。请比较当前只读源码和本地工作副本',
       MIRROR_PATH_CHANGED:'该对象的本地源码路径已变化。请在当前项目重新查找该对象并核对同步范围',
     };
-    const pending = ['PLATFORM_UNKNOWN', 'MIRROR_PENDING'].includes(result.state)
+    const pending = result.state === 'MIRROR_PENDING'
+      ? '无需重新上传。处理后可重新核验，或从「本地修改 → 继续检查上传结果」恢复'
+      : result.state === 'PLATFORM_UNKNOWN'
       ? '请在「本地修改 → 继续检查上传结果」选择这次上传' : '';
     const differences = result.pageDifferences;
     const differenceSummary = Number.isSafeInteger(differences?.reviewCount) && Number.isSafeInteger(differences?.formatCount)
@@ -1002,18 +1041,50 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
       ].filter(Boolean).join(' · ');
   }
 
-  async function showDatabasePublication(workspace, result, title, timing) {
+  async function refreshPublications(workspace, results) {
+      const updated = results.filter(mirroredDatabasePublication);
+      if (!updated.length) return;
+      const paths = new Set(updated.map(result => result.sourcePath).filter(Boolean));
+      if (!paths.size) return refreshDatabaseChanges(workspace.workspaceKey);
+      await databaseChangesChanged(workspace.workspaceKey, paths);
+      await pageEditors.get('database')?.sourceChanged(workspace.workspaceKey, [...paths]);
+  }
+
+  async function showDatabasePublication(workspace, result, title, timing, scmScope) {
       const message = databasePublicationMessage(result, workspace);
       showSourceResult(workspace, title, [message, [databasePublicationEvidence(result), timing].filter(Boolean).join(' · ')]);
-      if (mirroredDatabasePublication(result)) {
-          await refreshDatabaseChanges(workspace.workspaceKey);
+      await refreshPublications(workspace, [result]);
+      // A non-modal notification can remain in the notification center indefinitely.
+      const notify = () => notifyDatabasePublication(workspace, result, message, scmScope);
+      if (!scmScope) return notify();
+      return {notify};
+  }
+
+  async function notifyDatabasePublication(workspace, result, message, scmScope) {
+      const pending = result.state === 'MIRROR_PENDING';
+      const retry = '重新核验并更新本地源码';
+      const compare = '查看上传回读差异';
+      const actions = pending ? [retry] : [];
+      if (workspace.databaseCheckout && result.canCompareReadback) actions.push(compare);
+      const home = getTool()?.toolHome;
+      if (!actions.length) return void vscode.window.showInformationMessage(message);
+      const choice = await vscode.window.showInformationMessage(message, ...actions);
+      if (!choice) return;
+      if (scmScope && databaseScm.scope !== scmScope) throw new Error('当前 DATABASE 项目已切换，请重新选择源码');
+      if (choice === compare) {
+          if (home !== getTool()?.toolHome) throw new Error('本地数据目录已切换，请重新查看上传回读差异');
+          return showDatabasePublicationDifferences(workspace, result);
       }
-      if (workspace.databaseCheckout && result.canCompareReadback) {
-          const choice = await vscode.window.showInformationMessage(message, '查看上传回读差异');
-          if (choice === '查看上传回读差异') return showDatabasePublicationDifferences(workspace, result);
-          return;
-      }
-      void vscode.window.showInformationMessage(message);
+      if (!pending || choice !== retry) return;
+      const verify = async () => {
+          await checkRecoveryScope(workspace, home, result);
+          const verified = await databasePublicationRequest(home, '/databaseProcedureVerify',
+              {workspaceKey:workspace.workspaceKey, operationId:result.operationId});
+          return showDatabasePublication(workspace, verified, 'DATABASE 上传核查结果', undefined, scmScope);
+      };
+      if (scmScope) return runDatabaseScmOperation(scmScope, 'verify', verify);
+      try { return await verify(); }
+      catch (error) { return vscode.window.showErrorMessage('处理上传记录失败 · ' + error.message); }
   }
 
   async function showDatabasePublicationDifferences(workspace, operation) {
@@ -1130,25 +1201,59 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
       const items = operations.filter(item => item.canCompareReadback);
       if (!items.length) return vscode.window.showInformationMessage('这个项目没有已核验的上传回读差异。');
       const selected = await vscode.window.showQuickPick(items.map(item => ({
-          label:databaseTargetLabel(item.target), detail:item.operationId, item,
+          label:databaseTargetLabel(item.target), description:databasePublicationLabel(item, workspace), detail:item.operationId, item,
       })), {title:'选择上传记录'});
       if (selected) return showDatabasePublicationDifferences(workspace, selected.item);
   }
 
-  async function verifyDatabaseUploads(workspace) {
+  async function pendingDatabaseUploads(workspace, home) {
+      const {operations} = await databasePublicationRequest(home, '/databaseProcedureOperations',
+          {workspaceKey:workspace.workspaceKey, pendingOnly:true});
+      return operations.filter(item => ['PLATFORM_UNKNOWN','MIRROR_PENDING'].includes(item.state)
+          && (!item.workspaceKey || item.workspaceKey === workspace.workspaceKey));
+  }
+
+  function uploadsForRecord(operations, record) {
+      return operations.filter(({target}) => {
+          if (record.sourceType === 'page') return target.pageId === record.sourceId;
+          if (record.sourceType !== 'procedure' || target.pageId || !record.funId || target.funId !== record.funId) return false;
+          return target.sourceId ? target.sourceId === record.sourceId : !!record.alias && target.procedureAlias === record.alias;
+      });
+  }
+
+  function uploadState(workspace, record, matches) {
+      if (matches.length > 1) return '多条上传记录待核验';
+      if (matches.length) return databasePublicationLabel(matches[0], workspace);
+      return changeState(record);
+  }
+
+  async function checkRecoveryScope(workspace, home, item) {
+      const current = getSelected ? await getSelected() : workspace;
+      if (home !== getTool()?.toolHome || current?.workspaceKey !== workspace.workspaceKey
+          || current.root !== workspace.root || current.checkoutPath !== workspace.checkoutPath
+          || current.sourceMode !== 'database') throw new Error('项目已切换，请回到原项目核验上传记录');
+      if (databaseSyncs.has(databaseScope(workspace, home))) throw new Error('当前项目正在同步，请稍后核验上传记录');
+      if (item.sourcePath) {
+          const record = {sourceId:item.target.sourceId || item.target.pageId, sourcePath:item.sourcePath,
+              sourceType:item.target.pageId ? 'page' : 'procedure'};
+          assertSavedDatabaseWorkcopy(workspace, databaseEditIdentity(workspace, {record}, home));
+      }
+  }
+
+  async function verifyDatabaseUploads(workspace, candidates, home = getTool()?.toolHome, scmScope) {
       const {workspaceKey} = workspace;
-      const home = getTool()?.toolHome;
       const request = (route, input) => {
           if (home !== getTool()?.toolHome) throw new Error('本地数据目录已切换，请重新核对上传结果');
           return databasePublicationRequest(home, route, input);
       };
-      const {operations} = await request('/databaseProcedureOperations', {workspaceKey});
-      const pending = operations.filter(item => ['PLATFORM_UNKNOWN', 'MIRROR_PENDING'].includes(item.state));
-      if (!pending.length) return vscode.window.showInformationMessage('这个项目没有等待检查的上传记录。');
-      const selected = await vscode.window.showQuickPick(pending.map(item => ({
+      const pending = candidates ?? await pendingDatabaseUploads(workspace, home);
+      if (!pending.length) return void vscode.window.showInformationMessage(candidates
+          ? '所选源码没有待核验记录。若谷神已包含本地改动，请同步所在节点后核对差异。'
+          : '这个项目没有等待检查的上传记录。');
+      const selected = candidates?.length === 1 ? [{item:candidates[0]}] : await vscode.window.showQuickPick(pending.map(item => ({
           label:databaseTargetLabel(item.target), description:databasePublicationLabel(item, workspace),
-          detail:item.operationId, item,
-      })), {title:'选择要继续检查的上传记录', canPickMany:true});
+          detail:[item.platformVersion && '谷神版本 ' + item.platformVersion, item.operationId].filter(Boolean).join(' · '), item,
+      })), {title:'选择要继续检查的上传记录', placeHolder:'勾选后按回车核验原记录，不会重新上传', canPickMany:true});
       if (!selected?.length) return;
 
       const results = [];
@@ -1163,6 +1268,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
                       {origins:[target.origin], systemId:target.systemId, dataSourceId:target.pageId ? undefined : target.dataSourceId});
                   input.contextId = tab.contextId;
               }
+              await checkRecoveryScope(workspace, home, item);
               outcome.result = await request('/databaseProcedureVerify', input);
           } catch (error) {
               outcome.error = error.message;
@@ -1181,6 +1287,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
           if (choice === close) {
               for (const outcome of unchanged) {
                   try {
+                      await checkRecoveryScope(workspace, home, outcome.item);
                       outcome.result = await request('/databaseProcedureVerify', {...outcome.input, closeUnchanged:true});
                   } catch (error) {
                       outcome.error = `未关闭上传记录 · ${error.message}`;
@@ -1189,10 +1296,8 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
           }
       }
 
-      if (results.length === 1 && !results[0].error) return showDatabasePublication(workspace, results[0].result, 'DATABASE 上传核查结果');
-      if (results.some(({result}) => mirroredDatabasePublication(result))) {
-          await refreshDatabaseChanges(workspace.workspaceKey);
-      }
+      if (results.length === 1 && !results[0].error) return showDatabasePublication(workspace, results[0].result, 'DATABASE 上传核查结果', undefined, scmScope);
+      await refreshPublications(workspace, results.map(outcome => outcome.result));
       showSourceResult(workspace, 'DATABASE 上传核查结果', [
           `核对 ${results.length} 项 · ${results.filter(({error}) => error).length} 项未能完成检查`,
           ...limitedResultLines(results, ({item, result, error}) => [
@@ -1318,12 +1423,18 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
           const title = `${identity.documentName} · 谷神最新源码 ↔ ${merged ? '三方合并候选' : workspace.databaseCheckout ? '本地源码' : 'Workcopy'}`;
           return showDatabaseDiff(identity, compare, title, {editable:!merged && (latestContent !== undefined || merge?.state === 'CONFLICT')});
       };
+      const pending = ['manual','closed'].includes(mode) && databasePublicationRequest
+          ? await pendingDatabaseUploads(workspace, home) : [];
+      const bySource = new Map(records.map(record => [record.sourcePath, uploadsForRecord(pending, record)]));
       let chosen = [...byPath.keys()];
       if (!scmScope) {
           const entries = records.map(record => ({path:record.sourcePath, name:record.name || record.funId,
-              type:categoryLabels[record.sourceType], state:changeState(record)}));
+              type:categoryLabels[record.sourceType], state:uploadState(workspace, record, bySource.get(record.sourcePath))}));
           chosen = await reviewDatabaseUpload(vscode, entries, async sourcePath => {
                   try {
+                      if (bySource.get(sourcePath)?.length) {
+                          return await compareDatabaseSource(workspace, {record:byPath.get(sourcePath)}, true);
+                      }
                       const review = await platformReview(sourcePath);
                       await showReview(review);
                       if (review.merge?.state === 'CONFLICT') {
@@ -1348,16 +1459,46 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
           outcomes.set(sourcePath, message);
           logFailure(message, sourcePath);
       };
+      const recovered = [];
       const completed = new Set();
       const paths = [...new Set(chosen)];
       for (const sourcePath of paths) {
           try {
+              const record = byPath.get(sourcePath);
+              if (!record) throw new Error('上传选择不属于当前项目的修改清单');
+              const matches = bySource.get(sourcePath);
+              if (matches.length) {
+                  const [item] = matches;
+                  if (matches.length !== 1 || item.state !== 'MIRROR_PENDING'
+                      || (item.sourcePath && item.sourcePath !== sourcePath) || !item.target.sourceId) {
+                      recordReviewOutcome(sourcePath, '存在未核验的原上传记录，未重新上传。请在「本地修改 → 继续检查上传结果」核对');
+                      continue;
+                  }
+                  await checkScope?.();
+                  await checkRecoveryScope(workspace, home, {...item, sourcePath});
+                  const result = await databasePublicationRequest(home, '/databaseProcedureVerify',
+                      {workspaceKey:workspace.workspaceKey, operationId:item.operationId});
+                  if (result.operationId !== item.operationId || result.workspaceKey !== workspace.workspaceKey) {
+                      throw new Error('原上传核验返回的项目或操作编号不一致');
+                  }
+                  const message = databasePublicationMessage(result, workspace);
+                  outcomes.set(sourcePath, message);
+                  log('仅核验原记录，未重新上传 · ' + message, sourcePath);
+                  if (mirroredDatabasePublication(result)) {
+                      if (result.state === 'VERIFIED' && result.workcopyState === 'CLEAN'
+                          && !result.pageDifferences?.reviewCount) {
+                          clearUploadedStage(sourcePath, record.sourceHash);
+                          completed.add(sourcePath);
+                      }
+                      recovered.push(result);
+                  }
+                  if (paths.length === 1) return await showDatabasePublication(workspace, result, 'DATABASE 上传核查结果', undefined, scmScope);
+                  continue;
+              }
               // Re-read the local candidate and the platform after any earlier diff was opened.
               let review = await platformReview(sourcePath);
               if (review.merge?.state === 'ALREADY_CURRENT') {
-                  clearUploadedStage(sourcePath, review.preview.sourceHash);
-                  completed.add(sourcePath);
-                  recordReviewOutcome(sourcePath, '谷神已包含本地改动，无需保存');
+                  recordReviewOutcome(sourcePath, '谷神已包含本地改动，未重新上传。没有匹配的待核验记录，请在源码树同步此节点后核对本地差异');
                   continue;
               }
               if (paths.length === 1 || review.latestContent !== undefined || review.merge) await showReview(review);
@@ -1392,8 +1533,10 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
       }
       const showResults = () => showSourceResult(workspace, 'DATABASE 上传结果', [
           `已完成 ${completed.size} 项 · 其余结果 ${paths.length - completed.size} 项 · 总耗时 ${elapsed()}`,
+          ...limitedResultLines([...outcomes], ([sourcePath, message]) => sourcePath + ' · ' + message),
       ]);
-      if (stagingChanged) await refreshDatabaseScm(workspace.workspaceKey);
+      if (recovered.length) await refreshPublications(workspace, recovered);
+      else if (stagingChanged) await refreshDatabaseScm(workspace.workspaceKey);
       if (!ready.length) return showResults();
 
       const confirm = mode === 'manual' ? '保存到谷神平台' : '确认模拟上传';
@@ -1423,7 +1566,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
       }
       log(`已确认${mode === 'manual' ? '上传' : '模拟上传'} · ${ready.length} 项`);
 
-      let verified = false;
+      const published = [];
       for (const {identity, approval, input, native, merge} of ready) {
           try {
               await checkScope?.();
@@ -1453,19 +1596,18 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
                   }
               }
               if (paths.length === 1) {
-                  return showDatabasePublication(workspace, result, 'DATABASE 上传结果', `${timing} · 总耗时 ${elapsed()}`);
+                  return showDatabasePublication(workspace, result, 'DATABASE 上传结果', `${timing} · 总耗时 ${elapsed()}`, scmScope);
               }
               log([databasePublicationMessage(result, workspace), evidence, timing]
                   .filter(Boolean).join(' · '), identity.sourcePath);
-              verified ||= mirroredDatabasePublication(result);
+              if (mirroredDatabasePublication(result)) published.push(result);
           } catch (error) {
               const message = failureText(`未收到 Bridge 保存结果 · 耗时 ${saveElapsed()}`, error);
               logFailure(`${message} · 请在「本地修改 → 继续检查上传结果」核对本次记录`, identity.sourcePath);
           }
       }
-      if (verified || stagingChanged) {
-          await refreshDatabaseChanges(workspace.workspaceKey);
-      }
+      if (published.length) await refreshPublications(workspace, published);
+      else if (stagingChanged) await refreshDatabaseScm(workspace.workspaceKey);
       return showResults();
   }
 
@@ -1520,14 +1662,31 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
       }
   }
 
+  async function runDatabaseScmOperation(scope, operation, run) {
+      if (scope.activeOperation) {
+          throw new Error('当前项目正在审阅或处理 DATABASE 源码，请等待本次操作结束');
+      }
+      scope.activeOperation = operation;
+      let result;
+      try {
+          result = await run();
+      } finally {
+          scope.activeOperation = undefined;
+      }
+      if (!result?.notify) return result;
+      void result.notify().catch(error => vscode.window.showErrorMessage('处理上传记录失败 · ' + error.message));
+  }
+
   async function databaseScmAction(action, args) {
+      const upload = action === 'upload' || action === 'upload-all';
+      // A repeated click may refer to a row already removed by the upload refresh.
+      if (upload && databaseScm.scope?.activeOperation === 'upload') return;
       // VS Code appends preserveFocus when it runs a resource row's open command.
       const fromRow = action === 'diff' && args.length === 2 && typeof args[1] === 'boolean';
       const editorOptions = fromRow ? {preserveFocus:args[1]} : undefined;
       const { scope, paths, all, group } = databaseScm.selection(fromRow || action === 'open' ? args.slice(0, 1) : args);
       const { workspace, home } = scope;
       const selectedChanges = scope.changes;
-      const upload = action === 'upload' || action === 'upload-all';
       const staged = upload ? new Map(scope.staged) : undefined;
       const uploadGroup = action === 'upload' ? group || (all ? staged.size ? 'staged' : 'unstaged' : undefined) : undefined;
       const checkScope = async () => {
@@ -1539,8 +1698,8 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
               throw new Error('当前 DATABASE 项目已切换，请重新选择源码');
           }
       };
-      await checkScope();
       if (action === 'open') {
+          await checkScope();
           if (all || group || paths.length !== 1) throw new Error('请选择一项 DATABASE 源码打开');
           const item = await databaseTree.findSource(workspace, selectedChanges.get(paths[0]));
           await checkScope();
@@ -1548,25 +1707,35 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
           return sourceTree.openSourceNode(workspace.workspaceKey, item);
       }
       if (action === 'refresh') {
+          await checkScope();
           if (!databaseSyncs.has(databaseScope(workspace,home))) return databaseScm.refresh(scope);
           return;
       }
       if (action === 'merge') {
+          await checkScope();
           if (all || group || paths.length !== 1) throw new Error('请选择一项 DATABASE 源码处理冲突');
           return resolveDatabaseMerge(workspace, selectedChanges.get(paths[0]));
       }
       if (action === 'diff' && paths.length === 1) {
+          await checkScope();
           const record = selectedChanges.get(paths[0]);
-          if (record.needsMerge || record.needsReview) return resolveDatabaseMerge(workspace, record);
+          if (record.outOfScope || record.needsMerge || record.needsReview) return resolveDatabaseMerge(workspace, record);
           return compareDatabaseSource(workspace, { record }, true, false, editorOptions);
       }
-      if (scope.mutating) throw new Error('当前项目正在审阅或处理 DATABASE 源码，请等待本次操作结束');
-      scope.mutating = true;
-      try {
+      return runDatabaseScmOperation(scope, upload ? 'upload' : action, async () => {
+          await checkScope();
+          if (action === 'verify') {
+              if (all) return await verifyDatabaseUploads(workspace, undefined, home, scope);
+              const pending = await pendingDatabaseUploads(workspace, home);
+              await checkScope();
+              const matches = new Set(paths.flatMap(path => uploadsForRecord(pending, selectedChanges.get(path))));
+              return await verifyDatabaseUploads(workspace, [...matches], home, scope);
+          }
           const fresh = await readDatabaseChanges(workspace);
           await checkScope();
           const wanted = new Set(paths);
           const records = fresh.filter(record => {
+              if (record.outOfScope && action !== 'diff') return false;
               const sourcePath = record.sourcePath;
               if (uploadGroup === 'staged') return sameSource(record, staged.get(sourcePath));
               if (uploadGroup === 'unstaged') return !staged.has(sourcePath);
@@ -1593,6 +1762,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
                   label: changeLabel(record), description: changeState(record), detail: record.sourcePath, record,
               })), { title: '查看 DATABASE 源码差异' });
               await checkScope();
+              if (picked?.record.outOfScope) return resolveDatabaseMerge(workspace, picked.record);
               if (picked) return compareDatabaseSource(workspace, picked, true);
               return;
           }
@@ -1605,9 +1775,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
           const mode = await getDatabasePublicationMode(workspace, home);
           await checkScope();
           return await uploadDatabaseSources(workspace, records, mode, { checkScope, scmScope:scope, staged });
-      } finally {
-          scope.mutating = false;
-      }
+      });
   }
 
   const getDatabasePublicationMode = (workspace, home) => databasePublicationRequest
@@ -1634,10 +1802,29 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
         if (workspace.sourceMode === 'database') {
           const publicationMode = await getDatabasePublicationMode(workspace, getTool()?.toolHome);
           const items = await readDatabaseChanges(workspace);
-          if (name === 'upload') return await uploadDatabaseSources(workspace, items, publicationMode);
+          if (name === 'upload') {
+              const eligible = items.filter(record => !record.outOfScope);
+              if (eligible.length !== items.length) void vscode.window.showInformationMessage('已跳过移出同步范围的源码，请在本地修改中单独处理');
+              if (!eligible.length && items.length) return;
+              return await uploadDatabaseSources(workspace, eligible, publicationMode);
+          }
+          const home = getTool()?.toolHome;
+          let pending = [];
+          let unavailable = !['manual','closed'].includes(publicationMode);
+          if (items.length && ['manual','closed'].includes(publicationMode) && databasePublicationRequest) {
+              try { pending = await pendingDatabaseUploads(workspace, home); }
+              catch (error) {
+                  unavailable = true;
+                  getOutput?.()?.appendLine('无法读取上传记录 · ' + error.message);
+              }
+          }
           const picked = await vscode.window.showQuickPick([
-            ...items.map(record => ({label:record.name || record.funId,detail:record.sourcePath,
-              description:record.needsMerge?'本地和谷神均有改动':record.needsReview?'历史基线未知，待核对':'可审阅上传',record})),
+            ...items.map(record => {
+              const matches = uploadsForRecord(pending, record);
+              const description = matches.length || unavailable || record.outOfScope || record.needsMerge || record.needsReview
+                ? uploadState(workspace, record, matches) : '可审阅上传';
+              return {label:record.name || record.funId,detail:record.sourcePath,description,record,matches};
+            }),
             ...(['manual', 'closed'].includes(publicationMode) && databasePublicationRequest
               ? [{label:'继续检查上传结果', verify:true}] : []),
             ...(workspace.databaseCheckout && databasePublicationRequest
@@ -1645,10 +1832,25 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
             ...(!workspace.databaseCheckout ? [{label:'按目录打开已有 Workcopy',description:'查看、比较或导出其他副本'}] : []),
           ], {title:`${workspace.displayName} · DATABASE 本地源码变更`});
           if (!picked) return;
-          if (picked.verify) return await verifyDatabaseUploads(workspace);
+          if (picked.verify) return await verifyDatabaseUploads(workspace, undefined, home);
           if (picked.differences) return await selectDatabasePublicationDifferences(workspace);
           if (picked.record) {
-            if (picked.record.needsMerge || picked.record.needsReview) return await resolveDatabaseMerge(workspace, picked.record);
+            if (picked.matches?.length) {
+              const [item] = picked.matches;
+              const action = await vscode.window.showQuickPick([
+                {label:'核验原上传记录并更新本地基线', verify:true, detail:'只检查原操作，保留上传后的本地修改，不会再次上传'},
+                ...(picked.matches.length === 1 && item.canCompareReadback
+                  ? [{label:'查看上传回读差异', differences:true}] : []),
+                {label:'查看本地修改', compare:true},
+              ], {title:picked.label + ' · ' + picked.description, placeHolder:item.operationId});
+              if (!action) return;
+              if (action.verify) return await verifyDatabaseUploads(workspace, picked.matches, home);
+              if (action.differences) {
+                  if (home !== getTool()?.toolHome) throw new Error('数据目录已切换，请重新选择源码');
+                  return await showDatabasePublicationDifferences(workspace, item);
+              }
+            }
+            if (picked.record.outOfScope || picked.record.needsMerge || picked.record.needsReview) return await resolveDatabaseMerge(workspace, picked.record);
             return await compareDatabaseSource(workspace, picked, true, true);
           }
         }
@@ -1738,7 +1940,10 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
     watcher.sync(svnWorkspaces);
     scopedScm.syncWorkspaces(manifest(workspace) && workspace.workingCopies?.length ? [workspace] : []);
     catalog.refreshRoots();
-    if (workspace?.sourceMode === 'database') await refreshDatabaseScm(workspace.workspaceKey);
+    if (workspace?.sourceMode === 'database') {
+        if(workspace.databaseCheckout && readDatabaseStatus)void refreshDatabaseScm(workspace.workspaceKey);
+        else await refreshDatabaseScm(workspace.workspaceKey);
+    }
     if (manifest(workspace) && workspace.workingCopies?.length && workspace.capabilities?.['svn.status']) {
       try { await scopedScm.refresh(workspace); }
       catch (error) { if (selected === workspace) vscode.window.showWarningMessage(`SVN 本地状态读取失败：${error.message}`); }
@@ -1853,6 +2058,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, sourc
     svnCodeSaved?.dispose();
     for(const editor of pageEditors.values())editor.dispose();
     databaseWatch?.dispose();databaseRegistration?.dispose();databaseEditor?.dispose();databaseScm.dispose();
+    databaseStatusProcessClient?.dispose();
     watcher.dispose();scopedScm.dispose();catalog.dispose();virtualFs.dispose();inheritedSource.dispose();svnDiffEditor.dispose();databaseDiffEditor.dispose();databasePageDiffEditor.dispose();
   }});
   return { action, databaseScmAction, login, sync, children, treeItem, openLocal, openWorkcopy:databaseTree.workcopy,

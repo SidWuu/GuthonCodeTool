@@ -188,6 +188,69 @@ class WorkspaceRegistrationTest(WorkspaceCase):
         self.assertEqual(self.tool("workspaces")["workspaces"], [])
 
 
+class DatabaseAddressTest(WorkspaceCase):
+    def test_bound_project_address_change(self):
+        workspace = self.register("database")
+        key = workspace["workspaceKey"]
+        def request(action, **fields):
+            return self.tool("workspace-source-settings", key=key, payload={"action": action, **fields})
+
+        old = dict(type="mysql", host="office", port=3306, database="master", username="reader", password="fixture")
+        save = self.enterContext(patch("common.database_readonly.set_password"))
+        request("save", revision=request("show")["revision"], sourceMode="database", connection=old)
+        doc = config_store.read(self.home)
+        mappings = {"trade": {"system_id": "S", "data_source_id": "D"}}
+        doc["workspaces"][key]["systems"] = {"include": {"mappings": mappings}}
+        config_store.write(self.home, doc)
+        local = workspace["checkoutPath"] / "local.txt"
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_text("edit")
+        args = dict(revision=request("show")["revision"], sourceMode="database")
+        from common.database_source_publish import check_recovery
+        import hashlib
+        binding = gusen_hub.resolve_workspace(gusen_hub.load_config(), key)["workspaceBinding"]
+        operation = "a" * 64
+        directory = workspace["spaceRoot"] / "nexus/bridge/database-publication"
+        directory.mkdir(parents=True, exist_ok=True)
+        filename = hashlib.sha256(f"{key}\n{operation}".encode()).hexdigest() + ".json.mirror"
+        identity = {"workspaceBinding": binding, "source_id": "fn"}
+        (directory / filename).write_text(json.dumps({"operationId": operation, "workspaceKey": key,
+            "databaseIdentity": identity, "state":"MIRROR_PENDING", "platformVersion":"v2"}))
+        new = dict(old, host="travel", port=13306)
+        read = self.enterContext(patch.object(legacy_source, "read_database_systems"))
+        row = dict(SYSTEM_ID="S", DATA_SOURCE_ID="D", SYSTEM_ALIAS_ID="trade", SYSTEM_NAME="Trade")
+        save.reset_mock()
+        with self.assertRaisesRegex(SystemExit, "仅修改"):
+            request("save", connection=dict(new, database="other"), **args)
+        for rows in ([], [dict(row, DATA_SOURCE_ID="other")], [dict(row, SYSTEM_ID="other")]):
+            read.return_value = rows
+            with self.assertRaisesRegex(SystemExit, "不一致"):
+                request("save", connection=new, **args)
+        read.side_effect = OSError()
+        with self.assertRaisesRegex(SystemExit, "无法核对"):
+            request("save", connection=new, **args)
+        self.assertEqual(doc, config_store.read(self.home))
+        save.assert_not_called()
+        read.side_effect = None
+        read.return_value = [row]
+        request("save", connection=new, **args)
+        config = gusen_hub.load_config()
+        changed = gusen_hub.resolve_workspace(config, key)
+        check_recovery(config, changed, operation, binding, identity, "v2")
+        request("publication-recovery", operationId=operation, binding=binding)
+        for op, value, version in [(operation, identity, "v3"), ("b"*64, identity, "v2"),
+                                   (operation, dict(identity, source_id="other"), "v2")]:
+            with self.assertRaises(ValueError):
+                check_recovery(config, changed, op, binding, value, version)
+        with self.assertRaises(ValueError):
+            check_recovery(config, dict(changed, workspaceBinding=binding), operation, binding)
+        self.assertEqual(new, read.call_args.args[0]["datasource"])
+        self.assertEqual({k: v for k, v in new.items() if k != "password"}, request("show")["connection"])
+        self.assertEqual(local.read_text(), "edit")
+        self.assertEqual(request("show")["systemAliases"], ["trade"])
+        save.assert_called_once()
+
+
 class SourceUploadSettingsTest(WorkspaceCase):
     def settings(self, workspace, **payload):
         return self.tool("workspace-source-settings", key=workspace["workspaceKey"],
@@ -971,7 +1034,11 @@ class DatabaseWorkcopyBaselineTest(LegacyDatabaseWorkspaceCase):
               patch.object(legacy_source, "resolve_system_scope", return_value={"data_source_ids": ["DS-1"]}),
               patch.object(legacy_source, "_included", return_value=True)):
             cursor.fetchall.return_value = [row]
-            self.assertEqual({"verified": False}, sync_verified_source(workspace, config, identity,
+            with patch.object(legacy_source, "db_connect", side_effect=ConnectionRefusedError()):
+                with self.assertRaisesRegex(ValueError, r"源库连接被拒绝（localhost:3306）"):
+                    sync_verified_source(workspace, config, identity, base_version="v1", database_version="v2",
+                                         content=saved, readback_datasource=("fixture", {"host":"localhost", "port":3306}))
+            self.assertEqual({"verified": False, "reason":"MIRROR_VERSION_MISSING"}, sync_verified_source(workspace, config, identity,
                                                                          base_version="v1", database_version="v2", content=saved))
             self.assertEqual("#return('old')", mirror.read_text(encoding="utf-8"))
             cursor.fetchall.return_value = [{**row, "version_mac": "v2", "source_content": saved}]

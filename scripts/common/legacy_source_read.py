@@ -1,5 +1,6 @@
 """Bounded local catalog and caller queries for the legacy index."""
 import json
+import os
 from pathlib import Path
 
 from common import legacy_source as hub
@@ -46,10 +47,7 @@ def _record(workspace, row, scope_codes=None):
               "sourcePath": row["source_path"], "workingCopyId": row["working_copy_id"]}
     if workspace["sourceMode"] == "database":
         relative = target.relative_to(workspace["readonlyDir"].resolve()).as_posix()
-        parts = relative.split("/")
-        groups = parts[:-2]
-        if len(groups) >= 2 and groups[1] in {"page", "procedure"}:
-            del groups[1]
+        groups = _database_groups(relative.split("/")[:-2])
         result.update(sourcePath=relative, groups=groups)
         page = row["source_table"] == "page"
         needs_scope_code = scope_codes is not None and groups and groups[0] not in scope_codes
@@ -77,7 +75,61 @@ def _record(workspace, row, scope_codes=None):
     return result
 
 
-def catalog(workspace, *, source_type="", after=0, limit=100, config=None):
+def _database_groups(directories):
+    if len(directories) > 1 and directories[1] in {"page", "procedure"}:
+        return [*directories[:1], *directories[2:]]
+    return directories
+
+
+def _checkout_catalog_branch(workspace, conn, source_type, groups, after, limit):
+    root = workspace["readonlyDir"].resolve()
+    folder = root.joinpath(*(groups[:1] + [source_type] + groups[1:])) if groups else root
+    if not folder.is_dir() or folder.resolve() != folder:
+        return {"folders": [], "items": [], "next": None}
+    prefixes = [str(folder) + os.sep]
+    index_root = hub.ROOT.resolve()
+    if folder != index_root and folder.is_relative_to(index_root):
+        prefixes.append(str(folder.relative_to(index_root)) + os.sep)
+    matches = " OR ".join("substr(local_path,1,length(?))=?" for _ in prefixes)
+    rows = conn.execute(
+        f"""SELECT {RECORD_COLUMNS}, system_id, data_source_id FROM gusen_source_record
+            WHERE scope_id=? AND provider='database' AND source_table=? AND record_id>?
+            AND ({matches}) ORDER BY record_id""",
+        (workspace["scopeId"], source_type, after, *(prefix for value in prefixes for prefix in (value, value))),
+    )
+    folders, items = {}, []
+    filename = "raw.json" if source_type == "page" else "source.vm"
+    next_record = None
+    for row in rows:
+        indexed = row["local_path"]
+        prefix = next(value for value in prefixes if indexed.startswith(value))
+        parts = indexed[len(prefix):].split(os.sep)
+        if any(part in {"", ".", ".."} for part in parts):
+            continue
+        directories = parts[:-2] if parts[-1] == filename else parts[:-1]
+        if not groups:
+            if directories[1:2] != [source_type]:
+                continue
+            directories = _database_groups(directories)
+        if directories:
+            if not after:
+                name = directories[0]
+                if name not in folders:
+                    child = folder / name if groups else root / name / source_type
+                    code = row["system_id" if source_type == "page" else "data_source_id"]
+                    folders[name] = ({"group": name, "scopeCode": code or ""}
+                                     if child.is_dir() and child.resolve() == child else None)
+            continue
+        if next_record is None and (record := _record(workspace, row)):
+            if len(items) == limit:
+                next_record = items[-1]["recordId"]
+            else:
+                items.append(record)
+    return {"folders": [value for value in folders.values() if value is not None],
+            "items": items, "next": next_record}
+
+
+def catalog(workspace, *, source_type="", after=0, limit=100, config=None, groups=None):
     database = workspace["sourceMode"] == "database"
     if source_type and source_type not in (DATABASE_TYPES if database else SOURCE_TYPES):
         raise ValueError("Unsupported source category")
@@ -88,6 +140,13 @@ def catalog(workspace, *, source_type="", after=0, limit=100, config=None):
     conditions = "scope_id=? AND provider=?"
     args = [workspace["scopeId"], workspace["sourceMode"]]
     with hub.index_connection(workspace, action="local-catalog") as conn:
+        if groups is not None:
+            if (not database or not workspace.get("databaseCheckout") or source_type not in {"page", "procedure"}
+                    or not isinstance(groups, list) or any(
+                        not isinstance(part, str) or not part or part in {".", ".."} or "/" in part or "\\" in part
+                        or Path(part).anchor for part in groups)):
+                raise ValueError("Invalid DATABASE catalog branch")
+            return _checkout_catalog_branch(workspace, conn, source_type, groups, after, limit)
         indexed_exports = database and exports.available(conn)
         if not source_type:
             rows = conn.execute(
@@ -99,6 +158,7 @@ def catalog(workspace, *, source_type="", after=0, limit=100, config=None):
             result = {"categories": [category for category in (DATABASE_TYPES if database else SOURCE_TYPES) if category in categories]}
             if database:
                 result["exportIndexReady"] = indexed_exports
+                result["branchCatalog"] = bool(workspace.get("databaseCheckout"))
                 if config is not None:
                     from common.source_tree_order import local_navigation_groups
 
@@ -178,15 +238,18 @@ def local_changes(workspace, *, include_records=False):
 
                 baseline = read(workspace, row)
                 current = target.read_bytes()
-                if baseline is not None and same_workcopy_source(row, baseline.content, current):
+                outside = row["status"] == "OUT_OF_SCOPE"
+                if not outside and baseline is not None and same_workcopy_source(row, baseline.content, current):
                     continue
                 item = _record(workspace, row) if include_records else {
                     "sourceType": row["source_table"], "sourcePath": relative,
                 }
                 if item:
-                    trusted = baseline is not None and baseline.version == row["version_mac"]
-                    item.update(trustedBaseline=trusted, needsMerge=trusted and baseline.ancestor is not None,
-                                needsReview=not trusted or row["status"] == "OUT_OF_SCOPE")
+                    trusted = baseline is not None and baseline.version == (row["version_mac"] or "")
+                    item.update(trustedBaseline=trusted, needsMerge=not outside and trusted and baseline.ancestor is not None,
+                                needsReview=not outside and not trusted)
+                    if outside:
+                        item["outOfScope"] = True
                     if include_records:
                         item["sourceHash"] = _digest(current)
                     items.append(item)

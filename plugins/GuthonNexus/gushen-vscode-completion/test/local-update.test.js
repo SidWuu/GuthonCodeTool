@@ -120,6 +120,7 @@ test('real local VSIX includes and loads the JSONC runtime and its license', asy
   fs.writeFileSync(path.join(f.nexus,'src/main.js'),"module.exports=()=>require('jsonc-parser').parse('{/*comment*/\\\"answer\\\":42,}');\n");
   const local=localRelease(f.source),prepared=await prepareLocalUpdate(local,[{id:'nexus',update:true}],path.join(f.home,'updates'),{packager});
   const entries=readArchive(prepared.files[ASSETS.nexus]);
+  assert.deepEqual(entries.get('extension/readme.md').data(),local.nexusFiles.get('readme.md'));
   assert.ok(entries.has('extension/node_modules/jsonc-parser/LICENSE.md'));
   for(const [name,bytes] of local.nexusFiles) if(name.startsWith('node_modules/jsonc-parser/')) assert.deepEqual(entries.get('extension/'+name)?.data(),bytes,name);
   const installed=path.join(f.home,'extracted');
@@ -187,10 +188,9 @@ test('an incomplete development source reports the missing file and opens the ru
   const messages = [], commands = [];
   const center = createUpdateCenter({
     vscode: {
-      StatusBarAlignment: { Right: 1 }, ProgressLocation: { Notification: 1 }, env: {},
+      StatusBarAlignment: { Right: 1, Left: 2 }, env: {},
       window: {
         createStatusBarItem: () => ({ show() {}, dispose() {} }),
-        withProgress: (_options, action) => action(),
         showErrorMessage: async (message, action) => { messages.push(message); return action; },
       },
       workspace: { getConfiguration: () => ({ get: (key, fallback) => values[key] ?? fallback }) },
