@@ -1,7 +1,6 @@
 """Read bounded source fragments for the browser's relation lookup."""
 
 from contextlib import closing
-import json
 import re
 
 from common.operation_control import checkpoint
@@ -46,8 +45,14 @@ def query(workspace, request):
         source_id = _require(target, "procedureId", PROCEDURE_ID)
         scope_column, scope_value = "data_source_id", _require(target, "dataSourceId", SCOPE_ID)
         token, fun_id = _require(target, "alias", ALIAS), _require(target, "funId", FUN_ID)
+    elif kind in ("table", "view", "system-script", "bill-type"):
+        raw_name = target.get("name") or target.get("sourceId") or target.get("tableName") or ""
+        if not isinstance(raw_name, str) or not re.fullmatch(r"[A-Za-z0-9_.$:-]{1,128}", raw_name):
+            raise ValueError(f"调用关系缺少有效的 {kind} 标识")
+        source_id, token, fun_id = raw_name, raw_name, ""
+        scope_column, scope_value = "", ""
     else:
-        raise ValueError("仅支持服务组件和过程函数调用关系")
+        raise ValueError("仅支持服务组件、过程函数、表、视图、系统脚本和单据类型调用关系")
     if direction not in ("up", "down"):
         raise ValueError("无效的调用关系方向")
     api = workspace["sourceMode"] == "api"
@@ -55,15 +60,57 @@ def query(workspace, request):
     scope_id = workspace["workspaceKey"] if api else workspace["scopeId"]
     parameters = [scope_id]
     conditions = [
-        "s.scope_id=?", "s.status='OK'", "s.source_table IN ('page','procedure')",
+        "s.scope_id=?", "s.status='OK'", "s.source_table IN ('page','procedure','view','system-script','bill-type')",
         "(f.fragment_type IS NULL OR f.fragment_type <> 'fields')",
     ]
     product_columns = "NULL AS product, 0 AS product_indexed_chars, 0 AS product_total_chars"
     product_join = ""
+    indexed_relations = []
+    evidence_source = "body-scan"
     with _connection(workspace) as conn:
+        has_invoke = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE name='gusen_invoke_call'").fetchone())
+        if has_invoke and direction == "up" and kind in ("page", "procedure"):
+            if kind == "procedure":
+                inv_rows = conn.execute(
+                    """SELECT s.source_table, s.source_id, s.source_alias_id, s.fun_id, s.source_name,
+                              s.system_id, s.data_source_id, c.json_path, c.line_no, c.invoke_type
+                       FROM gusen_invoke_call c JOIN gusen_source_record s ON s.record_id=c.source_record_id
+                       WHERE s.scope_id=? AND s.status='OK' AND c.target_alias_id=? AND c.target_fun_id=?
+                       ORDER BY s.record_id, c.line_no LIMIT 200""",
+                    (scope_id, token, fun_id),
+                ).fetchall()
+            else:
+                inv_rows = conn.execute(
+                    """SELECT s.source_table, s.source_id, s.source_alias_id, s.fun_id, s.source_name,
+                              s.system_id, s.data_source_id, c.json_path, c.line_no, c.invoke_type
+                       FROM gusen_invoke_call c JOIN gusen_source_record s ON s.record_id=c.source_record_id
+                       WHERE s.scope_id=? AND s.status='OK' AND c.target_alias_id=?
+                       ORDER BY s.record_id, c.line_no LIMIT 200""",
+                    (scope_id, token),
+                ).fetchall()
+            for r in inv_rows:
+                indexed_relations.append({
+                    "sourceTable": r["source_table"],
+                    "sourceId": r["source_id"],
+                    "alias": r["source_alias_id"],
+                    "funId": r["fun_id"],
+                    "name": r["source_name"] or "",
+                    "systemId": r["system_id"] or "",
+                    "dataSourceId": r["data_source_id"] or "",
+                    "pointer": r["json_path"] or "",
+                    "line": r["line_no"],
+                    "invokeType": r["invoke_type"],
+                    "evidenceSource": "call-index",
+                })
+            if indexed_relations:
+                evidence_source = "call-index+body-scan"
         if direction == "down":
-            conditions.extend(["s.source_table=?", "s.source_id=?", "s.fun_id=?", f"s.{scope_column}=?"])
-            parameters.extend([kind, source_id, fun_id, scope_value])
+            if kind in ("page", "procedure"):
+                conditions.extend(["s.source_table=?", "s.source_id=?", "s.fun_id=?", f"s.{scope_column}=?"])
+                parameters.extend([kind, source_id, fun_id, scope_value])
+            else:
+                conditions.extend(["s.source_table=?", "s.source_id=?"])
+                parameters.extend([kind, source_id])
         else:
             tokens = [token] if kind == "page" else [token, fun_id]
             direct = ["instr(b.content, ?) > 0" for _ in tokens]
@@ -134,4 +181,15 @@ def query(workspace, request):
                 fragment["product"] = product
             document["fragments"].append(fragment)
             remaining -= size
-    return {"ok": True, "documents": list(documents.values()), "truncated": truncated}
+    result = {"ok": True, "documents": list(documents.values()), "truncated": truncated}
+    if indexed_relations or request.get("includeCoverage"):
+        result["indexedRelations"] = indexed_relations
+        result["evidenceSource"] = evidence_source
+        result["coverage"] = {
+            "targetKind": kind,
+            "direction": direction,
+            "indexedMatches": len(indexed_relations),
+            "bodyDocuments": len(documents),
+            "truncated": truncated,
+        }
+    return result

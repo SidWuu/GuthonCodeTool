@@ -58,6 +58,32 @@ const runtimeFingerprint = crypto.createHash("sha256").update(JSON.stringify([
   process.env.GUTHON_TOOL_PATH || "", process.env.GUTHON_TOOL_ENTRY || "", process.env.GUTHON_TOOL_MODE || "packaged",
   crypto.createHash("sha256").update(bridgeCode).digest("hex"), libraryHashes
 ])).digest("hex");
+const BRIDGE_PROTOCOL_VERSION = 2;
+const BRIDGE_VERSION = (() => {
+  if (typeof process.env.GUTHON_BRIDGE_VERSION === "string" && /^\d+\.\d+\.\d+/.test(process.env.GUTHON_BRIDGE_VERSION.trim())) {
+    return process.env.GUTHON_BRIDGE_VERSION.trim();
+  }
+  // When bundled inside Nexus (extension/bridge/server.js), ../package.json is Nexus (3.x),
+  // whereas ../tool-version.json carries the release tool/bridge version (0.5.x).
+  try {
+    const toolMeta = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "tool-version.json"), "utf8"));
+    if (typeof toolMeta.version === "string" && /^\d+\.\d+\.\d+/.test(toolMeta.version)) return toolMeta.version;
+  } catch { /* Standalone plugins/GuthonBridge checkout has no tool-version.json. */ }
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
+    if (pkg.name === "guthon-bridge" && typeof pkg.version === "string" && /^\d+\.\d+\.\d+/.test(pkg.version)) {
+      return pkg.version;
+    }
+  } catch { /* ignore */ }
+  return "0.0.0";
+})();
+const BRIDGE_BUILD_ID = process.env.GUTHON_BRIDGE_BUILD_ID || `sha256:${runtimeFingerprint}`;
+const BRIDGE_CAPABILITIES = Object.freeze([
+  "job-history-v1",
+  "job-cleanup-v1",
+  "capacity-metrics-v1",
+  "database-publish-receipt-v2",
+]);
 function releaseInstanceLock() {
   try {
     const owner = JSON.parse(fs.readFileSync(path.join(INSTANCE_LOCK,"owner.json"),"utf8"));
@@ -97,8 +123,14 @@ const HUB_TOOL_MODE = process.env.GUTHON_TOOL_MODE || "packaged";
 const DEFAULT_TOOL_ENTRY = path.join(ROOT, "scripts", "guthon_tool.py");
 const PULL_LOG_PATH = process.env.GUTHON_PULL_LOG_PATH || path.join(BRIDGE_STATE_DIR, "pull-log.ndjson");
 const workspaceQueue = new WorkspaceQueue({limit:32,concurrency:4});
+const workspaceCapacity = new Map();
 let activeBusinessRequests = 0;
-const browserUpdates = createBrowserUpdates(HUB_TOOL_HOME, { spaceRoot, busy: () => activeBusinessRequests > 0 || workspaceQueue.size > 0 });
+const browserUpdates = createBrowserUpdates(HUB_TOOL_HOME, {
+  spaceRoot,
+  busy: () => activeBusinessRequests > 0 || workspaceQueue.size > 0,
+  serverVersion: BRIDGE_VERSION,
+  serverBuildId: BRIDGE_BUILD_ID,
+});
 const toolProcessClient = new WorkspaceToolPool({limit:8,createClient:()=>new ToolProcessClient({
   env: { ...process.env, GUTHON_SUPPRESS_PULL_LOG: "1" },
 })});
@@ -268,9 +300,36 @@ async function resolveRequestWorkspace(payload) {
   return route;
 }
 
+function adjustWorkspaceCapacity(key, deltaQueued, deltaRunning) {
+  if (!key || key === "__unresolved__") return;
+  const current = workspaceCapacity.get(key) || { queued: 0, running: 0 };
+  current.queued = Math.max(0, current.queued + deltaQueued);
+  current.running = Math.max(0, current.running + deltaRunning);
+  if (current.queued === 0 && current.running === 0) workspaceCapacity.delete(key);
+  else workspaceCapacity.set(key, current);
+}
+
 function enqueue(action, workspaceKey='') {
   if (workspaceKey && !isWorkspaceKey(workspaceKey)) return Promise.reject(new Error('工作区键无效'));
-  return workspaceQueue.enqueue(workspaceKey || '__unresolved__',action);
+  const key = workspaceKey || '__unresolved__';
+  let accepted = false;
+  let started = false;
+  if (workspaceQueue.size < workspaceQueue.limit) {
+    accepted = true;
+    adjustWorkspaceCapacity(key, 1, 0);
+  }
+  return workspaceQueue.enqueue(key, async () => {
+    started = true;
+    adjustWorkspaceCapacity(key, accepted ? -1 : 0, 1);
+    try {
+      return await action();
+    } finally {
+      adjustWorkspaceCapacity(key, 0, -1);
+    }
+  }).catch((error) => {
+    if (accepted && !started) adjustWorkspaceCapacity(key, -1, 0);
+    throw error;
+  });
 }
 
 async function runApiRefresh(payload) {
@@ -356,11 +415,260 @@ const JOB_OPERATIONS = {
 };
 const JOB_DIR = path.join(BRIDGE_STATE_DIR, "jobs");
 const activeJobs = new Map();
-const historyCreatedAt = new Map();
-const jobLoadErrors = [];
+const historyIndex = new Map();
+const jobLoadErrors = new Map();
 const JOB_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_JOB_HISTORY_RECORDS = (() => {
+  const configured = Number(process.env.GUTHON_BRIDGE_MAX_JOB_HISTORY || 2048);
+  return Number.isInteger(configured) && configured >= 1 ? configured : 2048;
+})();
+const MAX_JOB_LOAD_ERRORS = 256;
+const ALL_JOB_STATES = new Set(["QUEUED", "RUNNING", "COMPLETED", "FAILED", "UNKNOWN", "INVALID"]);
+const CLEANABLE_JOB_STATES = new Set(["COMPLETED", "FAILED", "UNKNOWN", "INVALID"]);
+const TERMINAL_EVICTABLE_STATES = new Set(["COMPLETED", "FAILED"]);
 fs.mkdirSync(JOB_DIR, { recursive: true, mode: 0o700 });
 if(fs.lstatSync(JOB_DIR).isSymbolicLink())throw new Error("任务记录目录不能是符号链接");
+
+function recordJobLoadError(id, code = "INVALID_JOB_RECORD") {
+  if (jobLoadErrors.has(id)) {
+    const existing = jobLoadErrors.get(id);
+    jobLoadErrors.delete(id);
+    jobLoadErrors.set(id, { ...existing, code });
+    return;
+  }
+  while (jobLoadErrors.size >= MAX_JOB_LOAD_ERRORS) {
+    const oldestKey = jobLoadErrors.keys().next().value;
+    if (oldestKey === undefined) break;
+    jobLoadErrors.delete(oldestKey);
+  }
+  jobLoadErrors.set(id, { jobId: id, code, detectedAt: Date.now() });
+}
+
+function sanitizeJobSummaryText(text) {
+  const cleaned = String(text || "")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/(?:password|secret|token|authorization|bearer|credential)\s*[:=]\s*\S+/gi, "[redacted]")
+    .trim();
+  return cleaned.slice(0, 200);
+}
+
+function buildJobTargetLabel(operation, payload = {}) {
+  const safePart = (value) => (typeof value === "string" ? sanitizeJobSummaryText(value).slice(0, 80) : "");
+  const parts = [
+    safePart(payload.sourceType),
+    safePart(payload.sourceId || payload.pageId || payload.procedureId || payload.alias || payload.systemId || payload.dataSourceId),
+    safePart(payload.funId),
+    safePart(payload.scriptType),
+  ].filter(Boolean);
+  return parts.length ? parts.join(":") : operation;
+}
+
+function deriveJobErrorCode(state, message = "", result = undefined) {
+  if (state === "COMPLETED" || state === "QUEUED" || state === "RUNNING") return null;
+  if (result && typeof result.code === "string" && /^[A-Z0-9_:-]{2,64}$/.test(result.code)) return result.code;
+  if (state === "UNKNOWN") {
+    if (/重启/.test(message)) return "BRIDGE_RESTARTED";
+    if (/超过保存上限/.test(message)) return "RESULT_TOO_LARGE";
+    return "JOB_UNKNOWN";
+  }
+  if (/冲突/.test(message)) return "REFRESH_CONFLICT";
+  if (/未授权/.test(message)) return "WORKSPACE_UNAUTHORIZED";
+  if (/超时/.test(message)) return "JOB_TIMEOUT";
+  return "JOB_FAILED";
+}
+
+function jobHistoryEntry(job) {
+  const summary = typeof job.summary === "string" && job.summary
+    ? sanitizeJobSummaryText(job.summary)
+    : sanitizeJobSummaryText(job.message || job.operation);
+  const errorCode = job.errorCode !== undefined
+    ? (job.errorCode || null)
+    : deriveJobErrorCode(job.state, job.message, job.result);
+  return {
+    jobId: job.id,
+    requestId: job.requestId,
+    operation: job.operation,
+    workspaceKey: job.workspaceKey,
+    state: job.state,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+    summary,
+    errorCode,
+  };
+}
+
+function pruneJobHistory() {
+  const now = Date.now();
+  const expiresBefore = now - JOB_RETENTION_MS;
+  const evictable = [];
+  for (const [id, entry] of historyIndex) {
+    if (activeJobs.has(id) || !TERMINAL_EVICTABLE_STATES.has(entry.state)) continue;
+    if (entry.createdAt < expiresBefore) {
+      fs.rmSync(path.join(JOB_DIR, `${id}.json`), { force: true });
+      historyIndex.delete(id);
+    } else {
+      evictable.push(entry);
+    }
+  }
+  if (evictable.length <= MAX_JOB_HISTORY_RECORDS) return;
+  evictable.sort((a, b) => (a.updatedAt - b.updatedAt) || (a.createdAt - b.createdAt) || a.jobId.localeCompare(b.jobId));
+  const excess = evictable.length - MAX_JOB_HISTORY_RECORDS;
+  for (let index = 0; index < excess; index++) {
+    const victim = evictable[index];
+    if (activeJobs.has(victim.jobId) || !TERMINAL_EVICTABLE_STATES.has(victim.state)) continue;
+    fs.rmSync(path.join(JOB_DIR, `${victim.jobId}.json`), { force: true });
+    historyIndex.delete(victim.jobId);
+  }
+}
+
+function buildHistoryByState() {
+  const counts = { COMPLETED: 0, FAILED: 0, UNKNOWN: 0, INVALID: jobLoadErrors.size };
+  for (const entry of historyIndex.values()) {
+    if (Object.hasOwn(counts, entry.state)) counts[entry.state] += 1;
+  }
+  return counts;
+}
+
+function buildCapacitySnapshot() {
+  const perWorkspace = {};
+  for (const [key, counts] of workspaceCapacity) {
+    if (counts.queued > 0 || counts.running > 0) {
+      perWorkspace[key] = { queued: counts.queued, running: counts.running };
+    }
+  }
+  const activeWorkspaceList = [...new Set([
+    ...[...workspaceQueue.activeKeys].filter(key => key !== "__unresolved__"),
+    ...Object.keys(perWorkspace),
+  ])];
+  return {
+    queueLimit: workspaceQueue.limit,
+    concurrency: workspaceQueue.concurrency,
+    activeJobs: activeJobs.size,
+    activeWorkspaces: activeWorkspaceList,
+    perWorkspace,
+    historyByState: buildHistoryByState(),
+  };
+}
+
+function collectJobHistoryEntries(workspaceKey = "") {
+  const entries = [];
+  for (const job of activeJobs.values()) {
+    if (!workspaceKey || job.workspaceKey === workspaceKey) entries.push(jobHistoryEntry(job));
+  }
+  for (const [id, entry] of historyIndex) {
+    if (activeJobs.has(id)) continue;
+    if (!workspaceKey || entry.workspaceKey === workspaceKey) entries.push({ ...entry });
+  }
+  if (!workspaceKey) {
+    for (const err of jobLoadErrors.values()) {
+      entries.push({
+        jobId: err.jobId,
+        requestId: "",
+        operation: "",
+        workspaceKey: "",
+        state: "INVALID",
+        createdAt: err.detectedAt,
+        updatedAt: err.detectedAt,
+        summary: "任务记录文件损坏",
+        errorCode: err.code || "INVALID_JOB_RECORD",
+      });
+    }
+  }
+  return entries;
+}
+
+function countEntriesByState(entries) {
+  const counts = { QUEUED: 0, RUNNING: 0, COMPLETED: 0, FAILED: 0, UNKNOWN: 0, INVALID: 0 };
+  for (const item of entries) {
+    if (Object.hasOwn(counts, item.state)) counts[item.state] += 1;
+  }
+  return counts;
+}
+
+function listJobHistory(params = {}) {
+  const workspaceKey = typeof params.workspaceKey === "string" ? params.workspaceKey.trim() : "";
+  if (workspaceKey && !isWorkspaceKey(workspaceKey)) throw new Error("历史过滤工作区键无效");
+  let states = null;
+  if (params.state !== undefined && params.state !== "") {
+    const rawStates = String(params.state).split(",").map(item => item.trim()).filter(Boolean);
+    if (!rawStates.length || rawStates.some(item => !ALL_JOB_STATES.has(item))) {
+      throw new Error("不支持的任务状态过滤条件");
+    }
+    states = new Set(rawStates);
+  }
+  const offset = params.offset === undefined || params.offset === "" ? 0 : Number(params.offset);
+  const limit = params.limit === undefined || params.limit === "" ? 50 : Number(params.limit);
+  if (!Number.isInteger(offset) || offset < 0) throw new Error("offset 必须为非负整数");
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error("limit 必须为 1 到 200 的整数");
+
+  const scoped = collectJobHistoryEntries(workspaceKey);
+  const countsByState = countEntriesByState(scoped);
+  const filtered = states ? scoped.filter(item => states.has(item.state)) : scoped;
+  filtered.sort((a, b) => (b.updatedAt - a.updatedAt) || (b.createdAt - a.createdAt) || a.jobId.localeCompare(b.jobId));
+  const items = filtered.slice(offset, offset + limit);
+  return { ok: true, total: filtered.length, offset, limit, items, countsByState };
+}
+
+function cleanupJobHistory(body = {}) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("清理请求必须是 JSON 对象");
+  const workspaceKey = typeof body.workspaceKey === "string" ? body.workspaceKey.trim() : "";
+  if (workspaceKey && !isWorkspaceKey(workspaceKey)) throw new Error("清理目标工作区键无效");
+
+  let targetStates;
+  if (body.states === undefined) {
+    targetStates = new Set(["COMPLETED", "FAILED", "UNKNOWN", "INVALID"]);
+  } else {
+    if (!Array.isArray(body.states) || body.states.length === 0) {
+      throw new Error("清理状态列表必须是非空数组");
+    }
+    if (body.states.some(state => state === "QUEUED" || state === "RUNNING")) {
+      const error = new Error("不能清理进行中（QUEUED/RUNNING）的任务记录");
+      error.code = "ACTIVE_JOB_PROTECTED";
+      throw error;
+    }
+    if (body.states.some(state => typeof state !== "string" || !CLEANABLE_JOB_STATES.has(state))) {
+      throw new Error("清理状态仅支持 COMPLETED、FAILED、UNKNOWN、INVALID");
+    }
+    targetStates = new Set(body.states);
+  }
+
+  let removed = 0;
+  for (const [id, entry] of [...historyIndex.entries()]) {
+    if (activeJobs.has(id)) continue;
+    if (!CLEANABLE_JOB_STATES.has(entry.state) || !targetStates.has(entry.state)) continue;
+    if (workspaceKey && entry.workspaceKey !== workspaceKey) continue;
+    fs.rmSync(path.join(JOB_DIR, `${id}.json`), { force: true });
+    historyIndex.delete(id);
+    removed += 1;
+  }
+
+  if (targetStates.has("INVALID") && !workspaceKey) {
+    for (const id of [...jobLoadErrors.keys()]) {
+      if (activeJobs.has(id) || historyIndex.has(id)) continue;
+      fs.rmSync(path.join(JOB_DIR, `${id}.json`), { force: true });
+      jobLoadErrors.delete(id);
+      removed += 1;
+    }
+    for (const name of fs.readdirSync(JOB_DIR)) {
+      if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+      const id = name.slice(0, -5);
+      if (activeJobs.has(id) || historyIndex.has(id)) continue;
+      try {
+        readJob(id);
+      } catch {
+        fs.rmSync(path.join(JOB_DIR, name), { force: true });
+        jobLoadErrors.delete(id);
+        removed += 1;
+      }
+    }
+  }
+
+  const allRemaining = collectJobHistoryEntries("");
+  const countsByState = countEntriesByState(allRemaining);
+  const remaining = historyIndex.size + jobLoadErrors.size;
+  return { ok: true, removed, remaining, countsByState };
+}
+
 function writeJob(job) {
   const target = path.join(JOB_DIR, `${job.id}.json`);
   const temporary = `${target}.${process.pid}.tmp`;
@@ -384,12 +692,27 @@ function readJob(id) {
 // Keep the seven-day deduplication window without retaining all result bodies in memory.
 function lookupJob(id) {
     if (activeJobs.has(id)) return activeJobs.get(id);
-    if (!historyCreatedAt.has(id)) return;
+    if (!historyIndex.has(id)) return;
     try {
         return readJob(id);
     } catch {
-        historyCreatedAt.delete(id);
-        jobLoadErrors.push({ jobId: id, code: "INVALID_JOB_RECORD" });
+        historyIndex.delete(id);
+        recordJobLoadError(id, "INVALID_JOB_RECORD");
+    }
+}
+
+function isCorruptedJob(id) {
+    if (jobLoadErrors.has(id)) return true;
+    if (activeJobs.has(id) || historyIndex.has(id)) return false;
+    const target = path.join(JOB_DIR, `${id}.json`);
+    if (!fs.existsSync(target)) return false;
+    try {
+        const job = readJob(id);
+        historyIndex.set(id, jobHistoryEntry(job));
+        return false;
+    } catch {
+        recordJobLoadError(id, "INVALID_JOB_RECORD");
+        return true;
     }
 }
 
@@ -402,17 +725,25 @@ for (const name of fs.readdirSync(JOB_DIR)) {
   try {
       job = readJob(id);
   } catch {
-      jobLoadErrors.push({ jobId: id, code: "INVALID_JOB_RECORD" });
+      recordJobLoadError(id, "INVALID_JOB_RECORD");
       continue;
   }
-  if (Date.now() - job.createdAt > JOB_RETENTION_MS) { fs.unlinkSync(target); continue; }
   if (["QUEUED", "RUNNING"].includes(job.state)) {
     job.state = "UNKNOWN";
+    job.errorCode = "BRIDGE_RESTARTED";
     job.message = "Bridge 已重启，任务结果未知；请检查工作副本或导出结果，不会自动重新执行";
+    job.updatedAt = Date.now();
     writeJob(job);
+    historyIndex.set(job.id, jobHistoryEntry(job));
+    continue;
   }
-  historyCreatedAt.set(job.id, job.createdAt);
+  if (TERMINAL_EVICTABLE_STATES.has(job.state) && Date.now() - job.createdAt > JOB_RETENTION_MS) {
+    fs.unlinkSync(target);
+    continue;
+  }
+  historyIndex.set(job.id, jobHistoryEntry(job));
 }
+pruneJobHistory();
 function jobId(requestId, workspaceKey, pageOrigin) {
   return crypto.createHash("sha256").update(JSON.stringify([requestId, workspaceKey, pageOrigin])).digest("hex");
 }
@@ -438,22 +769,19 @@ function submitJob(body) {
   const payload = { ...(body.payload || {}), workspaceKey: body.workspaceKey, pageOrigin: body.pageOrigin };
   const fingerprint = crypto.createHash("sha256").update(JSON.stringify([body.operation, payload])).digest("hex");
   const existing = lookupJob(id);
-  if(jobLoadErrors.some(record=>record.jobId===id))throw new Error("任务记录损坏，禁止重用请求标识或自动重放；请核查输出");
+  if (isCorruptedJob(id)) throw new Error("任务记录损坏，禁止重用请求标识或自动重放；请核查输出");
   if (existing) {
     if (existing.fingerprint !== fingerprint) throw new Error("同一请求标识不能用于不同操作或参数");
     return publicJob(existing);
   }
   const submittedAt = Number(body.requestId.split("_")[0]);
   if (Date.now() - submittedAt > 24 * 60 * 60 * 1000 || submittedAt > Date.now() + 60_000) throw new Error("请求标识已过期，禁止自动重放任务");
-  const expiresBefore = Date.now() - JOB_RETENTION_MS;
-  for (const [key, createdAt] of historyCreatedAt) {
-      if (createdAt >= expiresBefore) continue;
-      fs.unlinkSync(path.join(JOB_DIR, key + ".json"));
-      historyCreatedAt.delete(key);
-  }
+  pruneJobHistory();
   if (workspaceQueue.size >= workspaceQueue.limit) throw new Error("Bridge 任务队列已满，请等待当前任务完成");
+  const targetLabel = buildJobTargetLabel(body.operation, payload);
   const job = { id, requestId: body.requestId, workspaceKey: body.workspaceKey, pageOrigin: body.pageOrigin,
-    fingerprint, operation: body.operation, state: "QUEUED", createdAt: Date.now(), updatedAt: Date.now() };
+    fingerprint, operation: body.operation, state: "QUEUED", summary: targetLabel, errorCode: null,
+    createdAt: Date.now(), updatedAt: Date.now() };
   writeJob(job);
   activeJobs.set(id, job);
   void enqueue(async () => {
@@ -464,27 +792,36 @@ function submitJob(body) {
       const result = await operation.run(payload);
       if (result.workspaceKey && result.workspaceKey !== job.workspaceKey) throw new Error("任务工作区归属发生变化");
       if(Buffer.byteLength(JSON.stringify(result)) > MAX_BODY_BYTES) {
-        job.state="UNKNOWN";job.message="任务已返回，但结果超过保存上限，请核对输出文件；禁止自动重放";
+        job.state="UNKNOWN";
+        job.message="任务已返回，但结果超过保存上限，请核对输出文件；禁止自动重放";
+        job.errorCode="RESULT_TOO_LARGE";
       } else {
         job.result = result;
         job.state = result.ok === false ? "FAILED" : "COMPLETED";
         job.message = result.message || "";
+        job.errorCode = deriveJobErrorCode(job.state, job.message, result);
       }
+      job.summary = sanitizeJobSummaryText(job.message ? `${targetLabel} - ${job.message}` : targetLabel);
       if (operation.pullType) appendPullLog({ pullType: operation.pullType, summary: operation.summary(payload, result), payload, result, ok: result.ok !== false });
     } catch (error) {
       job.state = /超时|结果未知|ToolHost 已退出|ToolHost 已停止/.test(error.message) ? "UNKNOWN" : "FAILED";
       job.message = error.message;
+      job.errorCode = deriveJobErrorCode(job.state, job.message);
+      job.summary = sanitizeJobSummaryText(`${targetLabel} - ${job.message}`);
       if (operation.pullType) appendPullLog({ pullType: operation.pullType, summary: operation.summary(payload), payload, ok: false, message: error.message });
     }
     job.updatedAt = Date.now(); writeJob(job);
   }, job.workspaceKey).catch(error => {
       job.state = "UNKNOWN";
       job.message = error.message;
+      job.errorCode = deriveJobErrorCode("UNKNOWN", error.message);
+      job.summary = sanitizeJobSummaryText(`${targetLabel} - ${error.message}`);
       job.updatedAt = Date.now();
       writeJob(job);
   }).then(() => {
-      historyCreatedAt.set(id, job.createdAt);
+      historyIndex.set(id, jobHistoryEntry(job));
       activeJobs.delete(id);
+      pruneJobHistory();
   }, error => {
       // Keep the unknown result available in memory if even its recovery record could not be written.
       console.error("无法保存 Bridge 任务回执", id, error.message);
@@ -495,7 +832,14 @@ function submitJob(body) {
 let databasePublication;
 const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "/health") {
-    return sendJson(res, 200, { ok: true, instanceId: INSTANCE_ID });
+    return sendJson(res, 200, {
+      ok: true,
+      instanceId: INSTANCE_ID,
+      version: BRIDGE_VERSION,
+      buildId: BRIDGE_BUILD_ID,
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      capabilities: [...BRIDGE_CAPABILITIES],
+    });
   }
 
   // Chrome background requests carry the extension Origin; ordinary web origins
@@ -510,12 +854,37 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 401, { ok: false, message: "请在扩展弹窗中配置 Bridge 配对令牌" });
   }
   if (req.method === "GET" && req.url === "/status") {
-    return sendJson(res, 200, { ok: true, port: PORT, instanceId: INSTANCE_ID, invalidJobRecords: jobLoadErrors.slice(0,20), exportRoot: EXPORT_ROOT, queueLength: workspaceQueue.size, activeWorkspaces: [...workspaceQueue.activeKeys].filter(key=>key!=="__unresolved__"), workspaceKey: workspaceQueue.activeKeys.size===1 ? ([...workspaceQueue.activeKeys][0]==="__unresolved__" ? "" : [...workspaceQueue.activeKeys][0]) : "" });
+    return sendJson(res, 200, {
+      ok: true,
+      port: PORT,
+      instanceId: INSTANCE_ID,
+      version: BRIDGE_VERSION,
+      buildId: BRIDGE_BUILD_ID,
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      capabilities: [...BRIDGE_CAPABILITIES],
+      invalidJobRecords: [...jobLoadErrors.values()].slice(0, 20).map(({ jobId: id, code }) => ({ jobId: id, code })),
+      exportRoot: EXPORT_ROOT,
+      queueLength: workspaceQueue.size,
+      activeWorkspaces: [...workspaceQueue.activeKeys].filter(key => key !== "__unresolved__"),
+      workspaceKey: workspaceQueue.activeKeys.size === 1 ? ([...workspaceQueue.activeKeys][0] === "__unresolved__" ? "" : [...workspaceQueue.activeKeys][0]) : "",
+      capacity: buildCapacitySnapshot(),
+    });
   }
-  if (req.method === 'GET' && req.url === '/components') return sendJson(res, 200, { ok: true, clients: browserUpdates.list(), protocolVersion: 2 });
+  if (req.method === 'GET' && req.url === '/components') return sendJson(res, 200, { ok: true, clients: browserUpdates.list(), protocolVersion: BRIDGE_PROTOCOL_VERSION, version: BRIDGE_VERSION, buildId: BRIDGE_BUILD_ID });
   if (req.method === "OPTIONS") return sendJson(res, 403, { ok: false, message: "不支持网页跨域调用" });
 
   const requestUrl = new URL(req.url, `http://127.0.0.1:${PORT}`);
+  if (req.method === "GET" && requestUrl.pathname === "/jobHistory") {
+    try {
+      const params = Object.fromEntries(requestUrl.searchParams);
+      if ([...requestUrl.searchParams.keys()].some(key => requestUrl.searchParams.getAll(key).length !== 1)) {
+        throw new Error("请求参数不能重复");
+      }
+      return sendJson(res, 200, listJobHistory(params));
+    } catch (error) {
+      return sendJson(res, 400, { ok: false, message: error.message });
+    }
+  }
   if (req.method === 'GET' && ['/events', '/pageContext', '/navigationResult', '/nativeMetadataResult'].includes(requestUrl.pathname)) {
     try {
       const params = Object.fromEntries(requestUrl.searchParams);
@@ -538,7 +907,12 @@ const server = http.createServer(async (req, res) => {
       if (payload.action === 'acquire') return sendJson(res, 200, browserUpdates.acquire());
       if (payload.action === 'release') return sendJson(res, 200, browserUpdates.release(payload.id));
       throw new Error('无效的更新维护锁操作');
-    } catch (error) { return sendJson(res, 409, { ok: false, message: error.message }); }
+    } catch (error) {
+      if (error?.payload && typeof error.payload === 'object') {
+        return sendJson(res, error.statusCode || 409, error.payload);
+      }
+      return sendJson(res, 409, { ok: false, message: error.message });
+    }
   }
   if (req.method === 'POST' && !['/pageContext', '/removePageContext', '/navigationResult', '/databasePageResult'].includes(req.url)) {
     if (browserUpdates.maintenance()) return sendJson(res, 409, { ok: false, message: '组件更新维护中，请稍后重试' });
@@ -546,6 +920,14 @@ const server = http.createServer(async (req, res) => {
     let finished = false;
     const complete = () => { if (!finished) { finished = true; activeBusinessRequests--; } };
     res.once('finish', complete); res.once('close', complete);
+  }
+  if (req.method === "POST" && req.url === "/jobHistoryCleanup") {
+    try {
+      const payload = await readBody(req);
+      return sendJson(res, 200, cleanupJobHistory(payload));
+    } catch (error) {
+      return sendJson(res, 400, { ok: false, ...(error.code ? { code: error.code } : {}), message: error.message });
+    }
   }
 
   if (req.method === 'GET' && requestUrl.pathname === '/databaseProcedureCapabilities' && !origin) {
@@ -655,7 +1037,7 @@ const server = http.createServer(async (req, res) => {
       const id = requestJobIdentity(body);
       if (req.url === "/submitJob") return sendJson(res, 202, submitJob(body));
       const job = lookupJob(id);
-      if (!job && jobLoadErrors.some(record=>record.jobId===id)) return sendJson(res,200,{ok:true,jobId:id,requestId:body.requestId,workspaceKey:body.workspaceKey,state:'UNKNOWN',message:'任务记录损坏，执行结果未知；请核查输出，禁止自动重放'});
+      if (!job && isCorruptedJob(id)) return sendJson(res,200,{ok:true,jobId:id,requestId:body.requestId,workspaceKey:body.workspaceKey,state:'UNKNOWN',message:'任务记录损坏，执行结果未知；请核查输出，禁止自动重放'});
       if (!job) return sendJson(res, 404, { ok: false, jobNotFound: true, message: "未找到任务记录，请保持请求标识并核查提交状态" });
       return sendJson(res, 200, publicJob(job));
     } catch (error) { return sendJson(res, 400, { ok: false, message: error.message }); }

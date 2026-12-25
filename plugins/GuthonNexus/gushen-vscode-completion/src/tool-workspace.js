@@ -59,27 +59,59 @@ function windowToolHome(config, folders = []) {
   return directories.every(belongs) ? home : '';
 }
 
-async function muteWorkspaceSounds(vscode, folders) {
-    if (!folders?.length) return;
+const PRE_MUTE_STATE_KEY = 'guthon.preMuteSoundSettings';
+
+async function muteWorkspaceSounds(vscode, folders, context = null) {
+    if (!folders?.length) return false;
     const nexus = vscode.workspace.getConfiguration('gushenCompletion');
+    if (nexus.get('muteWorkspaceSounds', true) === false) return false;
     const home = windowToolHome({ get: () => nexus.get('toolHome', '') }, folders);
-    if (!hasWorkspaceConfiguration(home)) return;
+    if (!hasWorkspaceConfiguration(home)) return false;
 
     const settings = vscode.workspace.getConfiguration(undefined, null);
     const scope = vscode.ConfigurationTarget.Workspace;
     const volumeKey = ['accessibility.signalOptions.volume', 'audioCues.volume']
         .find(key => typeof settings.inspect(key)?.defaultValue === 'number');
+    const progressKey = 'accessibility.signals.progress';
+    const bellKey = 'terminal.integrated.enableBell';
+
+    // Save pre-mute user workspace settings once so restoreWorkspaceSounds can revert cleanly.
+    if (context?.workspaceState && !context.workspaceState.get(PRE_MUTE_STATE_KEY)) {
+        const snapshot = {};
+        if (volumeKey) snapshot[volumeKey] = settings.inspect(volumeKey)?.workspaceValue;
+        snapshot[progressKey] = settings.inspect(progressKey)?.workspaceValue;
+        snapshot[bellKey] = settings.inspect(bellKey)?.workspaceValue;
+        await context.workspaceState.update(PRE_MUTE_STATE_KEY, snapshot);
+    }
+
     if (volumeKey && settings.get(volumeKey) !== 0) {
         await settings.update(volumeKey, 0, scope);
     }
-    const progressKey = 'accessibility.signals.progress';
     const progress = settings.get(progressKey);
     if (progress && progress.sound !== 'off') {
         await settings.update(progressKey, { ...progress, sound: 'off' }, scope);
     }
-    if (settings.get('terminal.integrated.enableBell') === true) {
-        await settings.update('terminal.integrated.enableBell', false, scope);
+    if (settings.get(bellKey) === true) {
+        await settings.update(bellKey, false, scope);
     }
+    return true;
+}
+
+async function restoreWorkspaceSounds(vscode, context) {
+    const settings = vscode.workspace.getConfiguration(undefined, null);
+    const scope = vscode.ConfigurationTarget.Workspace;
+    const snapshot = context?.workspaceState?.get(PRE_MUTE_STATE_KEY);
+    const keys = snapshot && typeof snapshot === 'object'
+        ? Object.keys(snapshot)
+        : ['accessibility.signalOptions.volume', 'audioCues.volume', 'accessibility.signals.progress', 'terminal.integrated.enableBell'];
+    for (const key of keys) {
+        const prior = snapshot && Object.hasOwn(snapshot, key) ? snapshot[key] : undefined;
+        await settings.update(key, prior, scope);
+    }
+    if (context?.workspaceState) {
+        await context.workspaceState.update(PRE_MUTE_STATE_KEY, undefined);
+    }
+    return { restoredKeys: keys, hadSnapshot: Boolean(snapshot) };
 }
 
 function workspaceSetupCard(folders, attachedHome) {
@@ -331,6 +363,7 @@ module.exports = {
   prepareWorkspaceSetup,
   windowToolHome,
   muteWorkspaceSounds,
+  restoreWorkspaceSounds,
   parentToolHome,
   workspaceSetupCard,
   promptWorkspaceCreation,

@@ -12,10 +12,67 @@ function resolveBridgeScript(extensionPath) {
 
 function createBridgeProcess(options) {
   const spawnProcess = options.spawnProcess || spawn;
+  const expectedProtocolVersion = options.expectedProtocolVersion ?? 2;
   let child;
   let currentPort = options.port || 17361;
 
   let sharedInstance;
+  const emptyCompatibility = () => ({
+    checked: false,
+    compatible: true,
+    legacy: false,
+    protocolVersion: undefined,
+    expectedProtocolVersion,
+    version: undefined,
+    buildId: undefined,
+    capabilities: [],
+    warnings: [],
+    errors: [],
+    checkedAt: undefined,
+  });
+  let compatibilityState = emptyCompatibility();
+
+  function inspectCompatibility(info) {
+    if (!info || typeof info !== 'object') return compatibilityState;
+    const protocolVersion = Number.isInteger(info.protocolVersion) ? info.protocolVersion : undefined;
+    const version = typeof info.version === 'string' && info.version.trim() ? info.version.trim() : undefined;
+    const buildId = typeof info.buildId === 'string' && info.buildId.trim() ? info.buildId.trim() : undefined;
+    const capabilities = Array.isArray(info.capabilities)
+      ? info.capabilities.filter(item => typeof item === 'string')
+      : [];
+    const legacy = protocolVersion === undefined;
+    const compatible = legacy || protocolVersion === expectedProtocolVersion;
+    const warnings = [];
+    const errors = [];
+    if (legacy) {
+      warnings.push({
+        code: 'BRIDGE_LEGACY_PROTOCOL',
+        message: '连接的 Bridge 服务未声明协议版本，按兼容模式继续运行',
+        remediation: '建议升级并重启 Guthon Bridge 服务以启用协议版本校验',
+      });
+    } else if (protocolVersion !== expectedProtocolVersion) {
+      errors.push({
+        code: 'BRIDGE_PROTOCOL_MISMATCH',
+        message: `Bridge 协议版本不匹配（服务 ${protocolVersion}，期望 ${expectedProtocolVersion}）`,
+        remediation: '请重启 Guthon Bridge 服务或同步更新三组件',
+      });
+    }
+    compatibilityState = {
+      checked: true,
+      compatible,
+      legacy,
+      protocolVersion,
+      expectedProtocolVersion,
+      version,
+      buildId,
+      capabilities,
+      warnings,
+      errors,
+      checkedAt: new Date().toISOString(),
+    };
+    options.onCompatibilityChange?.(compatibilityState);
+    return compatibilityState;
+  }
   function isRunning() {
     if(sharedInstance?.pid) {
       try { process.kill(sharedInstance.pid,0); } catch(error) { if(error.code==='ESRCH')sharedInstance=undefined; }
@@ -62,6 +119,7 @@ function createBridgeProcess(options) {
     started.once('error', (error) => options.onError?.(error));
     started.once('exit', (code, signal) => {
       if (child === started) child = undefined;
+      if (!sharedInstance) compatibilityState = emptyCompatibility();
       if(!sharedInstance || code!==0)options.onExit?.(code, signal);
       options.onStateChange?.();
     });
@@ -70,7 +128,7 @@ function createBridgeProcess(options) {
   }
 
   function stop() {
-    if (sharedInstance) { sharedInstance=undefined; options.onStateChange?.(); return Promise.resolve(false); }
+    if (sharedInstance) { sharedInstance=undefined; compatibilityState = emptyCompatibility(); options.onStateChange?.(); return Promise.resolve(false); }
     if (!isRunning()) return Promise.resolve(false);
     const running = child;
     return new Promise((resolve, reject) => {
@@ -78,7 +136,7 @@ function createBridgeProcess(options) {
         running.kill('SIGKILL');
         reject(new Error('Bridge 停止超时，已强制结束进程'));
       }, options.stopTimeoutMs || 6000);
-      running.once('exit', () => { clearTimeout(timer); resolve(true); });
+      running.once('exit', () => { clearTimeout(timer); compatibilityState = emptyCompatibility(); resolve(true); });
       running.kill();
       options.onStateChange?.();
     });
@@ -113,7 +171,10 @@ function createBridgeProcess(options) {
           signal: AbortSignal.timeout(500),
         });
         const status = await response.json();
-        if (response.ok && status.ok && (!sharedInstance || status.instanceId===sharedInstance.instanceId)) return status;
+        if (response.ok && status.ok && (!sharedInstance || status.instanceId===sharedInstance.instanceId)) {
+          inspectCompatibility(status);
+          return status;
+        }
       } catch { /* Startup may still be creating its token or opening its listener. */ }
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
@@ -150,6 +211,7 @@ function createBridgeProcess(options) {
     if (health?.ok !== true || health.instanceId !== instance.instanceId) {
         throw new Error(`本机端口 ${port} 的 Bridge 实例与当前数据目录不匹配，请核对服务来源`);
     }
+    inspectCompatibility(health);
     return port;
   }
 
@@ -167,7 +229,7 @@ function createBridgeProcess(options) {
     return result;
   }
 
-  return { dispose, isRunning, isShared: () => Boolean(sharedInstance), pairingToken, request, restart, start, stop, waitForReady };
+  return { compatibility: () => compatibilityState, dispose, isRunning, isShared: () => Boolean(sharedInstance), pairingToken, request, restart, start, stop, waitForReady };
 }
 
 module.exports = { createBridgeProcess, resolveBridgeScript };

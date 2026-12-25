@@ -22,6 +22,9 @@ button:disabled{opacity:.45;cursor:default}
 .secondary{border-color:var(--guthon-secondary-border,transparent);color:var(--guthon-secondary-foreground,var(--vscode-button-secondaryForeground,#c5cad3));background:var(--guthon-secondary-background,var(--vscode-button-secondaryBackground,#303540))}
 .secondary:hover{background:var(--guthon-secondary-hover-background,var(--vscode-button-secondaryHoverBackground,#3b424e))}
 .source-summary{display:flex;gap:9px;justify-content:space-between;flex-wrap:wrap;padding:4px 1px 2px;color:var(--vscode-descriptionForeground,#9da5b4);font-size:11px;font-variant-numeric:tabular-nums}
+.health-summary{display:flex;gap:8px;justify-content:space-between;flex-wrap:wrap;padding:2px 1px;color:var(--vscode-descriptionForeground,#9da5b4);font-size:11px;font-variant-numeric:tabular-nums;border-top:1px dashed var(--vscode-widget-border,#3c424d)}
+.health-summary span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.health-error{color:var(--vscode-errorForeground,#f48771)}
 .has-changes{color:var(--vscode-gitDecoration-modifiedResourceForeground,#e2c08d)}
 .status:empty{display:none}
 .provider-notice,.diagnostic-card p{margin:8px 0;color:var(--vscode-descriptionForeground);overflow-wrap:anywhere}

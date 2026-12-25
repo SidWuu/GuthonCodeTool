@@ -17,9 +17,15 @@ const {
   shouldProvideApiCompletions,
 } = require('./rules');
 const { editableSourceSelector } = require('./selector');
-const { enrichCompletionData, mergeApiCompletionItems } = require('./api-completion');
+const {
+  enrichCompletionData,
+  mergeApiCompletionItems,
+  filterItemsByDialect,
+  formatDialectProvenance,
+  dialectDocumentationSuffix,
+} = require('./api-completion');
 const { workspaceRoot } = require('./workspace-root');
-const { prepareWorkspaceSetup, promptWorkspaceCreation, WindowWorkspaceSelection, windowToolHome, muteWorkspaceSounds, workspaceSetupCard, hasWorkspaceConfigFiles, pickWorkspaceSourceMode } = require('./tool-workspace');
+const { prepareWorkspaceSetup, promptWorkspaceCreation, WindowWorkspaceSelection, windowToolHome, muteWorkspaceSounds, restoreWorkspaceSounds, workspaceSetupCard, hasWorkspaceConfigFiles, pickWorkspaceSourceMode } = require('./tool-workspace');
 const { promptDatabaseDiagnosis } = require('./database-config');
 const { ToolJsonClient } = require('./tool-json-client');
 const { createBridgeProcess, resolveBridgeScript } = require('./bridge-process');
@@ -165,11 +171,13 @@ function completionRange(document, position, currentWord) {
   );
 }
 
-function toCompletionItem(item, range, route, currentWord) {
+function toCompletionItem(item, range, route, currentWord, dialectFilter = null) {
   const kind = item.completionKind === 'function' ? vscode.CompletionItemKind.Function : item.completionKind === 'module' ? vscode.CompletionItemKind.Class : vscode.CompletionItemKind.Snippet;
   const completion = new vscode.CompletionItem(itemLabel(item), kind);
-  completion.detail = item.apiPath || `${item.language}/${item.group}`;
-  completion.documentation = new vscode.MarkdownString(itemDocumentation(item));
+  const baseDetail = item.apiPath || `${item.language}/${item.group}`;
+  const provenance = formatDialectProvenance(dialectFilter);
+  completion.detail = provenance ? `${baseDetail} · ${provenance}` : baseDetail;
+  completion.documentation = new vscode.MarkdownString(itemDocumentation(item) + dialectDocumentationSuffix(dialectFilter));
   completion.insertText = new vscode.SnippetString(itemBodyToSnippet(item.body));
   completion.range = range;
   completion.sortText = itemSortText(item, route, currentWord);
@@ -177,7 +185,7 @@ function toCompletionItem(item, range, route, currentWord) {
   return completion;
 }
 
-function createProvider(context, loadReferences = async () => []) {
+function createProvider(context, loadReferences = async () => [], resolveDialect = () => null) {
   return {
     async provideCompletionItems(document, position, token) {
       const lineText = document.lineAt(position.line).text;
@@ -197,17 +205,18 @@ function createProvider(context, loadReferences = async () => []) {
         toolOutput().appendLine(`项目 API 补全参考读取失败：${error.message}`);
       }
       if (token?.isCancellationRequested || document.version !== version) return [];
-      const data = {[route.source]: mergeApiCompletionItems(base,
-        references.filter(item => item.language === route.source))};
+      const dialectFilter = typeof resolveDialect === 'function' ? resolveDialect(document) : null;
+      const merged = mergeApiCompletionItems(base, references.filter(item => item.language === route.source));
+      const data = {[route.source]: filterItemsByDialect(merged, dialectFilter)};
       const items = filterItems(data, route, currentWord);
       const range = completionRange(document, position, currentWord);
 
-      return items.map((item) => toCompletionItem(item, range, route, currentWord));
+      return items.map((item) => toCompletionItem(item, range, route, currentWord, dialectFilter));
     },
   };
 }
 
-function createHoverProvider(context) {
+function createHoverProvider(context, resolveDialect = () => null) {
 
   return {
     provideHover(document, position) {
@@ -218,10 +227,15 @@ function createHoverProvider(context) {
       if (!range) return undefined;
 
       const languageId = document.languageId === 'guthon-gss' ? 'java' : document.languageId;
-      const items = findHoverItems(loadData(context), languageId, document.getText(range));
+      const dialectFilter = typeof resolveDialect === 'function' ? resolveDialect(document) : null;
+      const items = filterItemsByDialect(
+        findHoverItems(loadData(context), languageId, document.getText(range)),
+        dialectFilter
+      );
       if (!items.length) return undefined;
 
-      const documentation = [...new Set(items.map(itemDocumentation))].join('\n\n---\n\n');
+      const documentation = [...new Set(items.map(itemDocumentation))].join('\n\n---\n\n')
+        + dialectDocumentationSuffix(dialectFilter);
       return new vscode.Hover(new vscode.MarkdownString(documentation), range);
     },
   };
@@ -385,6 +399,8 @@ function localWorkspaceFolders() {
   return folders.every(item => item.uri.scheme === 'file') ? folders.map(item => item.uri.fsPath) : null;
 }
 
+let activeRuntimeMetadata = () => ({});
+
 async function configuredTool(options = {}) {
   const config = vscode.workspace.getConfiguration('gushenCompletion');
   const toolHome = options.toolHome || windowToolHome(config, localWorkspaceFolders());
@@ -398,7 +414,7 @@ async function configuredTool(options = {}) {
   await applyRuntimeSelection(config, selected);
   const runtime = selected.runtime;
   const tool = { ...runtime, toolHome, env: installedToolEnvironment(toolHome) };
-  if (options.writeDescriptor !== false) writeRuntimeDescriptor(tool);
+  if (options.writeDescriptor !== false) writeRuntimeDescriptor(tool, typeof activeRuntimeMetadata === 'function' ? activeRuntimeMetadata() : undefined);
   return tool;
 }
 
@@ -571,11 +587,22 @@ function configuredToolFromSettings() {
 
 
 function activate(context) {
+  let extensionDisposed = false;
   const nexusBuild = require('./extension-build').registerExtensionBuild(vscode,context);
   const processClient = new ToolProcessClient();
-    const configureWorkspaceSound = () => muteWorkspaceSounds(vscode, localWorkspaceFolders()).catch(error => {
-        toolOutput().appendLine(`无法关闭当前工作空间的 IDE 提示音 · ${error.message}`);
-    });
+  const runtimeMetadata = () => ({
+    nexusVersion: nexusBuild.version,
+    toolVersion: processClient.backendVersion,
+    buildId: processClient.backendBuildId,
+    capabilities: processClient.capabilities?.size ? [...processClient.capabilities] : undefined,
+  });
+  activeRuntimeMetadata = runtimeMetadata;
+    const configureWorkspaceSound = () => {
+        if (extensionDisposed) return Promise.resolve();
+        return muteWorkspaceSounds(vscode, localWorkspaceFolders(), context).catch(error => {
+            toolOutput().appendLine(`无法关闭当前工作空间的 IDE 提示音 · ${error.message}`);
+        });
+    };
   const openToolDiagnostic = operation => openDiagnosticLog(context.logUri?.fsPath, operation, error => {
     toolOutput().appendLine(`无法写入本次 DATABASE 诊断文件 · ${error}`);
   });
@@ -585,7 +612,9 @@ function activate(context) {
     void initialConfig.update('executionMode', 'source-development', vscode.ConfigurationTarget.Global);
   }
   let referenceCatalog;
-  const provider = createProvider(context, document => referenceCatalog?.data(document) || []);
+  let onWorkspaceRefresh;
+  const resolveDocumentDialect = (document) => referenceCatalog?.dialectFilter(document) || null;
+  const provider = createProvider(context, document => referenceCatalog?.data(document) || [], resolveDocumentDialect);
   const disposable = vscode.languages.registerCompletionItemProvider(
     editableSourceSelector,
     provider,
@@ -593,7 +622,7 @@ function activate(context) {
   );
   const hoverDisposable = vscode.languages.registerHoverProvider(
     editableSourceSelector,
-    createHoverProvider(context)
+    createHoverProvider(context, resolveDocumentDialect)
   );
   const bridgeOutput = timedOutput(vscode.window.createOutputChannel('Guthon Bridge'));
   toolOutput().appendLine(`已加载 Nexus ${nexusBuild.version} · ${nexusBuild.buildId}`);
@@ -696,6 +725,7 @@ function activate(context) {
       ]);
       if(generation!==refreshGeneration)return;
       await projectCard.refresh();
+      if(typeof onWorkspaceRefresh==='function')onWorkspaceRefresh(selected);
     } catch(error) {
       if(generation!==refreshGeneration)return;
       const key=error.workspaceKey || selected?.workspaceKey;
@@ -711,6 +741,7 @@ function activate(context) {
       ]);
       if(generation!==refreshGeneration)return;
       projectCard.invalidate();await projectCard.refresh();
+      if(typeof onWorkspaceRefresh==='function')onWorkspaceRefresh(undefined);
     }
   };
   const refreshDeletedWorkspace = async (key,scope)=>{
@@ -731,11 +762,21 @@ function activate(context) {
     void refreshApiWorkspaces();
   });
   if (foldersChanged) context.subscriptions.push(foldersChanged);
-  // 排序方式变化时重建源码树，避免继续使用按旧顺序缓存的目录。
+  // 排序方式变化、静音偏好或运行配置变化时同步刷新，避免保留陈旧状态。
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration?.((event) => {
-    if (!event.affectsConfiguration('gushenCompletion.sourceTreeOrder')) return;
-    apiServices.sourceTree.invalidate();
-    apiServices.sourceTree.refresh();
+    if (extensionDisposed) return;
+    if (event.affectsConfiguration('gushenCompletion.sourceTreeOrder')) {
+      apiServices.sourceTree.invalidate();
+      apiServices.sourceTree.refresh();
+    }
+    if (event.affectsConfiguration('gushenCompletion.muteWorkspaceSounds')) {
+      const mute = vscode.workspace.getConfiguration('gushenCompletion').get('muteWorkspaceSounds', true);
+      if (mute) void configureWorkspaceSound();
+    }
+    if (event.affectsConfiguration('gushenCompletion.toolHome') || event.affectsConfiguration('gushenCompletion.executionMode')) {
+      workspaceRegistry.invalidate();
+      void refreshApiWorkspaces();
+    }
   }) || { dispose() {} });
   const updateCenter = createUpdateCenter({ vscode, context, bridge, processClient,
     getTool: configuredToolFromSettings, loadedVersion: nexusBuild.version, loadedBuildId: nexusBuild.buildId,
@@ -769,14 +810,53 @@ function activate(context) {
       return projectAction.showProjectHistory({vscode,workspace});
     }))
   );
-  referenceCatalog=new (require('./api/platform-reference').PlatformReferences)(apiServices);
+  referenceCatalog=new (require('./api/platform-reference').PlatformReferences)(apiServices, {
+    getWorkspaceRoot: (_document, key) => {
+      const found = projectOverview.provider.snapshot.workspaces.find((item) => item.workspaceKey === key);
+      if (found?.root) return found.root;
+      const tool = configuredToolFromSettings();
+      return tool?.toolHome ? workspaceRoot(tool.toolHome) : '';
+    },
+  });
+  const { RuleDiagnosticsManager } = require('./rule-diagnostics');
+  const { ImpactAssessmentPanel } = require('./impact-panel');
+  const runM1Backend = async (workspaceKey, command, args = []) => {
+    const tool = configuredToolFromSettings();
+    if (!tool) throw new Error('请先配置 GuthonCodeTool 运行模式和本地数据目录');
+    return processClient.request(tool, command, args, workspaceKey);
+  };
+  const ruleDiagnostics = new RuleDiagnosticsManager({
+    vscode,
+    runBackend: runM1Backend,
+    getWorkspace: async (key) => {
+      const workspaces = await allWorkspaces();
+      return workspaces.find((item) => item.workspaceKey === key) || selection.current();
+    },
+    onHealthChange: (key, health) => {
+      projectOverview.provider.updateHealth(key, health);
+      projectCard?.updateHealth?.(key, health);
+    },
+    log: (message) => toolOutput().appendLine(message),
+  });
+  const impactPanel = new ImpactAssessmentPanel({
+    vscode,
+    runBackend: runM1Backend,
+    log: (message) => toolOutput().appendLine(message),
+  });
+  onWorkspaceRefresh = (selected) => {
+    ruleDiagnostics.setActiveWorkspace(selected);
+    if (selected?.workspaceKey) {
+      void ruleDiagnostics.refreshHealth(selected.workspaceKey, { workspace: selected, includeLint: false });
+    }
+  };
   context.subscriptions.push(vscode.languages.registerHoverProvider(editableSourceSelector,{
     async provideHover(document,position,token) {
       const range=document.getWordRangeAtPosition(position,/[$A-Za-z_][\w$]*(?:\.[A-Za-z_]\w*)+/);if(!range)return;
       const word=document.getText(range),version=document.version,language=document.languageId==='guthon-gss'?'java':document.languageId;
       const items=(await referenceCatalog.data(document)).filter(item=>item.apiPath===word&&item.language===language);
       if(!items.length || token?.isCancellationRequested || document.version!==version)return;
-      return new vscode.Hover(new vscode.MarkdownString(items.map(item=>'**'+item.signature+'**\n\n'+item.officialDocumentation).join('\n\n---\n\n')),range);
+      const dialectSuffix = dialectDocumentationSuffix(referenceCatalog.dialectFilter(document));
+      return new vscode.Hover(new vscode.MarkdownString(items.map(item=>'**'+item.signature+'**\n\n'+item.officialDocumentation).join('\n\n---\n\n') + dialectSuffix),range);
     }
   }));
   apiServices.setSelectWorkspace(selectWorkspace);
@@ -1052,7 +1132,7 @@ function activate(context) {
       if (!selectEntry) selection.configuration.executionMode = runtime.mode;
       await applyRuntimeSelection(config, selection, folders?.length ? vscode.ConfigurationTarget.Workspace : undefined);
       await processClient.stop();
-      if (toolHome) writeRuntimeDescriptor({ ...runtime, toolHome });
+      if (toolHome) writeRuntimeDescriptor({ ...runtime, toolHome }, typeof runtimeMetadata === 'function' ? runtimeMetadata() : undefined);
       if (toolHome && bridge.isRunning()) await bridge.restart({ ...runtime, toolHome });
       refreshToolData();
       apiServices.sourceTree.refresh();
@@ -1132,7 +1212,7 @@ function activate(context) {
         refreshToolData();
         try {
           apiServices.sourceTree.refresh();
-          if (toolHome) writeRuntimeDescriptor(tool);
+          if (toolHome) writeRuntimeDescriptor(tool, typeof runtimeMetadata === 'function' ? runtimeMetadata() : undefined);
           if (bridgeWasRunning) bridge.start(tool);
           await refreshApiWorkspaces();
         } catch (error) {
@@ -1275,7 +1355,7 @@ function activate(context) {
         const localBinding = folders?.length && (reconnect || setup.workspaceDirectory || !windowToolHome({get: () => tool.toolHome}, folders));
         const scope = localBinding ? vscode.ConfigurationTarget.Workspace : undefined;
         await applyRuntimeSelection(config, selected, scope);
-        writeRuntimeDescriptor(tool);
+        writeRuntimeDescriptor(tool, typeof runtimeMetadata === 'function' ? runtimeMetadata() : undefined);
         const homeScope = runtimeConfigurationTarget(config, 'toolHome', vscode.ConfigurationTarget);
         await config.update('toolHome', tool.toolHome, homeScope === vscode.ConfigurationTarget.WorkspaceFolder ? homeScope : scope ?? homeScope);
         await configureWorkspaceSound();
@@ -1491,6 +1571,37 @@ function activate(context) {
     vscode.commands.registerCommand('gushenCompletion.exportBillTypes', selectedToolCommand(TOOL_COMMANDS.exportBillTypes)),
     vscode.commands.registerCommand('gushenCompletion.exportSystemScripts', selectedToolCommand(TOOL_COMMANDS.exportSystemScripts)),
     vscode.commands.registerCommand('gushenCompletion.exportViews', selectedToolCommand(TOOL_COMMANDS.exportViews)),
+    vscode.commands.registerCommand('gushenCompletion.runRuleLint', async (value = '', options = {}) => {
+      try {
+        const workspace = await selectWorkspace(workspaceKeyFrom(value));
+        if (!workspace) return undefined;
+        return await ruleDiagnostics.runWorkspaceLint(workspace.workspaceKey, {
+          mode: options?.mode || 'full',
+          target: options?.target || '',
+          workspace,
+        });
+      } catch (error) {
+        return vscode.window.showErrorMessage(`规范检查未完成：${error.message}`);
+      }
+    }),
+    vscode.commands.registerCommand('gushenCompletion.showProjectHealth', async (value = '') => {
+      try {
+        const workspace = await selectWorkspace(workspaceKeyFrom(value));
+        if (!workspace) return undefined;
+        return await ruleDiagnostics.showProjectHealth(workspace.workspaceKey, { workspace });
+      } catch (error) {
+        return vscode.window.showErrorMessage(`项目健康状态读取失败：${error.message}`);
+      }
+    }),
+    vscode.commands.registerCommand('gushenCompletion.openImpactAssessment', async (value = '', options = {}) => {
+      try {
+        const workspace = await selectWorkspace(workspaceKeyFrom(value));
+        if (!workspace) return undefined;
+        return await impactPanel.open(workspace, options);
+      } catch (error) {
+        return vscode.window.showErrorMessage(`影响评估打开失败：${error.message}`);
+      }
+    }),
     vscode.commands.registerCommand('gushenCompletion.runDoctor', async (workspaceValue = '') => {
       const workspaceKey = typeof workspaceValue === 'string' ? workspaceValue : workspaceValue?.guthonWorkspaceKey || '';
       const release = claimToolRun(TOOL_COMMANDS.doctor, workspaceKey);
@@ -1542,22 +1653,34 @@ function activate(context) {
     if (!vscode.workspace.isTrusted || !vscode.workspace.getConfiguration('gushenCompletion').get('autoStartBridge', false)) return;
     const tool = configuredToolFromSettings();
     if (!tool) return;
-    writeRuntimeDescriptor(tool);
+    writeRuntimeDescriptor(tool, typeof runtimeMetadata === 'function' ? runtimeMetadata() : undefined);
     bridge.start(tool);
     await bridge.waitForReady(tool.toolHome);
   };
+  const restoreSoundsCmd = vscode.commands.registerCommand('gushenCompletion.restoreWorkspaceSounds', async () => {
+    const result = await restoreWorkspaceSounds(vscode, context);
+    void vscode.window.showInformationMessage(
+      result.hadSnapshot ? '已恢复此工作区之前的提示音设置。' : '已清除此工作区的静音覆盖，恢复 IDE 默认提示音设置。'
+    );
+  });
   const initializeInstalledEnvironment = async () => {
+    if (extensionDisposed) return;
     await configureWorkspaceSound();
+    if (extensionDisposed) return;
     try { await startEnvironmentBridge(); }
-    catch (error) { void vscode.window.showErrorMessage(`Guthon Bridge 自动启动失败：${error.message}`); }
-    await onboarding.openIfNeeded();
+    catch (error) { if (!extensionDisposed) void vscode.window.showErrorMessage(`Guthon Bridge 自动启动失败：${error.message}`); }
+    if (!extensionDisposed) await onboarding.openIfNeeded();
   };
   const onboardingTrust = vscode.workspace.onDidGrantWorkspaceTrust?.(() => {
-    void initializeInstalledEnvironment().catch(error => vscode.window.showErrorMessage(error.message));
+    if (!extensionDisposed) void initializeInstalledEnvironment().catch(error => vscode.window.showErrorMessage(error.message));
   });
   context.subscriptions.push(
+    { dispose: () => { extensionDisposed = true; activeRuntimeMetadata = () => ({}); } },
     disposable,
     hoverDisposable,
+    restoreSoundsCmd,
+    ruleDiagnostics,
+    impactPanel,
     projectCard,
     projectOverview,
     updateCenter,
@@ -1569,7 +1692,7 @@ function activate(context) {
     { dispose: () => { toolOutputChannel?.dispose(); toolOutputChannel = null; } },
     ...toolCommands
   );
-  void initializeInstalledEnvironment().catch(error => vscode.window.showErrorMessage(error.message));
+  void initializeInstalledEnvironment().catch(error => { if (!extensionDisposed) vscode.window.showErrorMessage(error.message); });
 }
 
 async function deactivate() {const api=activeApiServices;activeApiServices=undefined;await api?.dispose();}

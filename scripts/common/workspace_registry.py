@@ -51,8 +51,9 @@ def _workspace(config, key, item, legacy):
     mode_override = None
     layout = legacy
     upload_setting = item.get('sourceUpload') if isinstance(item, dict) and not legacy else None
+    version_override = item.get('guthonVersion') if isinstance(item, dict) and not legacy else None
     if isinstance(item, dict) and 'legacyConfig' in item and legacy is None:
-        if metadata.get('schemaVersion') != 3 or set(item) - {'sourceUpload'} != {'sourceMode', 'identity', 'legacyConfig'}:
+        if metadata.get('schemaVersion') != 3 or set(item) - {'sourceUpload', 'guthonVersion'} != {'sourceMode', 'identity', 'legacyConfig'}:
             raise ValueError('Invalid upgraded workspace registration')
         identity = item['identity']
         modes = {'products': ('PRD', 'PRODUCT'), 'projects': ('PRJ', 'PROJECT')}
@@ -88,11 +89,15 @@ def _workspace(config, key, item, legacy):
             mode, mode_source = mode_override, 'unified-config'
         display = prefix + ' ' + item['name'].strip()
     else:
-        allowed = {'name', 'directory', 'aliases', 'datasource', 'systems', 'page_origins', 'sourceUpload'}
+        allowed = {'name', 'directory', 'aliases', 'datasource', 'systems', 'page_origins', 'sourceUpload', 'guthonVersion'}
         if metadata.get('schemaVersion', 2) == 3:
             allowed |= {'sourceMode', 'root', 'paths', 'svn', 'identity', 'include', 'exclude', 'extra_where'}
         if set(item) - allowed:
             raise ValueError('工作区包含未知的配置字段')
+        if 'guthonVersion' in item and item['guthonVersion'] is not None:
+            from common.workspace_dialect import map_version_to_dialect
+            if not isinstance(item['guthonVersion'], str) or map_version_to_dialect(item['guthonVersion']) is None:
+                raise ValueError('guthonVersion 必须为有效的谷神版本（如 1.5、2.0、3.0.0）')
         root = resolve_workspace_storage_root(item)
         if not item.get('root') and (root / '.git').exists():
             raise ValueError('新布局项目不能嵌套独立 Git 仓库')
@@ -163,6 +168,7 @@ def _workspace(config, key, item, legacy):
               'config': item, 'configDir': Path(CONFIG_DIR), 'configuration': metadata,
               'datasourceName': datasource_name, 'datasource': datasource,
               'systemMappings': mappings, 'pageOrigins': page_origins,
+              'guthonVersion': version_override if version_override is not None else item.get('guthonVersion'),
               'sourceUpload': resolve_setting(upload_setting, mode, page_origins),
               'capabilities': capabilities, 'executionReady': True, **source}
     if mode == 'svn' and result['svn']['checkoutLayout'] == 'legacy-sparse':
@@ -337,10 +343,15 @@ def update_workspace_state(
 
 
 def workspace_agent_context(config, workspace):
+    from common.workspace_dialect import resolve_workspace_dialect
+
     result = {
         "ok": True,
         "directSourceEdit": True,
         "workspaceKey": workspace["workspaceKey"],
+        "dialect": resolve_workspace_dialect(
+            workspace["configDir"].parent, workspace["workspaceKey"], workspace=workspace, config=config
+        ),
         "root": str(workspace["root"]),
         "checkoutPath": str(workspace["checkoutPath"]) if workspace['checkoutPath'] else '',
         "agentsPath": str(workspace["spaceRoot"] / "AGENTS.md"),
@@ -394,6 +405,8 @@ def workspace_agent_context(config, workspace):
 
 
 def workspace_summary(config, workspace):
+    from common.workspace_dialect import resolve_workspace_dialect
+
     checkout = None
     if workspace['sourceMode'] == 'api':
         state = load_workspace_state(config, workspace)
@@ -437,6 +450,9 @@ def workspace_summary(config, workspace):
         executionReady=workspace['executionReady'],
         providerCapabilities=workspace['providerCapabilities'],
         sourceRoots=[{**x, 'path': str(x['path'])} for x in workspace['sourceRoots']],
+        dialect=resolve_workspace_dialect(
+            workspace["configDir"].parent, workspace["workspaceKey"], workspace=workspace, config=config
+        ),
     )
     if workspace['sourceMode'] == 'svn':
         from providers.svn.nexus import workspace as svn_workspace

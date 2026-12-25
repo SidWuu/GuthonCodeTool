@@ -284,12 +284,17 @@ test('CLI and read-only MCP verify the live Nexus session for the selected API p
     const delegated = await cli([...session, '--nexus-session']);
     assert.equal(delegated.sessionScope, 'nexus');
     assert.equal(delegated.authenticated, true);
-    assert.deepEqual((await check()).data, { authenticated: true });
+    const activeCheck = await check();
+    assert.equal(activeCheck.data.authenticated, true);
+    assert.equal(activeCheck.data.userName, undefined);
+    assert.equal(typeof activeCheck.data.ideName, 'string');
     assert.equal((await query(home, key, 'session', { localOnly: true })).error, 'API_INPUT_INVALID');
     assert.equal((await query(home, 'projects.other', 'session')).error, 'API_MCP_SESSION_REQUIRED');
 
     status = { authenticated: false, session: null };
-    assert.deepEqual((await check()).data, { authenticated: false });
+    const inactiveCheck = await check();
+    assert.equal(inactiveCheck.data.authenticated, false);
+    assert.equal(inactiveCheck.data.userName, undefined);
     status = { ...status, error: { code: 'API_CONNECTION_FAILED', message: 'Fixture platform unavailable' } };
     const failed = await check();
     assert.equal(failed.error.code, 'API_CONNECTION_FAILED');

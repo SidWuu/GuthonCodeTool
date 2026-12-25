@@ -2,7 +2,7 @@ const {ViewTree}=require('./view-tree');
 
 class ProjectOverview {
   constructor({vscode}) {
-    this.vscode=vscode;this.snapshot={workspaces:[],configErrors:[]};this.summaries=new Map();this.query='';this.loading=true;
+    this.vscode=vscode;this.snapshot={workspaces:[],configErrors:[]};this.summaries=new Map();this.healthSummaries=new Map();this.query='';this.loading=true;
     this.emitter=new vscode.EventEmitter();this.onDidChangeTreeData=this.emitter.event;
   }
   setSnapshot(snapshot,selectedKey,diagnosticKey='',setup) {
@@ -12,9 +12,13 @@ class ProjectOverview {
       const workspace=snapshot.workspaces.find(item=>item.workspaceKey===key);
       if(!workspace || JSON.stringify(workspace.workspaceBinding)!==record.binding)this.summaries.delete(key);
     }
+    for(const [key,record] of this.healthSummaries) {
+      const workspace=snapshot.workspaces.find(item=>item.workspaceKey===key);
+      if(!workspace || JSON.stringify(workspace.workspaceBinding)!==record.binding)this.healthSummaries.delete(key);
+    }
     this.emitter.fire();
   }
-  setError(error,directory) {this.setup=undefined;this.loading=false;this.errorDirectory=directory;this.error=error.message || String(error);this.snapshot={workspaces:[],configErrors:[]};this.selectedKey='';this.summaries.clear();this.emitter.fire();}
+  setError(error,directory) {this.setup=undefined;this.loading=false;this.errorDirectory=directory;this.error=error.message || String(error);this.snapshot={workspaces:[],configErrors:[]};this.selectedKey='';this.summaries.clear();this.healthSummaries.clear();this.emitter.fire();}
   setProjectError(key,error) {
     const workspace=this.snapshot.workspaces.find(item=>item.workspaceKey===key);
     const diagnostic={workspaceKey:key,name:workspace?.name,code:error.code || 'PROJECT_STATE_UNAVAILABLE',message:error.message || String(error),details:error.details};
@@ -29,6 +33,13 @@ class ProjectOverview {
     const changed=status.summaryComplete===false ? null : status.summary?.changedCount ?? (Array.isArray(status.changes)?status.changes.length:null);
     const conflict=files.some(file=>file.inScope!==false && file.state==='CONFLICT');
     this.summaries.set(key,{binding:JSON.stringify(workspace.workspaceBinding),changed,conflict});this.emitter.fire();
+  }
+  updateHealth(key,health) {
+    const workspace=this.snapshot.workspaces.find(item=>item.workspaceKey===key);
+    if(!workspace)return;
+    if(!health || typeof health!=='object')this.healthSummaries.delete(key);
+    else this.healthSummaries.set(key,{binding:JSON.stringify(workspace.workspaceBinding),health});
+    this.emitter.fire();
   }
   async search() {
     const query=await this.vscode.window.showInputBox({title:'搜索项目',prompt:'按项目名称、别名或 key 搜索；清空显示全部',value:this.query});
@@ -57,11 +68,36 @@ class ProjectOverview {
       return item;
     }
     if(row.kind==='project') {
-      const w=row.workspace,summary=this.summaries.get(key),mode=(w.sourceMode || 'api').toUpperCase();
+      const w=row.workspace,summary=this.summaries.get(key),health=this.healthSummaries.get(key)?.health || w.health,mode=(w.sourceMode || 'api').toUpperCase();
       if(w.configuration?.format!=='legacy-yaml')item.contextValue='guthonProject.project.'+mode.toLowerCase();
       const state=summary?.conflict?'有冲突':summary?.changed!=null?`${summary.changed} 修改`:w.executionReady===false?'此版本未接入': w.status==='FAILED'?'同步失败': '状态待检查';
-      item.description=`${mode} · ${state}`;
-      item.tooltip=[label,key,mode,w.root,w.index?.path].filter(Boolean).join('\n');
+      const descParts=[mode,state];
+      const tooltipLines=[label,key,mode,w.root,w.index?.path].filter(Boolean);
+      if(health && typeof health==='object') {
+        const dialectVal=health.dialect?.dialect || (health.dialect ? '未确认' : '');
+        if(dialectVal) {
+          descParts.push(dialectVal);
+          tooltipLines.push(`方言：${dialectVal}${health.dialect?.platformVersion ? `（平台 ${health.dialect.platformVersion}）` : ''}`);
+        }
+        if(health.governance) {
+          const gov=health.governance;
+          tooltipLines.push(`规范：${gov.installed===false?'未安装':gov.standardsVersion || gov.status || '已安装'}${Number(gov.conflictCount)>0?`（冲突 ${gov.conflictCount}）`:''}`);
+        }
+        const pendingCount=Number.isInteger(health.pendingOperations?.count)?health.pendingOperations.count:0;
+        if(pendingCount>0) {
+          descParts.push(`待核验 ${pendingCount}`);
+          tooltipLines.push(`待核验操作：${pendingCount}`);
+        }
+        if(health.lint) {
+          const lint=health.lint;
+          if(lint.status==='error' || Number(lint.errorCount)>0)descParts.push(`${Number(lint.errorCount)||0} 错`);
+          else if(lint.status==='warning' || Number(lint.warningCount)>0)descParts.push(`${Number(lint.warningCount)||0} 警`);
+          else if(lint.status==='env-error')descParts.push('检查异常');
+          tooltipLines.push(`规范检查：${lint.status}${Number.isInteger(lint.errorCount)?`（错 ${lint.errorCount} / 警 ${lint.warningCount ?? 0}）`:''}`);
+        }
+      }
+      item.description=descParts.join(' · ');
+      item.tooltip=tooltipLines.join('\n');
       item.command={command:'gushenCompletion.switchWorkspace',title:'选择当前项目',arguments:[key]};
       if(v.ThemeIcon)item.iconPath=new v.ThemeIcon(this.selectedKey===key?'pass-filled':'project');
     } else if(row.kind==='diagnostic') {

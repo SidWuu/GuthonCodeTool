@@ -13,9 +13,23 @@ const pasteFieldsBtn = document.getElementById("pasteFieldsBtn");
 const localFieldsBtn = document.getElementById("localFieldsBtn");
 const locateNexusBtn = document.getElementById("locateNexusBtn");
 const closeBtn = document.getElementById("closeBtn");
+const componentBannerEl = document.getElementById("componentBanner");
+const capacitySummaryEl = document.getElementById("capacitySummary");
+const capacityWorkspacesEl = document.getElementById("capacityWorkspaces");
+const historyCountsEl = document.getElementById("historyCounts");
+const historyWorkspaceFilterEl = document.getElementById("historyWorkspaceFilter");
+const historyStateFilterEl = document.getElementById("historyStateFilter");
+const bridgeHistoryListEl = document.getElementById("bridgeHistoryList");
+const historyPrevBtn = document.getElementById("historyPrevBtn");
+const historyNextBtn = document.getElementById("historyNextBtn");
+const historyPageInfoEl = document.getElementById("historyPageInfo");
+const recentWorkspaceFilterEl = document.getElementById("recentWorkspaceFilter");
 let popupWorkspaceKey = "";
 let inspection = 0;
 let bridgeConnected = false;
+let bridgeHistoryOffset = 0;
+let bridgeHistoryTotal = 0;
+const BRIDGE_HISTORY_PAGE_SIZE = 10;
 
 function setStatus(message) {
   statusEl.textContent = message;
@@ -415,12 +429,223 @@ document.getElementById("resumeBridgeJobsBtn").addEventListener("click", async (
   setStatus(results.length ? results.map((result)=>result?.ok===false ? result.message : "原任务已完成").join("\n") : "当前页面没有待恢复任务");
 });
 
+function formatTimestamp(ms) {
+  if (!Number.isFinite(ms)) return "";
+  const date = new Date(ms);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function renderComponentBanner(componentState, bridgeStatus) {
+  if (!componentBannerEl) return;
+  componentBannerEl.replaceChildren();
+  componentBannerEl.className = "component-banner";
+  const state = componentState?.state || (bridgeStatus?.ok ? "active-running" : "offline");
+  if (state === "version-mismatch") {
+    componentBannerEl.hidden = false;
+    componentBannerEl.classList.add("is-mismatch");
+    const title = document.createElement("div");
+    title.className = "component-banner-title";
+    title.textContent = `扩展与 Bridge 协议/版本不匹配 (${componentState.code || "BRIDGE_PROTOCOL_MISMATCH"})`;
+    const meta = document.createElement("div");
+    meta.className = "component-banner-meta";
+    meta.textContent = `扩展 v${componentState.extensionVersion || "未知"} · Bridge v${componentState.serverVersion || bridgeStatus?.version || "未知"}`;
+    const tip = document.createElement("div");
+    tip.className = "component-banner-tip";
+    tip.textContent = componentState.remediation || componentState.error || "请在 Nexus 更新中心重新同步并加载 Chrome 扩展。";
+    componentBannerEl.append(title, meta, tip);
+    return;
+  }
+  if (state === "pending-reload") {
+    componentBannerEl.hidden = false;
+    componentBannerEl.classList.add("is-pending");
+    const title = document.createElement("div");
+    title.className = "component-banner-title";
+    title.textContent = componentState.reloadDeferred ? "扩展更新已就绪（等待待恢复任务完成）" : "扩展更新待重新加载";
+    const meta = document.createElement("div");
+    meta.className = "component-banner-meta";
+    meta.textContent = `当前 v${componentState.extensionVersion || "未知"} → 目标 v${componentState.targetVersion || "最新"}`;
+    const tip = document.createElement("div");
+    tip.className = "component-banner-tip";
+    tip.textContent = componentState.remediation || "请在 chrome://extensions 中重新加载扩展。";
+    componentBannerEl.append(title, meta, tip);
+    return;
+  }
+  if (state === "offline" && !bridgeStatus?.ok) {
+    componentBannerEl.hidden = false;
+    componentBannerEl.classList.add("is-offline");
+    const title = document.createElement("div");
+    title.className = "component-banner-title";
+    title.textContent = "Bridge 未连接（offline）";
+    const tip = document.createElement("div");
+    tip.className = "component-banner-tip";
+    tip.textContent = componentState?.remediation || bridgeStatus?.message || "请先在 Nexus 启动 Bridge 并配置配对令牌。";
+    componentBannerEl.append(title, tip);
+    return;
+  }
+  componentBannerEl.hidden = false;
+  componentBannerEl.classList.add("is-active");
+  const summary = document.createElement("div");
+  summary.className = "component-banner-meta";
+  const serverVersion = bridgeStatus?.version || componentState?.serverVersion || "";
+  const protocolVersion = bridgeStatus?.protocolVersion || componentState?.protocolVersion || 2;
+  summary.textContent = `Bridge 运行中${serverVersion ? ` v${serverVersion}` : ""} · 协议 v${protocolVersion}`;
+  componentBannerEl.append(summary);
+}
+
+function updateSelectOptions(selectEl, values, placeholder) {
+  if (!selectEl) return;
+  const previous = selectEl.value;
+  selectEl.replaceChildren();
+  const allOption = document.createElement("option");
+  allOption.value = "";
+  allOption.textContent = placeholder;
+  selectEl.appendChild(allOption);
+  for (const value of values) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = value;
+    selectEl.appendChild(option);
+  }
+  if (values.includes(previous)) selectEl.value = previous;
+}
+
+function renderCapacityMetrics(bridgeStatus) {
+  if (!capacitySummaryEl || !capacityWorkspacesEl || !historyCountsEl) return;
+  capacityWorkspacesEl.replaceChildren();
+  historyCountsEl.replaceChildren();
+  if (!bridgeStatus?.ok) {
+    capacitySummaryEl.textContent = "未连接 Bridge";
+    return;
+  }
+  const capacity = bridgeStatus.capacity || {};
+  const queueLength = bridgeStatus.queueLength ?? 0;
+  const queueLimit = capacity.queueLimit ?? 32;
+  const concurrency = capacity.concurrency ?? 4;
+  const activeJobsCount = capacity.activeJobs ?? 0;
+  capacitySummaryEl.textContent = `队列 ${queueLength}/${queueLimit} · 并发上限 ${concurrency} · 活跃任务 ${activeJobsCount}`;
+
+  const perWorkspace = capacity.perWorkspace || {};
+  const workspaceEntries = Object.entries(perWorkspace);
+  if (workspaceEntries.length) {
+    for (const [key, counts] of workspaceEntries) {
+      const row = document.createElement("div");
+      row.className = "capacity-workspace-row";
+      row.textContent = `${key}: 运行 ${counts.running || 0} / 排队 ${counts.queued || 0}`;
+      capacityWorkspacesEl.appendChild(row);
+    }
+  } else {
+    const idle = document.createElement("div");
+    idle.className = "capacity-workspace-idle";
+    idle.textContent = "各项目当前无排队或运行中的任务";
+    capacityWorkspacesEl.appendChild(idle);
+  }
+
+  const historyByState = capacity.historyByState || { COMPLETED: 0, FAILED: 0, UNKNOWN: 0, INVALID: 0 };
+  historyCountsEl.textContent = `历史统计：完成 ${historyByState.COMPLETED || 0} · 失败 ${historyByState.FAILED || 0} · 未知 ${historyByState.UNKNOWN || 0} · 损坏 ${historyByState.INVALID || 0}`;
+}
+
+async function refreshBridgeHistory(offset = bridgeHistoryOffset) {
+  if (!bridgeHistoryListEl) return;
+  if (!bridgeConnected) {
+    bridgeHistoryListEl.textContent = "连接 Bridge 后可查看任务历史";
+    if (historyPageInfoEl) historyPageInfoEl.textContent = "0 / 0";
+    if (historyPrevBtn) historyPrevBtn.disabled = true;
+    if (historyNextBtn) historyNextBtn.disabled = true;
+    return;
+  }
+  const workspaceKey = historyWorkspaceFilterEl?.value || "";
+  const state = historyStateFilterEl?.value || "";
+  const response = await chrome.runtime.sendMessage({
+    type: "bridge-job-history",
+    payload: { workspaceKey, state, offset, limit: BRIDGE_HISTORY_PAGE_SIZE },
+  });
+  if (!response?.ok) throw new Error(response?.message || "读取 Bridge 任务历史失败");
+
+  bridgeHistoryOffset = response.offset || 0;
+  bridgeHistoryTotal = response.total || 0;
+  const items = Array.isArray(response.items) ? response.items : [];
+  const knownWorkspaces = new Set(
+    [...items.map((item) => item.workspaceKey), popupWorkspaceKey].filter(Boolean)
+  );
+  if (historyWorkspaceFilterEl) {
+    for (const option of historyWorkspaceFilterEl.options) {
+      if (option.value) knownWorkspaces.add(option.value);
+    }
+    updateSelectOptions(historyWorkspaceFilterEl, [...knownWorkspaces].sort(), "全部工作区");
+  }
+
+  bridgeHistoryListEl.replaceChildren();
+  if (!items.length) {
+    bridgeHistoryListEl.textContent = "当前筛选条件下无 Bridge 任务记录";
+  } else {
+    for (const item of items) {
+      const row = document.createElement("div");
+      row.className = "bridge-history-item";
+      const header = document.createElement("div");
+      header.className = "bridge-history-head";
+      const badge = document.createElement("span");
+      badge.className = `state-badge state-${String(item.state || "UNKNOWN").toLowerCase()}`;
+      badge.textContent = item.state || "UNKNOWN";
+      const ws = document.createElement("span");
+      ws.className = "bridge-history-ws";
+      ws.textContent = item.workspaceKey || "(未归属)";
+      const time = document.createElement("span");
+      time.className = "bridge-history-time";
+      time.textContent = formatTimestamp(item.updatedAt || item.createdAt);
+      header.append(badge, ws, time);
+
+      const detail = document.createElement("div");
+      detail.className = "bridge-history-summary";
+      detail.textContent = [item.operation, item.summary, item.errorCode ? `[${item.errorCode}]` : ""].filter(Boolean).join(" · ");
+      row.append(header, detail);
+      bridgeHistoryListEl.appendChild(row);
+    }
+  }
+
+  if (historyPageInfoEl) {
+    const start = bridgeHistoryTotal ? bridgeHistoryOffset + 1 : 0;
+    const end = Math.min(bridgeHistoryTotal, bridgeHistoryOffset + items.length);
+    historyPageInfoEl.textContent = `${start}-${end} / ${bridgeHistoryTotal}`;
+  }
+  if (historyPrevBtn) historyPrevBtn.disabled = bridgeHistoryOffset <= 0;
+  if (historyNextBtn) historyNextBtn.disabled = bridgeHistoryOffset + BRIDGE_HISTORY_PAGE_SIZE >= bridgeHistoryTotal;
+}
+
+async function cleanupBridgeHistory(states, confirmMessage) {
+  if (!bridgeConnected) throw new Error("请先连接 Bridge");
+  if (confirmMessage && !window.confirm(confirmMessage)) return;
+  const workspaceKey = historyWorkspaceFilterEl?.value || "";
+  const effectiveStates = workspaceKey ? states.filter((item) => item !== "INVALID") : states;
+  if (!effectiveStates.length) throw new Error("损坏记录无工作区归属，请切换到“全部工作区”后清理");
+  const result = await chrome.runtime.sendMessage({
+    type: "bridge-job-history-cleanup",
+    payload: { states: effectiveStates, ...(workspaceKey ? { workspaceKey } : {}) },
+  });
+  if (!result?.ok) throw new Error(result?.message || "清理 Bridge 任务历史失败");
+  const status = await chrome.runtime.sendMessage({ type: "bridge-health" }).catch(() => null);
+  if (status?.ok) {
+    renderComponentBanner(status.componentState, status);
+    renderCapacityMetrics(status);
+  }
+  await refreshBridgeHistory(0);
+  setStatus(`已清理 ${result.removed || 0} 条历史记录，剩余 ${result.remaining || 0} 条`);
+}
+
 async function refreshRecentPulls() {
-  const response = await chrome.runtime.sendMessage({type:'bridge-history-list'});
+  const workspaceKey = recentWorkspaceFilterEl?.value || "";
+  const response = await chrome.runtime.sendMessage({
+    type: 'bridge-history-list',
+    payload: workspaceKey ? { workspaceKey } : {},
+  });
   if (!response?.ok) throw new Error(response?.message || '历史读取失败');
+  if (Array.isArray(response.workspaces)) {
+    updateSelectOptions(recentWorkspaceFilterEl, response.workspaces, '全部工作区');
+  }
   const list = document.getElementById('recentPulls');
   list.replaceChildren();
   for (const entry of response.records || []) {
+    const state = entry.state || 'COMPLETED';
     const item = document.createElement('div');
     item.className = 'recent-pull-item';
     const identity = entry.payload?.sourceId || entry.payload?.alias || entry.payload?.systemId || entry.payload?.dataSourceId
@@ -430,17 +655,19 @@ async function refreshRecentPulls() {
     info.className = 'recent-pull-info';
     const name = document.createElement('div');
     name.className = 'recent-pull-name';
-    name.textContent = entry.payload?.funId || identity;
+    name.textContent = `[${state}] ${entry.payload?.funId || identity}`;
     name.title = description;
     const workspace = document.createElement('div');
     workspace.className = 'recent-pull-workspace';
-    workspace.textContent = entry.workspaceKey;
+    workspace.textContent = entry.message ? `${entry.workspaceKey} · ${entry.message}` : entry.workspaceKey;
     info.append(name, workspace);
     item.appendChild(info);
     const button = document.createElement('button');
     button.className = 'recent-pull-action';
-    button.type = 'button'; button.textContent = '再次拉取';
-    button.title = description;
+    button.type = 'button';
+    button.textContent = state === 'UNKNOWN' ? '先核对' : '再次拉取';
+    button.disabled = state === 'UNKNOWN';
+    button.title = state === 'UNKNOWN' ? '结果未知的历史任务禁止直接重拉' : description;
     button.addEventListener('click', async () => {
       try {
         const tab = await getActiveTab();
@@ -451,7 +678,7 @@ async function refreshRecentPulls() {
         const result = await GuthonBridgeTasks.run(request.type,request.payload);
         setStatus(result?.ok ? '历史对象再次拉取完成' : result?.message || '再次拉取失败，请先核验状态');
       } catch (error) {setStatus(error.message);}
-      finally {button.disabled=false;}
+      finally {button.disabled = state === 'UNKNOWN';}
     });
     item.appendChild(button);
     if (entry.outputDir) {
@@ -459,12 +686,51 @@ async function refreshRecentPulls() {
     }
     list.appendChild(item);
   }
-  if (!(response.records || []).length) list.textContent='此平台暂无最近成功拉取记录';
+  if (!(response.records || []).length) list.textContent='此平台暂无最近拉取记录';
 }
 document.getElementById('refreshRecentPullsBtn').addEventListener('click', (event) => {
   event.preventDefault();
   event.stopPropagation();
   refreshRecentPulls().catch(error=>setStatus(error.message));
+});
+recentWorkspaceFilterEl?.addEventListener('change', () => {
+  refreshRecentPulls().catch(error => setStatus(error.message));
+});
+document.getElementById('clearLocalHistoryBtn')?.addEventListener('click', async () => {
+  try {
+    const workspaceKey = recentWorkspaceFilterEl?.value || '';
+    const res = await chrome.runtime.sendMessage({
+      type: 'bridge-history-clear',
+      payload: workspaceKey ? { workspaceKey } : {},
+    });
+    if (!res?.ok) throw new Error(res?.message || '清理本地历史失败');
+    await refreshRecentPulls();
+    setStatus(`已清理 ${res.removed || 0} 条本地拉取历史`);
+  } catch (error) { setStatus(error.message); }
+});
+document.getElementById('refreshBridgeHistoryBtn')?.addEventListener('click', () => {
+  refreshBridgeHistory(0).catch(error => setStatus(error.message));
+});
+historyWorkspaceFilterEl?.addEventListener('change', () => {
+  refreshBridgeHistory(0).catch(error => setStatus(error.message));
+});
+historyStateFilterEl?.addEventListener('change', () => {
+  refreshBridgeHistory(0).catch(error => setStatus(error.message));
+});
+historyPrevBtn?.addEventListener('click', () => {
+  refreshBridgeHistory(Math.max(0, bridgeHistoryOffset - BRIDGE_HISTORY_PAGE_SIZE)).catch(error => setStatus(error.message));
+});
+historyNextBtn?.addEventListener('click', () => {
+  refreshBridgeHistory(bridgeHistoryOffset + BRIDGE_HISTORY_PAGE_SIZE).catch(error => setStatus(error.message));
+});
+document.getElementById('cleanupCompletedBtn')?.addEventListener('click', () => {
+  cleanupBridgeHistory(['COMPLETED']).catch(error => setStatus(error.message));
+});
+document.getElementById('cleanupFailedBtn')?.addEventListener('click', () => {
+  cleanupBridgeHistory(['FAILED', 'INVALID']).catch(error => setStatus(error.message));
+});
+document.getElementById('cleanupUnknownBtn')?.addEventListener('click', () => {
+  cleanupBridgeHistory(['UNKNOWN'], '确认清理状态为 UNKNOWN 的历史任务记录？请先确认相关工作区结果。').catch(error => setStatus(error.message));
 });
 
 document.getElementById("pairBridgeBtn").addEventListener("click", async () => {
@@ -475,9 +741,12 @@ document.getElementById("pairBridgeBtn").addEventListener("click", async () => {
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("端口必须在 1 到 65535 之间");
     await chrome.storage.local.set({ guthonBridgeToken: token, guthonBridgePort: port });
     const result = await chrome.runtime.sendMessage({ type: "bridge-health" });
+    renderComponentBanner(result?.componentState, result);
+    renderCapacityMetrics(result);
     if (!result?.ok) throw new Error(result?.message || "连接失败");
     bridgeConnected = true;
     outputDirEl.value = result.exportRoot;
+    await refreshBridgeHistory(0).catch(() => {});
     await refreshPopupTarget();
     setStatus("Bridge 配对成功");
   } catch (error) { setStatus(error.message); }
@@ -554,7 +823,12 @@ async function initializePopup() {
     document.getElementById("bridgePort").value = settings.guthonBridgePort || 17361;
     const bridgeStatus = await chrome.runtime.sendMessage({ type: "bridge-health" }).catch(() => null);
     bridgeConnected = bridgeStatus?.ok === true;
-    if (bridgeConnected) outputDirEl.value = bridgeStatus.exportRoot;
+    renderComponentBanner(bridgeStatus?.componentState, bridgeStatus);
+    renderCapacityMetrics(bridgeStatus);
+    if (bridgeConnected) {
+        outputDirEl.value = bridgeStatus.exportRoot;
+        await refreshBridgeHistory(0).catch(() => {});
+    }
     await refreshPopupTarget();
     chrome.tabs.onUpdated?.addListener((_id, change, tab) => {
         if (change.url && tab.active) refreshPopupTarget().catch(error => setStatus(error.message));

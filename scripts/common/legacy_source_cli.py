@@ -307,6 +307,7 @@ def _run(command, args, config, workspace):
         parser.add_argument("--type", default="")
         parser.add_argument("--folders")
         parser.add_argument("--after", type=int, default=0)
+        parser.add_argument("--offset", type=int, default=0)
         parser.add_argument("--limit", type=int, default=100)
         parser.add_argument("--record-id", type=int, default=0)
         parser.add_argument("--source-id", default="")
@@ -338,7 +339,13 @@ def _run(command, args, config, workspace):
                 pointer=parsed.pointer, export_key=parsed.export_key, fragments=parsed.action == "fragments",
                 workcopy_path=parsed.workcopy_path)
         elif parsed.action == "search" and mode == "database":
-            result = legacy_source_read.search(workspace, parsed.keyword, source_type=parsed.type)
+            result = legacy_source_read.search(
+                workspace,
+                parsed.keyword,
+                limit=parsed.limit,
+                offset=parsed.offset,
+                source_type=parsed.type,
+            )
         elif parsed.action == "search":
             raise ValueError("此查询需要 DATABASE 源码工作区")
         else:

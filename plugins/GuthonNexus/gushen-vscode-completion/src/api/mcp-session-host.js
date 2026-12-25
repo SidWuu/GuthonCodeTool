@@ -10,15 +10,101 @@ const isPidAlive=pid=>{
   try {process.kill(pid,0);return true;}
   catch(error){return error.code==='EPERM';}
 };
-const hasStrictlyBroaderActions=(existingActions,ownActions)=>{
-  if(!Array.isArray(existingActions) || !existingActions.length)return false;
-  const existing=new Set(existingActions.filter(item=>typeof item==='string'));
-  for(const action of ownActions)if(!existing.has(action))return false;
-  return existing.size>ownActions.size;
+const parseSemver = value => {
+  if (typeof value !== 'string') return null;
+  const match = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(value.trim());
+  return match ? match.slice(1).map(Number) : null;
+};
+const compareLoadedVersions = (left, right) => {
+  const a = parseSemver(left), b = parseSemver(right);
+  if (!a && !b) return 0;
+  if (a && !b) return 1;
+  if (!a && b) return -1;
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] > b[i] ? 1 : -1;
+  }
+  return 0;
+};
+const isStrictSuperset = (superset, subset) => {
+  if (superset.size <= subset.size) return false;
+  for (const item of subset) if (!superset.has(item)) return false;
+  return true;
+};
+const normalizeActionSet = actions => {
+  if (actions instanceof Set) return new Set([...actions].filter(item => typeof item === 'string'));
+  if (!Array.isArray(actions)) return new Set();
+  return new Set(actions.filter(item => typeof item === 'string'));
+};
+const shouldYieldToExisting = (existing, candidate, { isPidAliveFn = isPidAlive, onCheck = false } = {}) => {
+  if (!existing || typeof existing !== 'object') return false;
+  if (existing.token === candidate.token) return false;
+  if (!isPidAliveFn(existing.pid)) return false;
+  const existingAuth = existing.authenticated === true;
+  const candidateAuth = candidate.authenticated === true;
+  if (existingAuth && !candidateAuth) return true;
+  if (!existingAuth && candidateAuth) return false;
+  if (existing.pid === candidate.pid) return onCheck;
+  const existingActions = normalizeActionSet(existing.actions);
+  const candidateActions = normalizeActionSet(candidate.actions);
+  if (isStrictSuperset(existingActions, candidateActions)) return true;
+  if (isStrictSuperset(candidateActions, existingActions)) return false;
+  if (existingActions.size !== candidateActions.size) return existingActions.size > candidateActions.size;
+  const versionOrder = compareLoadedVersions(existing.loadedVersion, candidate.loadedVersion);
+  if (versionOrder !== 0) return versionOrder > 0;
+  return true;
 };
 
 class McpSessionHost {
-  constructor({run,actions=ACTIONS}) {this.run=run;this.actions=new Set(actions);this.keys=new Set();this.files=new Map();this.token=crypto.randomBytes(32).toString('hex');}
+  constructor({
+    run,
+    actions = ACTIONS,
+    ideName = 'vscode',
+    loadedVersion,
+    buildId,
+    pid = process.pid,
+    checkIntervalMs = 1500,
+    isPidAlive: isPidAliveFn = isPidAlive,
+    onWarning = (message, error) => console.warn(message, error?.message || error || ''),
+  }) {
+    this.run = run;
+    this.actions = new Set(actions);
+    this.ideName = typeof ideName === 'string' && ideName.trim() ? ideName.trim() : 'vscode';
+    this.loadedVersion = typeof loadedVersion === 'string' && loadedVersion.trim() ? loadedVersion.trim() : undefined;
+    this.buildId = typeof buildId === 'string' && buildId.trim() ? buildId.trim() : undefined;
+    this.pid = pid;
+    this.checkIntervalMs = checkIntervalMs;
+    this.isPidAliveFn = isPidAliveFn;
+    this.onWarning = onWarning;
+    this.keys = new Set();
+    this.files = new Map();
+    this.authenticated = new Map();
+    this.token = crypto.randomBytes(32).toString('hex');
+  }
+  isAuthenticated(key) {
+    return this.authenticated.get(key) === true;
+  }
+  candidateFor(key) {
+    return {
+      token: this.token,
+      pid: this.pid,
+      actions: this.actions,
+      authenticated: this.isAuthenticated(key),
+      loadedVersion: this.loadedVersion,
+      buildId: this.buildId,
+      ideName: this.ideName,
+    };
+  }
+  sameDescriptor(existing, candidate, key, url) {
+    if (!existing || existing.token !== this.token || existing.url !== url || existing.workspaceKey !== key) return false;
+    if (existing.pid !== candidate.pid || existing.ideName !== candidate.ideName) return false;
+    if ((existing.loadedVersion || undefined) !== candidate.loadedVersion) return false;
+    if ((existing.buildId || undefined) !== candidate.buildId) return false;
+    if (Boolean(existing.authenticated) !== candidate.authenticated) return false;
+    const existingActions = normalizeActionSet(existing.actions);
+    if (existingActions.size !== this.actions.size) return false;
+    for (const action of this.actions) if (!existingActions.has(action)) return false;
+    return true;
+  }
   sync(home,keys) {
     this.tail=(this.tail || Promise.resolve()).catch(()=>{}).then(()=>this.synchronize(home,keys));
     return this.tail;
@@ -44,50 +130,132 @@ class McpSessionHost {
         this.files.set(key, file);
     }
     clearInterval(this.registrationCheck);
+    this.registrationCheck = undefined;
     if (selected.size) {
-        // A second owner may open and close between file change notifications.
+        // A second owner may open, crash, log out, or close between file notifications.
         this.registrationCheck = setInterval(() => {
-            for (const [key, file] of this.files) {
-                if (fs.existsSync(file)) continue;
-                try {
-                    this.register(key, file, true);
-                } catch (error) {
-                    console.warn('无法恢复 Nexus 会话登记，请刷新项目状态', error.message);
-                    clearInterval(this.registrationCheck);
-                    break;
-                }
-            }
-        }, 1500);
+            this.checkRegistrations();
+        }, this.checkIntervalMs);
         this.registrationCheck.unref();
     }
   }
-  register(key, file, onlyIfMissing) {
+  checkRegistrations() {
+    if (this.closed || !this.server) return;
+    for (const [key, file] of this.files) {
+        try {
+            let existing;
+            let missing = false;
+            let corrupt = false;
+            try {
+                existing = JSON.parse(fs.readFileSync(file, 'utf8'));
+            } catch (error) {
+                if (error.code === 'ENOENT') missing = true;
+                else if (error instanceof SyntaxError) corrupt = true;
+                else throw error;
+            }
+            if (missing) {
+                this.register(key, file, true);
+                continue;
+            }
+            if (corrupt) {
+                this.register(key, file, false, { onCheck: true, force: true });
+                continue;
+            }
+            if (existing?.token === this.token) continue;
+            if (!this.isPidAliveFn(existing?.pid)) {
+                this.register(key, file, false, { onCheck: true });
+                continue;
+            }
+            if (!shouldYieldToExisting(existing, this.candidateFor(key), { isPidAliveFn: this.isPidAliveFn, onCheck: true })) {
+                this.register(key, file, false, { onCheck: true });
+            }
+        } catch (error) {
+            // Never permanently disable self-healing on transient I/O errors; stop only on close/dispose.
+            this.onWarning('无法恢复 Nexus 会话登记，将在下次检查重试', error);
+        }
+    }
+  }
+  setAuthenticated(key, authenticated) {
+    const next = Boolean(authenticated);
+    this.authenticated.set(key, next);
+    if (!next) return this.releaseOwnership(key);
+    if (this.closed || !this.server || !this.files.has(key)) return false;
+    try {
+      return this.register(key, this.files.get(key), false);
+    } catch (error) {
+      this.onWarning('无法更新 Nexus 会话登录状态登记', error);
+      return false;
+    }
+  }
+  releaseOwnership(key, { remove = false } = {}) {
+    this.authenticated.set(key, false);
+    if (this.closed || !this.files.has(key)) return false;
+    const file = this.files.get(key);
+    try {
+      let existing;
+      try {
+        existing = JSON.parse(fs.readFileSync(file, 'utf8'));
+      } catch (error) {
+        if (error.code === 'ENOENT' || error instanceof SyntaxError) return false;
+        throw error;
+      }
+      if (existing?.token !== this.token) return false;
+      if (remove) {
+        this.remove(file);
+        return true;
+      }
+      if (!this.server) return false;
+      return this.register(key, file, false, { force: true });
+    } catch (error) {
+      this.onWarning('无法释放或降级 Nexus 会话登记', error);
+      return false;
+    }
+  }
+  register(key, file, onlyIfMissing, { onCheck = false, force = false } = {}) {
     const url = `http://127.0.0.1:${this.server.address().port}/mcp-api`;
-    if (!onlyIfMissing) {
+    const candidate = this.candidateFor(key);
+    if (!onlyIfMissing && !force) {
         let existing;
         try {
             existing = JSON.parse(fs.readFileSync(file, 'utf8'));
         } catch (error) {
             if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
         }
-        if (existing?.token === this.token && existing.url === url && existing.workspaceKey === key) return;
-        if (existing && existing.pid !== process.pid && isPidAlive(existing.pid)
-            && hasStrictlyBroaderActions(existing.actions, this.actions)) return;
+        if (this.sameDescriptor(existing, candidate, key, url)) return false;
+        if (existing && shouldYieldToExisting(existing, candidate, { isPidAliveFn: this.isPidAliveFn, onCheck })) return false;
     }
-    const value = { schemaVersion: 1, workspaceKey: key, url, token: this.token, pid: process.pid, actions: [...this.actions] };
+    const value = {
+        schemaVersion: 1,
+        workspaceKey: key,
+        url,
+        token: this.token,
+        pid: this.pid,
+        ideName: this.ideName,
+        ...(this.loadedVersion ? { loadedVersion: this.loadedVersion } : {}),
+        ...(this.buildId ? { buildId: this.buildId } : {}),
+        authenticated: candidate.authenticated,
+        updatedAt: new Date().toISOString(),
+        actions: [...this.actions],
+    };
     const temporary = file + '.' + crypto.randomUUID() + '.tmp';
     fs.writeFileSync(temporary, JSON.stringify(value), { flag: 'wx', mode: 0o600 });
     if (!onlyIfMissing) {
-        fs.renameSync(temporary, file);
-        return;
+        try {
+            fs.renameSync(temporary, file);
+        } finally {
+            try { fs.unlinkSync(temporary); } catch {}
+        }
+        return true;
     }
     // Publish complete bytes without replacing a registration just claimed by another window.
     try {
         fs.linkSync(temporary, file);
+        return true;
     } catch (error) {
         if (error.code !== 'EEXIST') throw error;
+        return false;
     } finally {
-        fs.unlinkSync(temporary);
+        try { fs.unlinkSync(temporary); } catch {}
     }
   }
   async handle(request,response) {
@@ -120,13 +288,17 @@ class McpSessionHost {
   }
   remove(file) {
     try {const value=JSON.parse(fs.readFileSync(file,'utf8'));if(value.token===this.token)fs.unlinkSync(file);}
-    catch(error){if(error.code!=='ENOENT')throw error;}
+    catch(error){if(error.code!=='ENOENT' && !(error instanceof SyntaxError))throw error;}
   }
   async close() {
     this.closed=true;await this.tail?.catch(()=>{});
     clearInterval(this.registrationCheck);
+    this.registrationCheck = undefined;
     this.keys.clear();for(const file of this.files.values())this.remove(file);this.files.clear();
     if(this.server){const server=this.server;this.server=undefined;await new Promise((resolve,reject)=>server.close(error=>error?reject(error):resolve()));}
   }
+  dispose() {
+    return this.close();
+  }
 }
-module.exports={McpSessionHost,descriptorName,ACTIONS};
+module.exports={McpSessionHost,descriptorName,ACTIONS,isPidAlive,shouldYieldToExisting};

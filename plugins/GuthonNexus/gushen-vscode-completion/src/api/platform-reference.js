@@ -1,21 +1,67 @@
+const path = require('node:path');
 const {decodeIdentity}=require('../source/virtual-fs');
+const {
+  resolveDialectFilter,
+  filterItemsByDialect,
+  inferWorkspaceKeyFromPath,
+}=require('../api-completion');
 
 class PlatformReferences {
-  constructor(api) {this.api=api;this.cache=new Map();}
+  constructor(api, options = {}) {
+    this.api=api;
+    this.cache=new Map();
+    this.getWorkspaceRoot=options.getWorkspaceRoot || (() => '');
+    this.getExplicitDialect=options.getExplicitDialect || (() => '');
+  }
   workspace(document) {
-    const uri=document.uri;
+    const uri=document?.uri;
+    if(!uri)return undefined;
     if(uri.scheme==='guthon-api-edit')return decodeIdentity(uri).workspaceKey;
-    if(uri.scheme==='file')for(const [key,state] of this.api.editorState.workspaces)
-      if(this.api.editorState.documentPath(key,state,document))return key;
+    if(uri.scheme==='file') {
+      for(const [key,state] of this.api.editorState?.workspaces || [])
+        if(this.api.editorState.documentPath(key,state,document))return key;
+      const inferred=inferWorkspaceKeyFromPath(uri.fsPath);
+      if(inferred)return inferred;
+    }
     return undefined;
+  }
+  workspaceRoot(document, key) {
+    const effectiveKey=key ?? this.workspace(document);
+    if(effectiveKey) {
+      const state=this.api.editorState?.workspaces?.get(effectiveKey);
+      if(state?.root)return state.root;
+    }
+    const configured=this.getWorkspaceRoot(document, effectiveKey);
+    if(configured)return configured;
+    if(document?.uri?.scheme==='file' && document.uri.fsPath)return path.dirname(document.uri.fsPath);
+    return '';
+  }
+  dialectFilter(document, explicitDialect = '') {
+    const key=this.workspace(document) || '';
+    const root=this.workspaceRoot(document, key);
+    if(!root)return null;
+    const generation=key ? this.api.sourceTree?.indexGenerations?.get(key) : '';
+    const explicit=explicitDialect || this.getExplicitDialect(document, key) || '';
+    return resolveDialectFilter(root, key, explicit, {
+      generation,
+      documentPath: document?.uri?.scheme==='file' ? document.uri.fsPath : '',
+    });
   }
   async data(document) {
     const key=this.workspace(document);if(!key)return [];
     const generation=this.api.sourceTree.indexGenerations.get(key);
-    const cached=this.cache.get(key);if(cached && cached.generation===generation)return cached.promise;
-    const promise=this.api.run(key,'reference',{kind:'api',limit:1000}).then(result=>result.items)
-      .catch(error=>{if(this.cache.get(key)?.promise===promise)this.cache.delete(key);throw error;});
-    this.cache.set(key,{generation,promise});return promise;
+    const cached=this.cache.get(key);
+    let promise;
+    if(cached && cached.generation===generation) {
+      promise=cached.promise;
+    } else {
+      promise=this.api.run(key,'reference',{kind:'api',limit:1000}).then(result=>result.items)
+        .catch(error=>{if(this.cache.get(key)?.promise===promise)this.cache.delete(key);throw error;});
+      this.cache.set(key,{generation,promise});
+    }
+    const items=await promise;
+    const filter=this.dialectFilter(document);
+    return filter?.active ? filterItemsByDialect(items, filter) : items;
   }
 }
 
@@ -43,4 +89,4 @@ async function showPlatformReference({vscode,run,ui,key}) {
   if(selected?.path)return ui.open(key,selected.path,true,{raw:true,lineNumber:selected.lineNumber});
 }
 
-module.exports={PlatformReferences,showPlatformReference};
+module.exports={PlatformReferences,showPlatformReference,resolveDialectFilter};

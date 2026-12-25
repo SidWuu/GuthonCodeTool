@@ -21,12 +21,14 @@ def run(command: list[str], *, input_text: str | None = None) -> str:
 
 
 def mcp_tools(command: list[str], home: str, *, read_only: bool, provider: str = "api",
-              platform: bool = False) -> list[dict]:
+              platform: bool = False, tool_profile: str = "") -> list[dict]:
     args = [*command, "mcp", "--home", home, "--", "--stdio", "--provider", provider]
     if read_only:
         args.append("--read-only")
     if platform:
         args.append("--enable-platform-tools")
+    if tool_profile:
+        args.extend(["--tool-profile", tool_profile])
     messages = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-11-25", "capabilities": {},
@@ -48,7 +50,8 @@ def mcp_tools(command: list[str], home: str, *, read_only: bool, provider: str =
         if initialized.get("serverInfo", {}).get("name") != "guthon-source-helper":
             raise RuntimeError("MCP auto provider did not identify as guthon-source-helper")
         expected = {tool["name"] for tool in SourceHelperMcpServer(
-            home, "smoke", enable_writes=not read_only, enable_platform_tools=platform
+            home, "smoke", enable_writes=not read_only, enable_platform_tools=platform,
+            tool_profile=tool_profile or "full",
         ).tools}
     else:
         from providers.api.mcp_server import TOOLS, WRITE_TOOLS
@@ -125,11 +128,20 @@ def main() -> int:
         run([*command, "self-test", "--home", home])
         run([*command, "setup", "--home", home, "--no-team-sync"])
         check_doctor(command, home)
+        gov = json.loads(run([*command, "governance-status", "--home", home]))
+        if gov.get("ok") is not True or "conflictCount" not in gov:
+            raise RuntimeError(f"governance-status smoke returned unexpected payload: {gov}")
+        lint_help = run([*command, "lint", "--help"])
+        if "--mode" not in lint_help or "--guthon-version" not in lint_help:
+            raise RuntimeError("lint --help does not expose 0.5.0 structured options")
         all_tools = mcp_tools(command, home, read_only=False)
         readonly_tools = mcp_tools(command, home, read_only=True)
         routed_tools = mcp_tools(command, home, read_only=False, provider="auto")
         routed_readonly = mcp_tools(command, home, read_only=True, provider="auto")
         routed_platform = mcp_tools(command, home, read_only=False, provider="auto", platform=True)
+        routed_slim = mcp_tools(command, home, read_only=False, provider="auto", tool_profile="slim")
+        if len(routed_slim) >= 25 or not any(item["name"] == "get_workspace_source_capabilities" for item in routed_slim):
+            raise RuntimeError(f"MCP auto slim profile did not return a bounded core tool set: {len(routed_slim)}")
         nexus_upload = {"api_upload_sources", "api_verify_source_upload"}
         platform_api = {tool["name"] for tool in routed_platform if tool["name"].startswith("api_")}
         expected = {"api_" + tool["name"] for tool in all_tools} | nexus_upload
@@ -137,10 +149,10 @@ def main() -> int:
             raise RuntimeError("Platform-enabled MCP does not expose the fixed API tools and Nexus session upload")
         if any(tool["name"] in nexus_upload for tool in routed_tools + routed_readonly):
             raise RuntimeError("Nexus session upload is exposed without explicit MCP platform access")
-    print(f"PASS: {version['version']} · self-test · doctor resources · "
+    print(f"PASS: {version['version']} · self-test · doctor resources · governance-status · "
           f"API MCP {len(all_tools)}/{len(readonly_tools)} tools · "
           f"guthon-source-helper {len(routed_tools)} local / {len(routed_readonly)} read-only / "
-          f"{len(routed_platform)} platform-enabled tools · temporary toolHome")
+          f"{len(routed_platform)} platform-enabled / {len(routed_slim)} slim tools · temporary toolHome")
     return 0
 
 

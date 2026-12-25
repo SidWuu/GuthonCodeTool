@@ -1022,9 +1022,39 @@
         }
     }
 
+  const capabilityHealth = {
+    checkoutLinks: { ok: true, lastError: '' },
+    legacyLocators: { ok: true, lastError: '' },
+    scriptEditorNav: { ok: true, lastError: '' },
+    scriptMinimize: { ok: true, lastError: '' },
+  };
+
+  function runIsolatedCapability(name, fn) {
+    try {
+      fn();
+      capabilityHealth[name] = { ok: true, lastError: '' };
+      return true;
+    } catch (error) {
+      capabilityHealth[name] = {
+        ok: false,
+        lastError: String(error?.message || error || 'unknown error').slice(0, 200),
+      };
+      return false;
+    }
+  }
+
+  function getCapabilityHealth() {
+    const snapshot = {};
+    for (const [k, v] of Object.entries(capabilityHealth)) {
+      snapshot[k] = { ...v };
+    }
+    return snapshot;
+  }
+
   function installProcedureNavigation() {
-    installCheckoutProcedureLinks();
-    installLegacyProcedureLocators();
+    runIsolatedCapability('checkoutLinks', installCheckoutProcedureLinks);
+    runIsolatedCapability('legacyLocators', installLegacyProcedureLocators);
+    runIsolatedCapability('scriptEditorNav', () => {
     Array.from(document.querySelectorAll(".script-editor")).forEach((element) => {
       const vm = getVueInstance(element);
       [vm?.editor || vm?.$refs?.editor?.editor, vm?.viewer].filter(Boolean).forEach((editor) => {
@@ -1075,7 +1105,8 @@
         }));
       });
     });
-    installScriptEditorMinimizeButtons();
+    });
+    runIsolatedCapability('scriptMinimize', () => { installScriptEditorMinimizeButtons(); });
   }
 
   let copiedFields = null;
@@ -2532,7 +2563,11 @@
   }
 
   function pingPageBridge() {
-    return { ready: window.__guthonPageBridgeReady, fieldsMover: Boolean(window.GuthonFieldsMoverCore) };
+    return {
+      ready: window.__guthonPageBridgeReady,
+      fieldsMover: Boolean(window.GuthonFieldsMoverCore),
+      capabilities: getCapabilityHealth(),
+    };
   }
 
   const handlers = {
@@ -2630,7 +2665,9 @@
     openModuleCaller,
     resolveProcedure,
     inspectPageContext,
-    highlightProcedureTitle
+    highlightProcedureTitle,
+    getCapabilityHealth,
+    runIsolatedCapability,
   };
   window.GuthonProcedureNavigation = navigationApi;
   installProcedureNavigation();

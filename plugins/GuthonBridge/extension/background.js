@@ -14,7 +14,7 @@ chrome.runtime.onInstalled.addListener(() => {
       }).catch(() => {});
       chrome.scripting.executeScript({
         target: { tabId: tab.id },
-        files: ["host-settings.js", "host-config.js", "nexus-locator.js", "workspace-selection.js", "task-client.js", "refresh-target.js", "call-relation-core.js", "platform-call-relations.js", "call-relation-panel.js", "platform-layout.js", "tab-sorter.js", "content.js"]
+        files: ["host-settings.js", "host-config.js", "nexus-locator.js", "workspace-selection.js", "task-client.js", "refresh-target.js", "call-relation-core.js", "platform-call-relations.js", "call-relation-panel.js", "ui-preferences.js", "platform-layout.js", "tab-sorter.js", "content.js"]
       }).catch(() => {});
     });
   });
@@ -46,7 +46,11 @@ async function bridgeRequest(path, payload) {
     try { data = await response.json(); }
     catch { throw new Error(`Bridge 返回了无效响应（HTTP ${response.status}），请检查本机端口配置`); }
     if (!response.ok || (data.ok === false && !data.workspaceSelectionRequired)) {
-      throw new Error(data.message || `桥接请求失败：${path}`);
+      const err = new Error(data.message || data.error || `桥接请求失败：${path}`);
+      err.status = response.status;
+      err.code = data.code || "";
+      err.data = data;
+      throw err;
     }
     return data;
   } catch (error) {
@@ -59,6 +63,7 @@ let pendingQueue = Promise.resolve();
 let clientIdentity;
 let eventConnection;
 let eventRetry;
+let lastComponentState = null;
 const publishedTabs = new Set();
 async function clientId() {
   if (!clientIdentity) clientIdentity = (async () => {
@@ -70,8 +75,42 @@ async function clientId() {
   return clientIdentity;
 }
 function reportComponent() {
-  if (!globalThis.GuthonBridgeComponents || !chrome.runtime.getManifest) return Promise.resolve();
-  return GuthonBridgeComponents.heartbeat({ chrome, request: bridgeRequest, clientId }).catch(() => {});
+  if (!globalThis.GuthonBridgeComponents || !chrome.runtime.getManifest) return Promise.resolve(null);
+  return GuthonBridgeComponents.heartbeat({ chrome, request: bridgeRequest, clientId }).then((result) => {
+    if (result?.componentState) lastComponentState = result.componentState;
+    return lastComponentState;
+  }, (error) => {
+    const manifestVersion = chrome.runtime.getManifest?.()?.version || '';
+    const detail = error?.data && typeof error.data === 'object' ? error.data : {};
+    const isMismatch = error?.code === 'BRIDGE_PROTOCOL_MISMATCH' || detail.code === 'BRIDGE_PROTOCOL_MISMATCH';
+    lastComponentState = isMismatch
+      ? {
+          state: 'version-mismatch',
+          code: detail.code || 'BRIDGE_PROTOCOL_MISMATCH',
+          error: detail.error || detail.message || error?.message || 'Bridge 协议版本不匹配',
+          expectedProtocolVersion: detail.expectedProtocolVersion ?? 2,
+          actualProtocolVersion: detail.actualProtocolVersion ?? null,
+          serverVersion: detail.serverVersion || '',
+          serverBuildId: detail.serverBuildId || '',
+          extensionVersion: manifestVersion,
+          remediation: detail.remediation || '请在 Nexus 更新中心同步最新 Chrome 扩展并重新加载。',
+          updatedAt: Date.now(),
+        }
+      : {
+          state: 'offline',
+          code: error?.code || 'BRIDGE_OFFLINE',
+          error: error?.message || 'Bridge 离线或未连接',
+          serverVersion: '',
+          serverBuildId: '',
+          extensionVersion: manifestVersion,
+          remediation: '请确认 Nexus 已启动本机 Bridge 服务并检查配对令牌与端口。',
+          updatedAt: Date.now(),
+        };
+    if (typeof chrome.storage?.local?.set === 'function') {
+      void chrome.storage.local.set({ guthonBridgeComponentState: lastComponentState }).catch(() => {});
+    }
+    return lastComponentState;
+  });
 }
 chrome.alarms?.create('guthon-component-version', { periodInMinutes: 1 });
 chrome.alarms?.onAlarm.addListener(alarm => { if (alarm.name === 'guthon-component-version') void reportComponent(); });
@@ -255,7 +294,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const action = async () => {
         const stored = await chrome.storage.local.get('guthonBridgeRecentPulls');
         const records = Array.isArray(stored.guthonBridgeRecentPulls) ? stored.guthonBridgeRecentPulls : [];
-        if (message.type === 'bridge-history-list') return {ok:true,records:records.filter(item=>item?.pageOrigin===origin && item.operation==='refresh-api-source').slice(0,20)};
+        if (message.type === 'bridge-history-list') {
+          const workspaceKey = typeof message.payload?.workspaceKey === 'string' ? message.payload.workspaceKey.trim() : '';
+          const states = Array.isArray(message.payload?.states) ? message.payload.states : undefined;
+          return {
+            ok: true,
+            records: GuthonBridgeTaskHistory.filter(records, { pageOrigin: origin, workspaceKey, states, limit: 100 }),
+            countsByState: GuthonBridgeTaskHistory.countsByState(records, { pageOrigin: origin, workspaceKey }),
+            workspaces: GuthonBridgeTaskHistory.workspaces(records, origin),
+          };
+        }
+        if (message.type === 'bridge-history-clear') {
+          const workspaceKey = typeof message.payload?.workspaceKey === 'string' ? message.payload.workspaceKey.trim() : '';
+          const states = Array.isArray(message.payload?.states) ? message.payload.states : undefined;
+          const cleared = GuthonBridgeTaskHistory.clear(records, { pageOrigin: origin, workspaceKey, states });
+          await chrome.storage.local.set({ guthonBridgeRecentPulls: cleared.kept });
+          return {
+            ok: true,
+            removed: cleared.removed,
+            remaining: GuthonBridgeTaskHistory.filter(cleared.kept, { pageOrigin: origin, limit: 100 }).length,
+            countsByState: GuthonBridgeTaskHistory.countsByState(cleared.kept, { pageOrigin: origin }),
+          };
+        }
         if (message.type !== 'bridge-history-save') throw new Error('不支持的历史操作');
         const entry = GuthonBridgeTaskHistory.create(message.payload?.record,message.payload?.result,origin);
         if (!entry) return {ok:true,stored:false};
@@ -264,6 +324,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       };
       const pending=pendingQueue.then(action,action);pendingQueue=pending.catch(()=>{});
       return pending;
+    }
+    if (message?.type === "bridge-job-history") {
+      if (!popup) throw new Error("任务历史查询仅限扩展弹窗");
+      const query = new URLSearchParams();
+      if (message.payload?.state) query.set("state", String(message.payload.state));
+      if (message.payload?.workspaceKey) query.set("workspaceKey", String(message.payload.workspaceKey));
+      if (message.payload?.offset !== undefined) query.set("offset", String(message.payload.offset));
+      if (message.payload?.limit !== undefined) query.set("limit", String(message.payload.limit));
+      const suffix = query.toString() ? `?${query.toString()}` : "";
+      return bridgeRequest(`/jobHistory${suffix}`);
+    }
+    if (message?.type === "bridge-job-history-cleanup") {
+      if (!popup) throw new Error("任务历史清理仅限扩展弹窗");
+      return bridgeRequest("/jobHistoryCleanup", message.payload || {});
+    }
+    if (message?.type === "bridge-component-status") {
+      const state = lastComponentState || (globalThis.GuthonBridgeComponents ? await GuthonBridgeComponents.getState(chrome) : null);
+      return { ok: true, componentState: state || { state: "offline" } };
     }
     if (message?.type?.startsWith("bridge-pending-")) {
       const tab = sender.tab || (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
@@ -289,7 +367,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       pendingQueue=pending.catch(()=>{});
       return pending;
     }
-    if (message?.type === "bridge-health") { await reportComponent(); return bridgeRequest("/status"); }
+    if (message?.type === "bridge-health") {
+      const componentState = await reportComponent();
+      const status = await bridgeRequest("/status");
+      return componentState ? { ...status, componentState } : status;
+    }
     if (message?.type === "open-nexus") {
       const locator = GuthonBridgeNexusLocator.build(message.target, message.workspaceKey);
       await chrome.tabs.create({ url: locator.uri });
@@ -303,6 +385,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // The browser owns this identity. Do not trust a page-provided origin.
     const payload = { ...(message.payload || {}), pageOrigin: new URL(tab.url).origin };
     return bridgeRequest(route, payload);
-  })().then(sendResponse).catch((error) => sendResponse({ ok: false, message: error.message }));
+  })().then(sendResponse).catch((error) => sendResponse({
+    ok: false,
+    message: error.message,
+    ...(error.code ? { code: error.code } : {}),
+    ...(message?.type === "bridge-health" && lastComponentState ? { componentState: lastComponentState } : {}),
+  }));
   return true;
 });

@@ -166,6 +166,84 @@ def run_checks(bridge_port=None, *, workspace_key=""):
     except (OSError, KeyError, ValueError, TypeError) as error:
         checks.append(result("vscode-data", "FAIL", str(error), code="VSCODE_DATA_INVALID", action="runtime", required=True))
 
+    try:
+        from common.team_governance import inspect_team_governance
+
+        gov = inspect_team_governance(gusen_hub.tool_home(), workspace_key=workspace_key or None)
+        if not gov["installed"]:
+            checks.append(
+                result(
+                    "team-governance",
+                    "SKIP",
+                    "未安装团队规范与门禁（可选）",
+                    code="GOVERNANCE_NOT_INSTALLED",
+                    required=False,
+                )
+            )
+        elif gov["status"] == "ready":
+            checks.append(
+                result(
+                    "team-governance",
+                    "PASS",
+                    f"standards={gov['standardsVersion'] or 'unknown'}, plugin={gov['pluginVersion'] or 'unknown'}",
+                    code="GOVERNANCE_READY",
+                    required=False,
+                    standardsVersion=gov["standardsVersion"],
+                    pluginVersion=gov["pluginVersion"],
+                )
+            )
+        elif gov["status"] == "corrupted":
+            checks.append(
+                result(
+                    "team-governance",
+                    "FAIL",
+                    "；".join(gov["errors"]) or "团队规范与 Linter 载荷损坏",
+                    code="GOVERNANCE_BUNDLE_CORRUPTED",
+                    action="governance",
+                    required=False,
+                    errors=gov["errors"],
+                )
+            )
+        elif gov["status"] == "conflict":
+            detail = []
+            if gov["conflicts"]:
+                detail.append("冲突文件：" + ", ".join(gov["conflicts"]))
+            if gov["gitHook"].get("gitConfigConflict"):
+                detail.append("Git hooksPath 冲突：" + str(gov["gitHook"]["gitConfigConflict"]))
+            checks.append(
+                result(
+                    "team-governance",
+                    "WARN",
+                    "；".join(detail) or "团队规范存在本地修改冲突",
+                    code="GOVERNANCE_CONFLICT",
+                    action="governance",
+                    required=False,
+                    conflicts=gov["conflicts"],
+                )
+            )
+        else:
+            checks.append(
+                result(
+                    "team-governance",
+                    "WARN",
+                    "；".join(gov["warnings"]) or "团队规范或 Hook 状态需要核对",
+                    code="GOVERNANCE_WARNING",
+                    action="governance",
+                    required=False,
+                    warnings=gov["warnings"],
+                )
+            )
+    except (OSError, ValueError, SystemExit) as error:
+        checks.append(
+            result(
+                "team-governance",
+                "SKIP",
+                f"无法检查团队规范：{error}",
+                code="GOVERNANCE_NOT_INSTALLED",
+                required=False,
+            )
+        )
+
     if bridge_port is not None:
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{bridge_port}/health", timeout=0.5) as response:
@@ -180,35 +258,140 @@ def run_checks(bridge_port=None, *, workspace_key=""):
     return checks
 
 
+_BUNDLE_SECRET_RE = None
+
+
+def _redact_bundle_message(text):
+    import re
+    global _BUNDLE_SECRET_RE
+    if _BUNDLE_SECRET_RE is None:
+        _BUNDLE_SECRET_RE = re.compile(
+            r"(?i)(password|passwd|pwd|secret|token|authorization|cookie|jsessionid|bearer)\s*([=:\s])\s*[^\s,;\"']+"
+        )
+    cleaned = _BUNDLE_SECRET_RE.sub(r"\1\2[REDACTED]", str(text or ""))
+    return cleaned[:400]
+
+
+def _collect_redacted_operation_summaries(workspaces):
+    """Collect bounded, redacted operation metadata without source bodies, SQL, or credentials."""
+    summaries = []
+    try:
+        from common import database_operations, team_governance
+    except ImportError:
+        return summaries
+    for workspace in workspaces[:20]:
+        key = workspace["workspaceKey"]
+        entry = {"workspaceKey": key, "databaseHistory": [], "pendingOperations": []}
+        try:
+            root = workspace.get("root")
+            if root is not None:
+                hist = database_operations.history_list(root, limit=10).get("history", [])
+                for row in hist:
+                    entry["databaseHistory"].append({
+                        "id": row.get("id", ""),
+                        "operationId": row.get("operationId", ""),
+                        "command": row.get("command", ""),
+                        "status": row.get("status", ""),
+                        "errorCode": row.get("errorCode", ""),
+                        "errorReason": _redact_bundle_message(row.get("errorReason", "")),
+                        "createdAt": row.get("createdAt"),
+                    })
+        except (OSError, ValueError, KeyError, SystemExit, RuntimeError):
+            pass
+        try:
+            health = team_governance.workspace_project_health(gusen_hub.tool_home(), key, include_lint=False)
+            pending = health.get("pendingOperations", {}).get("items", [])
+            for item in pending[:20]:
+                entry["pendingOperations"].append({
+                    "operationId": item.get("operationId", ""),
+                    "kind": item.get("kind", ""),
+                    "state": item.get("state") or item.get("stage", ""),
+                    "summary": _redact_bundle_message(item.get("summary", "")),
+                })
+        except (OSError, ValueError, KeyError, SystemExit, RuntimeError):
+            pass
+        if entry["databaseHistory"] or entry["pendingOperations"]:
+            summaries.append(entry)
+    return summaries
+
+
 def diagnostic_bundle(checks, directory, *, workspace_key=""):
-    """Save bounded metadata, excluding raw config, source, SQL, paths and logs."""
+    """Save bounded redacted diagnostics, excluding raw config, source, SQL, and credentials."""
+    import os
     from guthon_tool import application_version, application_build_info
-    config = gusen_hub.load_config()
+
     errors = []
-    workspaces = [gusen_hub.resolve_workspace(config, workspace_key)] if workspace_key else gusen_hub.list_workspaces(config, errors=errors)
+    workspaces = []
+    config_load_error = None
+    try:
+        config = gusen_hub.load_config()
+        workspaces = (
+            [gusen_hub.resolve_workspace(config, workspace_key)]
+            if workspace_key
+            else gusen_hub.list_workspaces(config, errors=errors)
+        )
+    except (OSError, ValueError, SystemExit) as error:
+        config_load_error = _redact_bundle_message(error)
+        errors.append({"workspaceKey": workspace_key or "", "code": "CONFIG_LOAD_FAILED"})
+
     if len(workspaces) > 50:
         raise SystemExit("Select --workspace-key to keep the diagnostic bundle bounded")
     summaries = []
     for workspace in workspaces:
         state = gusen_hub.load_workspace_state(config, workspace)
         index = gusen_hub.workspace_index_state(workspace)
-        summaries.append({"workspaceKey": workspace["workspaceKey"], "sourceMode": workspace["sourceMode"],
-                          "status": state["status"],
-                          "indexReady": index["ready"], "indexSizeBytes": index["sizeBytes"],
-                          "stepStatuses": {key: value.get("status") for key, value in state["steps"].items()}})
-    payload = {"schemaVersion": 1, "version": application_version(), **application_build_info(), "pythonVersion": sys.version.split()[0],
-               "checks": [{"name": check["name"], "status": check["status"]} for check in checks],
-               "workspaces": summaries, "configErrors": [{"workspaceKey": error["workspaceKey"], "code": error["code"]} for error in errors],
-               "coverage": "LOCAL_RUNTIME_AND_INDEX_METADATA", "sourceIncluded": False, "credentialsIncluded": False,
-               "logsIncluded": False}
+        summaries.append({
+            "workspaceKey": workspace["workspaceKey"],
+            "sourceMode": workspace["sourceMode"],
+            "status": state["status"],
+            "indexReady": index["ready"],
+            "indexSizeBytes": index["sizeBytes"],
+            "stepStatuses": {key: value.get("status") for key, value in state["steps"].items()},
+        })
+    operation_summaries = _collect_redacted_operation_summaries(workspaces) if not config_load_error else []
+    payload = {
+        "schemaVersion": 1,
+        "version": application_version(),
+        **application_build_info(),
+        "pythonVersion": sys.version.split()[0],
+        "checks": [
+            {
+                "name": check["name"],
+                "status": check["status"],
+                "code": check.get("code", ""),
+                "message": _redact_bundle_message(check.get("message", "")),
+            }
+            for check in checks
+        ],
+        "workspaces": summaries,
+        "configErrors": [{"workspaceKey": error["workspaceKey"], "code": error["code"]} for error in errors],
+        **({"configLoadError": config_load_error} if config_load_error else {}),
+        "operationSummaries": operation_summaries,
+        "coverage": "LOCAL_RUNTIME_AND_INDEX_METADATA",
+        "sourceIncluded": False,
+        "credentialsIncluded": False,
+        "logsIncluded": True,
+    }
     directory = Path(directory).expanduser().resolve()
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / ("guthon-diagnostics-" + uuid.uuid4().hex + ".zip")
     with zipfile.ZipFile(path, "x", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("diagnostics.json", json.dumps(payload, ensure_ascii=False, indent=2))
-        archive.writestr("README.txt", "Metadata only. No source, credentials, raw configuration or query results are included.\n")
-    return {"ok": True, "bundlePath": str(path), "sizeBytes": path.stat().st_size,
-            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "coverage": payload["coverage"]}
+        archive.writestr(
+            "README.txt",
+            "Redacted runtime, check, and operation metadata only. No source bodies, credentials, raw configuration, or query results are included.\n",
+        )
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return {
+        "ok": True,
+        "bundlePath": str(path),
+        "sizeBytes": path.stat().st_size,
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "coverage": payload["coverage"],
+    }
 
 
 def main(argv=None, *, workspace_key=""):

@@ -56,9 +56,16 @@ function mergePageDraft(baseline, previous, current, choices = {}) {
   if (!operations.length) return {draft, conflicts: [], blockedReason: '', paths: [], appliedCount: 0, absorbedCount: 0};
   if (!current.editable) return blocked('当前页面不可编辑，请导出草稿后核对来源和 API 状态');
   const oldTopology = topology(previous.baseline), freshTopology = topology(current.model);
+  const touchedTargets = new Set(
+    operations.map(op => op.kind === 'text' ? op.jsonPointer : op.collectionPointer).filter(Boolean)
+  );
   const changed = [...new Set([...oldTopology.keys(), ...freshTopology.keys()])]
     .filter(pointer => !same(oldTopology.get(pointer), freshTopology.get(pointer)));
-  if (changed.length) return blocked('页面结构、顺序或可编辑范围已变化，请导出草稿后重新载入', changed);
+  const blockingChanged = changed.filter(pointer =>
+    touchedTargets.has(pointer)
+    || [...touchedTargets].some(target => target.startsWith(pointer + '/') || pointer.startsWith(target + '/'))
+  );
+  if (blockingChanged.length) return blocked('页面结构、顺序或可编辑范围已变化，请导出草稿后重新载入', blockingChanged);
 
   const oldCollections = new Map(previous.baseline.collections.map(item => [item.pointer, item]));
   const freshCollections = new Map(current.model.collections.map(item => [item.pointer, item]));

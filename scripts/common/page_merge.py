@@ -68,8 +68,22 @@ def merge_script(base, local, remote, path, conflicts, *, procedure=False):
     if remote == base:
         return local
     if any(project_inheritance(value, None)["status"] != "INACTIVE" for value in (base, local, remote)):
-        conflicts.append({"path": path, "kind": "inheritance"})
-        return remote
+        states = [project_inheritance(value, "") for value in (base, local, remote)]
+        statuses = {state["status"] for state in states}
+        markers = {state.get("marker") for state in states}
+        if not (procedure and statuses == {"ACTIVE"} and len(markers) == 1 and next(iter(markers))):
+            conflicts.append({"path": path, "kind": "inheritance"})
+            return remote
+        lines = []
+        result = merge_text(base, local, remote, lines)
+        if result is None:
+            conflicts.append({"path": path, "kind": "script", "lines": lines})
+            return remote
+        merged_state = project_inheritance(result, "")
+        if merged_state["status"] != "ACTIVE" or merged_state.get("marker") != next(iter(markers)):
+            conflicts.append({"path": path, "kind": "inheritance"})
+            return remote
+        return result
     lines = []
     result = merge_text(base, local, remote, lines)
     if result is None:

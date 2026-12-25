@@ -56,7 +56,24 @@ function logApiResult(output, label, result) {
   }
 }
 
-function activateApi({vscode, context, getTool, processClient, onUpdated, onStatus, getOutput, loginStore, openLegacyOriginalSource}) {
+function resolveSessionMetadata({ vscode, context, loadedVersion, loadedBuildId, buildId }) {
+  const ideName = vscode?.env?.appName || 'vscode';
+  let version = loadedVersion || context?.extension?.packageJSON?.version;
+  let resolvedBuildId = loadedBuildId || buildId;
+  if (!version) {
+    try { version = require('../../package.json').version; } catch { /* Ignore in stripped test fixtures. */ }
+  }
+  if (!resolvedBuildId && context?.extensionPath) {
+    try {
+      const info = require('../extension-build').extensionBuildInfo(context.extensionPath);
+      version ||= info.version;
+      resolvedBuildId = info.buildId;
+    } catch { /* Unit tests may pass minimal fixture extension paths. */ }
+  }
+  return { ideName, loadedVersion: version, buildId: resolvedBuildId };
+}
+
+function activateApi({vscode, context, getTool, processClient, onUpdated, onStatus, getOutput, loginStore, openLegacyOriginalSource, loadedVersion, loadedBuildId, buildId}) {
   // Editor coordination must remain responsive while the primary write lane is pulling or indexing.
   const stateProcessClient = new ToolProcessClient();
   const stateClient = new ToolJsonClient({getTool,processClient:stateProcessClient,outputLabel:'谷神 API 编辑状态'});
@@ -106,7 +123,11 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
         await assertRequestContext(current);
         const summary=await readProjectSummary(key,current);
         return loginScope(current,key,summary.settings.serverUrl);
-      },onWarning:message=>vscode.window.showWarningMessage?.(message)});
+      },onWarning:message=>vscode.window.showWarningMessage?.(message),
+      onAuthChange:(key,authenticated)=>{
+        if(authenticated)mcpSessionHost.setAuthenticated(key,true);
+        else mcpSessionHost.releaseOwnership(key);
+      }});
       authentications.set(identity,authentication);
     }
     return authentication;
@@ -222,7 +243,9 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
       return result;
   };
   const { McpSessionHost } = require('./mcp-session-host');
-  let mcpSessionHost = new McpSessionHost({ run: runSessionAction });
+  const sessionMetadata = resolveSessionMetadata({ vscode, context, loadedVersion, loadedBuildId, buildId });
+  const createSessionHost = () => new McpSessionHost({ run: runSessionAction, ...sessionMetadata });
+  let mcpSessionHost = createSessionHost();
   const editorState = new ApiEditorState({vscode,run:(key,_action,input)=>stateClient.run(key,'api',['editor-state','--stdin'],input),onError:error=>vscode.window.showErrorMessage(`编辑状态登记失败：${error.message}`)});
   async function readProjectSummary(key,current) {
     current ||= await resolveRequestContext();
@@ -272,6 +295,17 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
       }
     }
   }
+  const pageEditorDisposables = [];
+  function disposePageEditorSlot() {
+    while (pageEditorDisposables.length) {
+      try { pageEditorDisposables.pop()?.dispose?.(); } catch {}
+    }
+    pageEditor = undefined;
+    virtualFs = undefined;
+    virtualRegistration = undefined;
+    inheritanceDecorations = undefined;
+  }
+  context.subscriptions.push({ dispose: disposePageEditorSlot });
   function getPageEditor() {
     if (pageEditor) return pageEditor;
     virtualFs=new ApiPageVirtualFs({vscode,run,editorState,onWillSave:uri=>pageEditor.beforeCodeSave(uri),
@@ -279,7 +313,7 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
       onSaved:async uri=>{try {const id=require('../source/virtual-fs').decodeIdentity(uri);await ui.updateScm(id.workspaceKey);onUpdated?.();} catch(error) {await vscode.window.showErrorMessage(`SCM 刷新失败：${error.message}`);}}});
     inheritanceDecorations=new InheritanceDecorations(vscode,virtualFs);
     virtualRegistration=vscode.workspace.registerFileSystemProvider(SCHEME,virtualFs,{isCaseSensitive:true});
-    context.subscriptions.push(virtualRegistration,virtualFs,inheritanceDecorations);
+    pageEditorDisposables.push(virtualRegistration,virtualFs,inheritanceDecorations);
     pageEditor=new PageEditorController({vscode,context,getTool,virtualFs,openReadonly:(identity,snapshot)=>ui.openReadonly(identity.workspaceKey,identity.sourcePath,snapshot.sourceText),
       preparePage: (identity) => ui.preparePageForEditing(identity.workspaceKey, identity.sourcePath),
       openOnline:identity=>handlers.openApiDesigner(identity.workspaceKey,identity.sourcePath),
@@ -289,7 +323,7 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
       editorToken:key=>editorState.flush(key),
       assertCanSave:identity=>editorState.assertNoConflictingDrafts(identity.workspaceKey,identity.sourcePath,['page']),
       onSaved:async(key)=>{await ui.updateScm(key);onUpdated?.();}});
-    context.subscriptions.push(pageEditor);return pageEditor;
+    pageEditorDisposables.push(pageEditor);return pageEditor;
   }
   function getModuleEditor() {
     getPageEditor();
@@ -600,6 +634,6 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
     if(generation!==workspaceSyncGeneration)return;
     return Promise.all(visible.map(w=>ui.updateScm(typeof w==='string'?w:w.workspaceKey)));
   }
-  return {run,readProjectSummary,sourceUpdateInProgress,restartToolHosts,sourceTree:ui,editorState,inheritedRange:document=>virtualFs?.records.get(document.uri.toString())?.inherited,sourceUri:async(key,p)=>{const state=await ui.ensureWorkspace(key),source=await run(key,'read',{path:p});if(['METADATA_ONLY','IDENTITY_MISMATCH','SQL_ABSENT'].includes(source.contentState)) return ui.readonlyUri(key,p,source.content);if(source.metadata?.sourceType==='module-parameter'){getPageEditor();return uriFor(vscode,{workspaceKey:key,sourcePath:p,sourceType:'module-parameter',jsonPointer:'/data',fragmentType:'json'});}if(source.metadata?.sourceType==='view' || isInlineInherited(key,p,source)){getPageEditor();const uri=uriFor(vscode,{workspaceKey:key,sourcePath:p,sourceType:source.metadata.sourceType,jsonPointer:source.metadata.sourceType==='view'?'/viewSql':'',fragmentType:source.metadata.sourceType==='view'?'sql':source.metadata.sourceType==='system-script'?'js':'gss'});editorState.assertNoDirtyDocumentsExcept(key,p,uri);return uri;}return vscode.Uri.file(filePath(state.checkoutPath,p));},setSelectWorkspace:selector=>{selectWorkspace=selector;},openFragment:async target=>{await ui.ensureWorkspace(target.workspaceKey);getPageEditor();return virtualFs.open(target,{viewColumn:vscode.ViewColumn.Beside});},syncWorkspaces,refreshWorkspace:key=>ui.updateScm(key),retryIndex:key=>sourceWatcher.retry(key),markIndexed:(key,generation)=>sourceWatcher.markIndexed(key,generation),reset:async()=>{workspaceSyncGeneration++;requestLifecycle++;statusRequests.clear();sessionRequests.clear();statusEpochs.clear();lastStatus.clear();authentications.clear();await sourceWatcher.reset();await editorState.reset();await mcpSessionHost.close();mcpSessionHost=new McpSessionHost({run:runSessionAction});pageEditor?.dispose();if(pageEditor) await Promise.all([...pageEditor.pages.values()].map(session=>session.persistence).filter(Boolean));virtualRegistration?.dispose();inheritanceDecorations?.dispose();virtualFs?.dispose();pageEditor=virtualFs=virtualRegistration=inheritanceDecorations=moduleEditor=undefined;ui.clear();},dispose:async()=>{await mcpSessionHost.close();pageEditor?.dispose();await sourceWatcher.close();ui.dispose();try {await closeEditorState();} finally {statusProcessClient.dispose();try {await remoteProcessClient.stop();} finally {remoteProcessClient.dispose();}}}};
+  return {run,readProjectSummary,sourceUpdateInProgress,restartToolHosts,sourceTree:ui,editorState,inheritedRange:document=>virtualFs?.records.get(document.uri.toString())?.inherited,sourceUri:async(key,p)=>{const state=await ui.ensureWorkspace(key),source=await run(key,'read',{path:p});if(['METADATA_ONLY','IDENTITY_MISMATCH','SQL_ABSENT'].includes(source.contentState)) return ui.readonlyUri(key,p,source.content);if(source.metadata?.sourceType==='module-parameter'){getPageEditor();return uriFor(vscode,{workspaceKey:key,sourcePath:p,sourceType:'module-parameter',jsonPointer:'/data',fragmentType:'json'});}if(source.metadata?.sourceType==='view' || isInlineInherited(key,p,source)){getPageEditor();const uri=uriFor(vscode,{workspaceKey:key,sourcePath:p,sourceType:source.metadata.sourceType,jsonPointer:source.metadata.sourceType==='view'?'/viewSql':'',fragmentType:source.metadata.sourceType==='view'?'sql':source.metadata.sourceType==='system-script'?'js':'gss'});editorState.assertNoDirtyDocumentsExcept(key,p,uri);return uri;}return vscode.Uri.file(filePath(state.checkoutPath,p));},setSelectWorkspace:selector=>{selectWorkspace=selector;},openFragment:async target=>{await ui.ensureWorkspace(target.workspaceKey);getPageEditor();return virtualFs.open(target,{viewColumn:vscode.ViewColumn.Beside});},syncWorkspaces,refreshWorkspace:key=>ui.updateScm(key),retryIndex:key=>sourceWatcher.retry(key),markIndexed:(key,generation)=>sourceWatcher.markIndexed(key,generation),reset:async()=>{workspaceSyncGeneration++;requestLifecycle++;statusRequests.clear();sessionRequests.clear();statusEpochs.clear();lastStatus.clear();authentications.clear();await sourceWatcher.reset();await editorState.reset();await mcpSessionHost.close();mcpSessionHost=createSessionHost();const pendingPagePersistence=pageEditor?[...pageEditor.pages.values()].map(session=>session.persistence).filter(Boolean):[];disposePageEditorSlot();if(pendingPagePersistence.length) await Promise.all(pendingPagePersistence);moduleEditor=undefined;ui.clear();},dispose:async()=>{await mcpSessionHost.close();pageEditor?.dispose();await sourceWatcher.close();ui.dispose();try {await closeEditorState();} finally {statusProcessClient.dispose();try {await remoteProcessClient.stop();} finally {remoteProcessClient.dispose();}}}};
 }
 module.exports={activateApi};

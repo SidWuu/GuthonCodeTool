@@ -38,17 +38,35 @@ def _read(path: Path, default):
     return value
 
 
-def record_history(workspace_root, *, workspace_key, target, command, result=None, sql='', error_code='', stage='', metadata=None) -> dict:
+_SECRET_FRAGMENT_RE = re.compile(
+    r'(?i)(password|passwd|pwd|secret|token|authorization|cookie|jsessionid)\s*([=:])\s*[^\s,;]+'
+)
+
+
+def _redact_error_reason(text: str) -> str:
+    cleaned = _SECRET_FRAGMENT_RE.sub(r'\1\2[REDACTED]', str(text or '')).strip()
+    return cleaned[:200]
+
+
+def record_history(workspace_root, *, workspace_key, target, command, result=None, sql='', error_code='', stage='', metadata=None, operation_id='', error_reason='') -> dict:
     path = _root(workspace_root) / 'history.json'
     now = time.time()
     result = result or {}
     query_result = result.get('result', result)
     item = {'id': uuid.uuid4().hex, 'createdAt': now, 'workspaceKey': workspace_key, 'targetId': target['id'], 'environment': target['environment'], 'targetDigest': artifacts.digest(target), 'command': command, 'status': 'ERROR' if error_code else 'SUCCESS', 'errorCode': error_code, 'stage': stage}
+    if operation_id:
+        item['operationId'] = str(operation_id)[:128]
+    if error_reason:
+        item['errorReason'] = _redact_error_reason(error_reason)
     if metadata:
-        if (not isinstance(metadata,dict) or set(metadata)-{'caseDigest','reportPath','stepCount','stoppedAt'}
-                or any(not isinstance(value,(str,int)) or isinstance(value,bool) for value in metadata.values())):
-            raise readonly.DatabaseReadonlyError('CONFIG_INVALID','诊断历史附加信息只允许案例摘要、报告路径和步骤计数')
-        item.update(metadata)
+        allowed_meta = {'caseDigest', 'reportPath', 'stepCount', 'stoppedAt', 'operationId', 'errorCode', 'errorReason'}
+        if (not isinstance(metadata, dict) or set(metadata) - allowed_meta
+                or any(not isinstance(value, (str, int)) or isinstance(value, bool) for value in metadata.values())):
+            raise readonly.DatabaseReadonlyError('CONFIG_INVALID', '诊断历史附加信息只允许案例摘要、报告路径、步骤计数、操作标识与脱敏错误')
+        sanitized = dict(metadata)
+        if 'errorReason' in sanitized:
+            sanitized['errorReason'] = _redact_error_reason(sanitized['errorReason'])
+        item.update(sanitized)
     if sql:
         item['sqlDigest'] = hashlib.sha256(sql.encode('utf-8')).hexdigest()
         # Do not record textual SQL, literals, table names, parameters or rows.

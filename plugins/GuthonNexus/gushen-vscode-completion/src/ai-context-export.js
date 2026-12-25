@@ -38,6 +38,30 @@ async function writePrivateContext({ toolHome, workspace, identity, markdown }) 
   return artifactPath;
 }
 
+function formatAiContextSummary(evidence, { workspaceKey, sourceMode = 'api', sourcePath = '' } = {}) {
+  const body = JSON.stringify(evidence, null, 2);
+  const chars = body.length;
+  const approxTokens = Math.ceil(chars / 4);
+  const callsCount = Array.isArray(evidence?.calls) ? evidence.calls.length : 0;
+  const incomingCount = Array.isArray(evidence?.incoming) ? evidence.incoming.length : 0;
+  const factsCount = Array.isArray(evidence?.facts) ? evidence.facts.length : 0;
+  const fence = '`'.repeat(Math.max(3, ...(body.match(/`+/g) || []).map((x) => x.length + 1)));
+  return [
+    `# ${String(sourceMode || 'api').toUpperCase()} 源码上下文`,
+    '',
+    `- 工作区：\`${workspaceKey || ''}\``,
+    `- 源码：\`${sourcePath || ''}\``,
+    `- 规模估算：${chars} 字符（约 ${approxTokens} tokens） · 下游调用 ${callsCount} · 上游引用 ${incomingCount}${factsCount ? ` · 事实 ${factsCount}` : ''}`,
+    '',
+    '以下是本地索引快照；不构成运行或业务验收。',
+    '',
+    `${fence}json`,
+    body,
+    fence,
+    '',
+  ].join('\n');
+}
+
 async function apiContext({run,workspaceKey,identity,includeImpact=false,includeInheritance=false}) {
   const sourcePath=identity.sourcePath || identity.path;
   if (!sourcePath) throw new Error('请先选择具有精确路径的源码');
@@ -56,14 +80,13 @@ async function apiContext({run,workspaceKey,identity,includeImpact=false,include
     if(inherited.sourceHash!==current.sourceHash) throw new Error('继承源码快照已变化，请重新查询');
     evidence.inheritance=inherited;
   }
-  const body=JSON.stringify(evidence,null,2), fence='`'.repeat(Math.max(3,...(body.match(/`+/g) || []).map(x=>x.length+1)));
-  const markdown=`# API 源码上下文\n\n工作区：${workspaceKey}\n\n源码：${sourcePath}\n\n以下是本地索引快照；不构成运行或业务验收。\n\n${fence}json\n${body}\n${fence}\n`;
+  const markdown = formatAiContextSummary(evidence, { workspaceKey, sourceMode: 'api', sourcePath });
   if(Buffer.byteLength(markdown,'utf8')>MAX_CONTEXT_BYTES) throw new Error('AI 上下文超过 128 KiB 上限');
-  return {workspaceKey,source:context.source,markdown};
+  return {workspaceKey,source:context.source,markdown,stats:{chars:markdown.length,approxTokens:Math.ceil(markdown.length/4)}};
 }
 async function exportAiContext({run,toolHome,workspace,identity,includeImpact=false,includeInheritance=false}) {
   const result=await apiContext({run,workspaceKey:workspace.workspaceKey,identity,includeImpact,includeInheritance});
   const artifactPath=await writePrivateContext({toolHome,workspace,identity:{...identity,sourcePath:identity.sourcePath || identity.path},markdown:result.markdown});
   return {...result,artifactPath};
 }
-module.exports = { MAX_CONTEXT_BYTES, exportAiContext, apiContext, writePrivateContext };
+module.exports = { MAX_CONTEXT_BYTES, exportAiContext, apiContext, writePrivateContext, formatAiContextSummary };

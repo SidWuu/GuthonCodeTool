@@ -57,7 +57,8 @@ runtimeVar                   = <toolHome>/<workspaceDirectory>  私有谷神工�
 | DATABASE 手动上传和恢复 | `plugins/GuthonNexus/gushen-vscode-completion/src/legacy-project.js`（本地修改、SCM 与上传前核验原记录）、`plugins/GuthonBridge/bridge/database-publication.js`（重新确认、页签绑定和重复保存保护）与 `plugins/GuthonBridge/bridge/database-source-publish.js`（唯一派发、独立回读、回拉及上传快照） | `plugins/GuthonBridge/bridge/database-page-comparison.js`（上传两段对比、平台格式整理与原生 ID 对齐）、`scripts/common/database_checkout.py`（选中差异重新应用）、`scripts/common/database_source_publish.py`（原操作核验和工作区保护）；`plugins/GuthonBridge/extension/database-procedure.js`（过程正文预检、普通签出与原生保存）、`plugins/GuthonBridge/extension/page-lifecycle.js`（普通页面和服务组件原生保存） | `plugins/GuthonNexus/gushen-vscode-completion/test/database-upload-recovery.test.js`、`plugins/GuthonBridge/bridge/database-publication-integration.test.js`、`plugins/GuthonBridge/bridge/database-source-publish.test.js` |
 | DATABASE 单据类型升级与定向导出 | `scripts/common/database_source_exports.py`（旧目录回读、索引）、`scripts/common/database_exports/export_bill_type_sql.py`（按编码合并） | `scripts/common/database_node_sync.py`（树节点更新复用同一导出） | `tests/ci/test_provider_regressions.py` |
 | Bridge 页面定位与上下文 | `plugins/GuthonBridge/bridge/page-context.js`、`plugins/GuthonBridge/extension/nexus-locator.js` | `plugins/GuthonBridge/extension/background.js`、`plugins/GuthonNexus/gushen-vscode-completion/src/source/browser-navigation.js` | `plugins/GuthonBridge/bridge/page-context.test.js` |
-| 工作空间初始化与团队规范同步 | `scripts/common/workspace_layout.py`、`scripts/common/team_governance.py`（含 Windows 发行模式的 Python 探测） | `scripts/common/config_store.py`、`scripts/common/setup_progress.py` 和 `scripts/guthon_tool.py`（setup 阶段与命令入口）、`plugins/GuthonNexus/gushen-vscode-completion/src/extension.js`（目录预检、初始化及超时回读）、`plugins/GuthonNexus/gushen-vscode-completion/src/onboarding.js`（Windows 首次配置） | `tests/ci/test_setup_diagnostics.py`、`tests/ci/test_team_governance.py`、`plugins/GuthonNexus/gushen-vscode-completion/test/setup-runtime-selection.test.js` |
+| 工作空间初始化与团队规范同步 | `scripts/common/workspace_layout.py`、`scripts/common/team_governance.py`（含 Windows 发行模式的 Python 探测、治理完整性只读巡检与项目健康聚合） | `scripts/common/config_store.py`、`scripts/common/setup_progress.py` 和 `scripts/guthon_tool.py`（setup 阶段、`governance-status`、`project-health` 与命令入口）、`plugins/GuthonNexus/gushen-vscode-completion/src/extension.js`（目录预检、初始化及超时回读）、`plugins/GuthonNexus/gushen-vscode-completion/src/onboarding.js`（Windows 首次配置） | `tests/ci/test_setup_diagnostics.py`、`tests/ci/test_team_governance.py`、`tests/ci/test_m1_governance_dialect_lint.py`、`plugins/GuthonNexus/gushen-vscode-completion/test/setup-runtime-selection.test.js` |
+| 工作区方言版本与结构化 Linter / 影响评估 | `scripts/common/workspace_dialect.py`（按 `workspaceKey` 解析与持久化方言版本及 API 索引符号）、`scripts/common/lint_runner.py`（全量/增量结构化 Linter 执行、Guard 输出解析与索引片段影响面评估） | `scripts/common/workspace_registry.py`、`scripts/providers/source_helper.py`、`scripts/common/doctor.py`、`scripts/guthon_tool.py`（`lint`、`workspace-dialect`、`impact-assess`） | `tests/ci/test_m1_governance_dialect_lint.py` |
 | 工作区助手/状态摘要 | `scripts/common/workspace_assistant.py` | `scripts/common/gusen_hub.py` | `tests/test_workspace_assistant_features.py` |
 | 数据库 CLI / 目标管理 / 单连接排查 | `scripts/common/database_cli.py` | `scripts/common/database_readonly.py`、`scripts/common/database_sql.py`、`scripts/guthon_tool.py` | `tests/test_audit_regressions.py` |
 | 数据库查询 XLSX 结果与证据导出 | `scripts/common/query_xlsx.py` | `scripts/common/database_cli.py`、`scripts/common/persistence.py` | `tests/test_audit_regressions.py` |
@@ -86,9 +87,9 @@ runtimeVar                   = <toolHome>/<workspaceDirectory>  私有谷神工�
 
 - `scripts/common/config_store.py` 读取 API schema 2、新 schema 3 与完整旧 YAML，保留 `sourceTables` 和环境、凭据引用。
 - `scripts/common/workspace_sources.py`、`scripts/common/workspace_registry.py` 统一配置与授权路径；`scripts/common/svn_workspace_config.py`、`scripts/common/svn_scope.py` 同时供 SVN provider 使用。
-- `scripts/common/legacy_source.py` 拥有 SVN 与 DATABASE 既有索引和源码流程及 DATABASE 拉取预检和进度，`scripts/common/legacy_source_cli.py` 接入 CLI，`scripts/common/legacy_source_read.py` 提供有界本地查询，`scripts/common/database_source_exports.py` 为 DATABASE 的表、视图、系统脚本和单据类型建立本地目录与检索索引。共有工作区和连接逻辑仍由 `scripts/common/gusen_hub.py` 提供。
+- `scripts/common/legacy_source.py` 拥有 SVN 与 DATABASE 既有索引和源码流程及 DATABASE 拉取预检和进度（其纯 SQL 构建与 Markdown 导出分别拆分为 `scripts/common/legacy_sql.py` 与 `scripts/common/legacy_exports.py`），`scripts/common/legacy_source_cli.py` 接入 CLI，`scripts/common/legacy_source_read.py` 提供有界本地查询，`scripts/common/database_source_exports.py` 为 DATABASE 的表、视图、系统脚本和单据类型建立本地目录与检索索引。共有工作区和连接逻辑仍由 `scripts/common/gusen_hub.py` 提供。
 - `scripts/providers/svn/cli.py` 调度原生更新、索引和变更审阅，`scripts/providers/svn/nexus/scm.py` 校验并执行 SVN 提交和回执。DATABASE Workcopy 由 `scripts/common/workcopy_store.py` 管理。
-- Nexus `plugins/GuthonNexus/gushen-vscode-completion/src/legacy-project.js` 从当前卡片做旧模式接线，复用 `plugins/GuthonNexus/gushen-vscode-completion/src/svn/` 的源码树、SCM、编辑租约与监听。`plugins/GuthonNexus/gushen-vscode-completion/src/database-source-tree.js` 提供 DATABASE 的源码分组和节点同步，`plugins/GuthonNexus/gushen-vscode-completion/src/database-source-editor.js` 与 `scripts/common/database_workcopy_edit.py` 提供受控工作副本编辑，并按本地 PAGE 类型解析服务组件的默认 GSS 片段，`scripts/common/database_node_sync.py` 处理 readonly 节点同步，`plugins/GuthonNexus/gushen-vscode-completion/src/source/tree-styles.js` 提供三种模式共用的类别和图标。测试见 `tests/test_p3_provider_integration.py`。
+- Nexus `plugins/GuthonNexus/gushen-vscode-completion/src/legacy-project.js` 从当前卡片做旧模式接线（DATABASE 发布状态文案与摘要已拆分至 `plugins/GuthonNexus/gushen-vscode-completion/src/legacy/database-publication-helpers.js`），复用 `plugins/GuthonNexus/gushen-vscode-completion/src/svn/` 的源码树、SCM、编辑租约与监听。`plugins/GuthonNexus/gushen-vscode-completion/src/database-source-tree.js` 提供 DATABASE 的源码分组和节点同步，`plugins/GuthonNexus/gushen-vscode-completion/src/database-source-editor.js` 与 `scripts/common/database_workcopy_edit.py` 提供受控工作副本编辑，并按本地 PAGE 类型解析服务组件的默认 GSS 片段，`scripts/common/database_node_sync.py` 处理 readonly 节点同步，`plugins/GuthonNexus/gushen-vscode-completion/src/source/tree-styles.js` 提供三种模式共用的类别和图标。测试见 `tests/test_p3_provider_integration.py`。
 
 - SCM 文件行的编辑入口按工作区及原始源码身份定位节点，由 `plugins/GuthonNexus/gushen-vscode-completion/src/api/source-ui.js` 共用树定位和打开命令。DATABASE、SVN 在 `plugins/GuthonNexus/gushen-vscode-completion/src/legacy-project.js` 解析当前项目的变更身份，并从各自源码目录取节点。
 - 项目源码树右键菜单由 `plugins/GuthonNexus/gushen-vscode-completion/package.json` 按节点类型匹配，`plugins/GuthonNexus/gushen-vscode-completion/src/api/navigation.js` 共用文件和导航入口，`plugins/GuthonNexus/gushen-vscode-completion/src/legacy-project.js` 使用相应 provider 和 `scripts/common/legacy_source_read.py` 核对 SVN、DATABASE 的本地源码路径和静态引用。
@@ -147,7 +148,9 @@ runtimeVar                   = <toolHome>/<workspaceDirectory>  私有谷神工�
 | `scripts/common/inheritance.py` | 过程函数与 PAGE 项目脚本的继承标记识别、有效内容派生与来源片段；派生结果不作为可写物理文件。 |
 | `scripts/common/source_format.py` | 源码编解码与格式元数据。 |
 | `scripts/common/export_hub_markdown.py` | 全量 Markdown 导出。 |
-| `scripts/common/workspace_registry.py` | 工作区身份、存储根、API 路由元数据与同步状态；gusen_hub 公开 API 直接别名到实现。 |
+| `scripts/common/workspace_registry.py` | 工作区身份、存储根、API 路由元数据、方言解析与同步状态；gusen_hub 公开 API 直接别名到实现。 |
+| `scripts/common/workspace_dialect.py` | 按 `workspaceKey` 隔离解析与持久化谷神方言版本（1.5/2.0/3.0.0→2.0/公共交集）及查询 `<workspaceRoot>/.guthon/api-index.json` 符号。 |
+| `scripts/common/lint_runner.py` | 结构化全量/增量 Linter 执行、Guard 0.6.0 与目标 JSON 契约兼容解析及基于只读索引的规则影响面评估。 |
 | `scripts/common/workspace_identity.py` | 从共享元数据定义配置 ID 和 workspaceKey 的唯一词法契约。 |
 | `scripts/common/build_info.py` | 只用公开后端源码/模板生成稳定构建标识；pyz/发行应用内置 BUILD_INFO。 |
 | `scripts/common/credential_vault.py` | 明确范围/确认后的 keyring 加密迁移，拒绝跨工作区共享凭据写入；Node AES-GCM/scrypt 只处理 stdin。 |
@@ -165,6 +168,7 @@ runtimeVar                   = <toolHome>/<workspaceDirectory>  私有谷神工�
 | `scripts/common/identity_search.py` | 可选 FTS5 身份预筛；短词、Unicode 与旧索引保留原路径。 |
 | `scripts/common/cli_output.py` | 显式CLI v1信封和JSON/文本/表格/CSV渲染，保留原有顶层字段。 |
 | `scripts/common/command_errors.py` | CLI / ToolHost 语义错误码，区分 SystemExit 原生退出消息。 |
+| `scripts/common/write_receipts.py` | 跨模式统一的写入失败与恢复回执契约（含 `sourceMode`、本地写/回执/派发/平台/回读状态及结构化 `recoveryActions`）。 |
 | `scripts/common/database_cli.py` | 数据库命令编排、维护、输出及错误阶段。 |
 | `scripts/common/query_xlsx.py` | 仅用标准库生成私有 XLSX 结果/证据双页，字符串不转公式、长整数保留文本，拒绝无查询证据的伪空结果。 |
 | `scripts/common/database_sql.py` | SELECT 字面量、CTE、表范围及引擎函数/类型验证。 |
@@ -207,7 +211,7 @@ Nexus 的 `plugins/GuthonNexus/gushen-vscode-completion/src/operation-progress.j
 
 `plugins/GuthonNexus/gushen-vscode-completion/src/diagnosis-history-view.js` 通过共享 ToolJsonClient 按明确工作区读取 diagnosis-list/show，只渲染允许的元数据，并重新验证详情记录 ID；工作区树和命令面板直接提供历史入口，不重跑数据库查询。
 
-`plugins/GuthonNexus/gushen-vscode-completion/src/extension-build.js` 在插件加载时计算公开代码/资源 buildId，并显示状态栏和输出证据。
+`plugins/GuthonNexus/gushen-vscode-completion/src/extension-build.js` 在插件加载时计算公开代码/资源 buildId，并显示状态栏和输出证据。`plugins/GuthonNexus/gushen-vscode-completion/src/rule-diagnostics.js` 与 `plugins/GuthonNexus/gushen-vscode-completion/src/impact-panel.js` 分别提供结构化规则诊断（Problems 面板 + 项目健康状态栏）与复杂度/规则影响评估面板。
 
 ## Guthon Bridge
 
@@ -215,7 +219,7 @@ Nexus 的 `plugins/GuthonNexus/gushen-vscode-completion/src/operation-progress.j
 
 Bridge `plugins/GuthonBridge/extension/platform-layout.js` 核对 2.0/1.5 布局与控件结构（兼容版本栏为空）后，按管理页签和实际列表容器（含数据表管理表格/卡片、视图管理、定时任务、单据类型、数据字典）设置滚动布局，由 `content.js` 在主机校验后启停，`bridge.css` 提供列表独立滚动、固定查询/操作区及小屏横向滚动；动态页面挂载、页签切换和窗口缩放触发更新，退出页面或扩展失效时清理。
 
-Bridge `plugins/GuthonBridge/extension/tab-sorter.js` 由 `content.js` 启停，在已知卡片标签栏内拖动排序，仅移动标签头，保留原生编辑器实例；首页与菜单固定。上层功能标签按平台 origin 保存到扩展本地存储，PAGE/过程函数标签仅在当前页面会话保留；观察挂载和重绘恢复顺序，清理时还原原顺序及属性。交互与注入回归见 `plugins/GuthonBridge/extension/tab-sorter.test.js`。
+Bridge `plugins/GuthonBridge/extension/tab-sorter.js` 由 `content.js` 启停（用户偏好开关与 `Alt+Shift+G` 悬浮工具栏快捷键由 `plugins/GuthonBridge/extension/ui-preferences.js` 维护），在已知卡片标签栏内拖动排序，仅移动标签头，保留原生编辑器实例；首页与菜单固定。上层功能标签按平台 origin 保存到扩展本地存储，PAGE/过程函数标签仅在当前页面会话保留；观察挂载和重绘恢复顺序，清理时还原原顺序及属性。交互与注入回归见 `plugins/GuthonBridge/extension/tab-sorter.test.js`。
 
 Bridge `plugins/GuthonBridge/extension/page-bridge.js` 为缺少原生定位入口的 1.5 过程函数编辑器插入准星，按当前页签的数据源、过程包和函数身份用 Element 树展开并定位精确节点。原生定位按钮的辅助滚动仍由 `content.js` 处理。
 

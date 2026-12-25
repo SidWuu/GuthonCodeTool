@@ -4,7 +4,8 @@ const path = require('node:path');
 const { fetchLatestRelease, detectCurrentVersion, runProcess, switchPackagedTool, sha256Stream } = require('./tool-updater');
 const { verifiedRelease, verifyReleaseBytes, ASSETS, ReleaseCatalogUnavailable } = require('./release-catalog');
 const { updateRoot, readJson, saveJson, managedChrome, updatePlan, hostSettings,
-  prepareUpdate, applyUpdate, interruptedUpdate, withUpdateLock } = require('./component-update');
+  prepareUpdate, applyUpdate, interruptedUpdate, withUpdateLock,
+  evaluateComponentCompatibility, componentLifecycleStates } = require('./component-update');
 const { localRelease, prepareLocalUpdate } = require('./local-update');
 const { chromeFiles, packageFingerprint } = require('./extension-package');
 const { withOperationProgress } = require('./operation-progress');
@@ -60,13 +61,25 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
     let chrome;
     try { chrome = managedChrome(root()); } catch (error) { log(error.message); chrome = { status: error.message }; }
     let clients = [];
+    let bridgeComponentsProtocolVersion;
     if (bridge.isRunning() && config().get('toolHome')) {
-      try { clients = (await bridge.request(config().get('toolHome'), '/components')).clients || []; }
-      catch { /* Pre-bootstrap services do not implement the component protocol. */ }
+      try {
+        const response = await bridge.request(config().get('toolHome'), '/components');
+        clients = response.clients || [];
+        if (Number.isInteger(response.protocolVersion)) bridgeComponentsProtocolVersion = response.protocolVersion;
+      } catch { /* Pre-bootstrap services do not implement the component protocol. */ }
     }
     const chromeBuildId = chrome.version
       ? packageFingerprint(chromeFiles(chrome.directory), new Set(['host-settings.js'])) : undefined;
-    return { tool, toolVersion, mode: mode(), nexusVersion: loadedVersion, nexusBuildId: loadedBuildId,
+    const bridgeCompat = bridge.compatibility?.();
+    const backendCapabilities = processClient?.capabilities ? [...processClient.capabilities] : undefined;
+    return { tool, toolVersion, toolBuildId: tool?.buildId || processClient?.backendBuildId,
+      runningToolVersion: processClient?.backendVersion,
+      runningToolBuildId: processClient?.backendBuildId,
+      backendCapabilities,
+      bridgeProtocolVersion: bridgeCompat?.protocolVersion ?? bridgeComponentsProtocolVersion,
+      bridgeVersion: bridgeCompat?.version,
+      mode: mode(), nexusVersion: loadedVersion, nexusBuildId: loadedBuildId,
       chromeVersion: chrome.version, chromeBuildId, chrome, clients };
   }
   function markNexusReloadPending(rows, target, operation) {
@@ -82,7 +95,8 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
     const actual = await current();
     // Quiet checks observe progress only; recovery runs under the installation lock.
     const rows = updatePlan(signed.catalog, actual);
-    markNexusReloadPending(rows, signed.catalog.components.nexus, readJson(nexusStateFile));
+    const nexusState = readJson(nexusStateFile);
+    markNexusReloadPending(rows, signed.catalog.components.nexus, nexusState);
     const browser = rows.find(item => item.id === 'bridge');
     const relevant = actual.clients.filter(item => item.installId && item.installId === actual.chrome?.installId);
     if (!browser.status) {
@@ -92,10 +106,41 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
         : relevant.length ? (running ? '运行版本已核对' : '运行版本或构建与托管文件不同，等待核对')
           : '已托管，运行版本未连接';
     }
+    let operation, reloadRequest;
+    try {
+      const dir = root();
+      operation = readJson(path.join(dir, 'operation.json'));
+      reloadRequest = readJson(path.join(dir, 'chrome', 'reload-request.json'));
+    } catch { /* Non-fatal when update directory is unconfigured or unavailable. */ }
+    const chromeClient = relevant[0] || actual.clients[0];
+    const compatibility = evaluateComponentCompatibility({
+      nexusVersion: actual.nexusVersion,
+      nexusBuildId: actual.nexusBuildId,
+      backendVersion: actual.toolVersion,
+      backendBuildId: actual.toolBuildId,
+      runningBackendVersion: actual.runningToolVersion,
+      runningBackendBuildId: actual.runningToolBuildId,
+      backendCapabilities: actual.runningToolVersion ? actual.backendCapabilities : undefined,
+      bridgeProtocolVersion: actual.bridgeProtocolVersion,
+      bridgeVersion: actual.bridgeVersion,
+      chromeProtocolVersion: chromeClient?.protocolVersion,
+      chromeVersion: chromeClient?.version || actual.chromeVersion,
+    });
+    const lifecycle = componentLifecycleStates({ rows, actual, operation, nexusState, reloadRequest, compatibility });
+    for (const row of rows) {
+      const entry = lifecycle[row.id];
+      if (entry) {
+        row.lifecycleState = entry.state;
+        row.affectedCapabilities = entry.affectedCapabilities;
+        row.remediation = entry.remediation;
+      }
+    }
     snapshot = { rows, current: { toolVersion: actual.toolVersion }, source: source(),
       releaseVersion: signed.release.version, checkedAt: new Date(checkedAt).toISOString(),
       info: signed.origin === 'local' ? '开发模式使用本地源码：' + signed.sourceRoot : undefined,
       pending: rows.some(item => item.status?.includes('待重新') || item.status?.includes('等待核对')),
+      compatibility,
+      lifecycle,
       error: undefined };
     display();
     return snapshot;
@@ -286,7 +331,14 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
               toolPath => settings.update('toolPath', toolPath, runtimeConfigurationTarget(settings, 'toolPath', vscode.ConfigurationTarget)));
             }
             const updatedTool = getTool();
-            if (updatedTool) require('./tool-runtime').writeRuntimeDescriptor(updatedTool);
+            if (updatedTool) {
+              require('./tool-runtime').writeRuntimeDescriptor(updatedTool, {
+                nexusVersion: loadedVersion,
+                toolVersion: backend.version || processClient?.backendVersion,
+                buildId: processClient?.backendBuildId,
+                capabilities: processClient?.capabilities?.size ? [...processClient.capabilities] : undefined,
+              });
+            }
             return previous;
           },
         });
@@ -377,4 +429,5 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
     dispose() { disposed = true; clearTimeout(timer); clearTimeout(restore); clearInterval(periodic); focus?.dispose(); configuration?.dispose(); status.dispose(); } };
 }
 
-module.exports = { createUpdateCenter, localDay, needsDailyCheck, supportsEditor };
+module.exports = { createUpdateCenter, localDay, needsDailyCheck, supportsEditor,
+  evaluateComponentCompatibility, componentLifecycleStates };

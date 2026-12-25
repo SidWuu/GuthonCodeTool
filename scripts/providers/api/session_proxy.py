@@ -5,7 +5,9 @@ from importlib.resources import files
 import json
 from urllib.parse import urlsplit
 from .client import ApiError
+from .editor_state import _live as _pid_alive
 from common.runtime_paths import tool_home, workspace_root
+from common.write_receipts import recovery_action
 
 
 SOURCE_UPLOAD_ACTIONS = ("upload-reviewed", "verify-upload")
@@ -42,6 +44,40 @@ def descriptor_path(home, workspace_key):
     return workspace_root(home) / 'nexus' / 'mcp' / name
 
 
+def _stale_owner_error(workspace_key, owner_pid, action, payload):
+    actions = [
+        recovery_action(
+            "refresh-nexus-session",
+            "重新打开或刷新对应 Nexus 项目窗口以重建会话登记（未派发或重放写入）",
+            "api_get_nexus_session",
+            {"workspaceKey": workspace_key},
+            safe_to_retry=True,
+        )
+    ]
+    if action == "upload-reviewed" and isinstance(payload, dict) and payload.get("operationId"):
+        actions.append(
+            recovery_action(
+                "inspect-operation",
+                "核对本地上传操作记录（未发送平台请求）",
+                "api_get_api_operation",
+                {"workspaceKey": workspace_key, "operationId": payload["operationId"]},
+                safe_to_retry=True,
+            )
+        )
+    return ApiError(
+        "API_MCP_SESSION_STALE_OWNER",
+        f"登记的 Nexus 会话宿主进程（PID {owner_pid}）已退出，会话已失效；请刷新对应 Nexus 项目窗口",
+        details={
+            "stalePid": True,
+            "pid": owner_pid,
+            "workspaceKey": workspace_key,
+            "dispatched": False,
+            "outcomeKnown": True,
+            "recoveryActions": actions,
+        },
+    )
+
+
 def execute(home, workspace_key, action, payload):
     path = descriptor_path(home, workspace_key)
     try:
@@ -59,6 +95,12 @@ def execute(home, workspace_key, action, payload):
             or url.path != '/mcp-api' or url.username or url.password or url.query or url.fragment
             or not isinstance(descriptor.get('token'), str) or len(descriptor['token']) != 64):
         raise ApiError('API_MCP_SESSION_INVALID', 'Nexus 会话身份或地址无效，请刷新对应 Nexus 项目')
+    if 'pid' in descriptor and descriptor['pid'] is not None:
+        owner_pid = descriptor['pid']
+        if type(owner_pid) is not int or owner_pid <= 0:
+            raise ApiError('API_MCP_SESSION_INVALID', 'Nexus 会话宿主进程号无效，请刷新对应 Nexus 项目')
+        if not _pid_alive(owner_pid):
+            raise _stale_owner_error(workspace_key, owner_pid, action, payload)
     advertised_actions = descriptor.get('actions')
     if advertised_actions is not None:
         if not isinstance(advertised_actions, list) or any(not isinstance(item, str) for item in advertised_actions):
@@ -89,12 +131,33 @@ def execute(home, workspace_key, action, payload):
             raise ApiError(code, message)
         if response.status != 200 or 'result' not in result:
             raise ApiError('API_MCP_SESSION_INVALID', 'MCP 在线操作未返回有效回执，请核对原操作')
-        return result['result']
+        output = result['result']
+        if action == 'session' and isinstance(output, dict):
+            meta = {}
+            for field in ('ideName', 'loadedVersion', 'buildId'):
+                if field in output:
+                    meta[field] = output[field]
+                elif field in descriptor and isinstance(descriptor[field], (str, int, float, bool)):
+                    meta[field] = descriptor[field]
+            if 'authenticated' in output:
+                meta['authenticated'] = bool(output['authenticated'])
+            elif 'authenticated' in descriptor and isinstance(descriptor['authenticated'], bool):
+                meta['authenticated'] = descriptor['authenticated']
+            output = {**output, **meta}
+        return output
     except (OSError, http.client.HTTPException, ValueError) as error:
         if action == "session":
             raise ApiError(
                 "API_MCP_SESSION_DISCONNECTED", "Nexus 会话连接中断，请确认对应窗口仍打开并刷新项目状态",
             ) from error
-        raise ApiError('API_MCP_SESSION_DISCONNECTED', 'Nexus 会话连接中断；在线操作结果可能未知，请核对原操作，不直接重试') from error
+        disconnected = ApiError('API_MCP_SESSION_DISCONNECTED', 'Nexus 会话连接中断；在线操作结果可能未知，请核对原操作，不直接重试')
+        disconnected.mutation = {
+            "scope": "PLATFORM",
+            "state": "WRITE_STARTED",
+            "workspaceKey": workspace_key,
+            "kind": "upload" if action == "upload-reviewed" else action,
+            **({"operationId": payload["operationId"]} if isinstance(payload, dict) and payload.get("operationId") else {}),
+        }
+        raise disconnected from error
     finally:
         connection.close()

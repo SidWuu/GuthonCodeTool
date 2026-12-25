@@ -149,15 +149,25 @@ def _create_page_workcopy(conn, workspace, config, row, source, target, expected
         work_row = {**dict(row), "workspaceKey": workspace["workspaceKey"]}
         result = hub._initialize_work_copy(mirror, folder, work_row, change_key, "mirror", verify=verify)
         artifacts = []
+        expected_versions = {}
         for name, content in expected.items():
             path = folder / name
             if path.resolve() != path or path.read_bytes() != content:
                 raise ValueError("Workcopy 创建后的文件回读不匹配，请核对磁盘")
-            artifacts.append({"path": str(path), "sourceHash": _digest(content)})
+            file_hash = _digest(content)
+            artifacts.append({"path": str(path), "sourceHash": file_hash})
+            expected_versions[path] = file_hash
+        warning = record_workcopy_file_versions(workspace, source_id, target, expected_versions)
         outputs = {path for path in folder.rglob("*") if path.is_file()}
         hub.record_generated_files(outputs)
         result.update(hub._auto_add_work_copy(config, folder, outputs))
-        return {**result, **identity, "matchesAfter": True, "writeArtifacts": artifacts}
+        return {
+            **result,
+            **identity,
+            "matchesAfter": True,
+            "writeArtifacts": artifacts,
+            **({"receiptWarning": warning} if warning else {}),
+        }
 
 
 def record_workcopy_file_versions(workspace, source_id, target, expected):
@@ -194,6 +204,158 @@ def record_workcopy_file_versions(workspace, source_id, target, expected):
         except OSError as error:
             errors.append(str(error))
     return "Workcopy 已写入，保存回执未完成，请回读原文件并核对回执目录权限：" + " / ".join(errors)
+
+
+def _workcopy_operations_dir(workspace) -> Path:
+    base = workspace.get("checkoutStateDir") or (workspace["contextDir"] / "database-workcopy")
+    return Path(base) / "operations"
+
+
+def _record_workcopy_operation(
+    workspace,
+    *,
+    action,
+    source_id,
+    source_path,
+    target,
+    before_bytes,
+    after_bytes,
+    receipt_warning="",
+    operation_id="",
+):
+    """Persist a durable operation journal and single-step undo snapshot."""
+    import base64
+    import time
+    import uuid
+    from common.write_receipts import build_write_receipt, recovery_action
+
+    op_id = operation_id or uuid.uuid4().hex
+    before_hash = _digest(before_bytes) if before_bytes is not None else None
+    after_hash = _digest(after_bytes) if after_bytes is not None else None
+    actions = [
+        recovery_action(
+            "inspect-workcopy-operation",
+            "核对 DATABASE 本地操作回执与磁盘内容",
+            "database-workcopy-operation",
+            {"workspaceKey": workspace["workspaceKey"], "operationId": op_id},
+            safe_to_retry=True,
+        ),
+        recovery_action(
+            "undo-last-workcopy-edit",
+            "撤销本次本地保存并恢复上一版内容",
+            "database-workcopy-undo",
+            {"workspaceKey": workspace["workspaceKey"], "sourcePath": source_path},
+            safe_to_retry=False,
+        ),
+    ]
+    receipt = build_write_receipt(
+        operation_id=op_id,
+        workspace_key=workspace["workspaceKey"],
+        source_mode="database",
+        object_identity={"sourceId": source_id, "sourcePath": source_path, "path": str(target)},
+        before_hash=before_hash,
+        after_hash=after_hash,
+        local_write="VERIFIED",
+        receipt_status="PARTIAL" if receipt_warning else "VERIFIED",
+        dispatch_status="NOT_APPLICABLE",
+        platform_result="NOT_PERFORMED",
+        readback_status="VERIFIED",
+        recovery_actions=actions,
+        mutation="WRITE_STARTED",
+        extra={
+            "action": action,
+            "createdAt": time.time(),
+            **({"receiptWarning": receipt_warning} if receipt_warning else {}),
+        },
+    )
+    ops_dir = _workcopy_operations_dir(workspace)
+    try:
+        ops_dir.mkdir(parents=True, exist_ok=True)
+        atomic_text(ops_dir / f"{op_id}.json", json.dumps(receipt, ensure_ascii=False, indent=2))
+        if before_bytes is not None and len(before_bytes) <= page_editor.MAX_PAGE_BYTES:
+            undo_key = _digest(str(source_path).encode("utf-8"))
+            undo_record = {
+                "operationId": op_id,
+                "workspaceKey": workspace["workspaceKey"],
+                "action": action,
+                "sourceId": source_id,
+                "sourcePath": source_path,
+                "path": str(target),
+                "beforeHash": before_hash,
+                "afterHash": after_hash,
+                "beforeBase64": base64.b64encode(before_bytes).decode("ascii"),
+            }
+            atomic_text(ops_dir / f"undo-{undo_key}.json", json.dumps(undo_record, ensure_ascii=False))
+    except OSError:
+        pass
+    return receipt
+
+
+def get_workcopy_operation(workspace, operation_id: str) -> dict:
+    """Read back a persisted DATABASE workcopy operation journal by operationId."""
+    if not isinstance(operation_id, str) or not operation_id or "/" in operation_id or "\\" in operation_id or ".." in operation_id:
+        raise ValueError("无效的 DATABASE 操作标识")
+    path = _workcopy_operations_dir(workspace) / f"{operation_id}.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"找不到 DATABASE 操作记录：{operation_id}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def undo_last_workcopy_edit(workspace, source_path: str) -> dict:
+    """Roll back the single most recent local save/merge/reapply for `source_path`."""
+    import base64
+
+    ops_dir = _workcopy_operations_dir(workspace)
+    undo_key = _digest(str(source_path).encode("utf-8"))
+    undo_path = ops_dir / f"undo-{undo_key}.json"
+    if undo_path.is_symlink() or not undo_path.is_file():
+        raise FileNotFoundError(f"没有可撤销的最近一次本地修改记录：{source_path}")
+    snapshot = json.loads(undo_path.read_text(encoding="utf-8"))
+    target = Path(snapshot["path"])
+    workspace_root = Path(workspace["root"]).resolve()
+    try:
+        resolved_target = target.resolve()
+        resolved_target.relative_to(workspace_root)
+    except (OSError, ValueError) as error:
+        raise ValueError("目标源码文件路径超出当前工作区目录边界") from error
+    if target.is_symlink() or resolved_target != target or not target.is_file():
+        raise ValueError("目标源码文件不存在或路径包含符号链接")
+    current = _bytes(target)
+    current_hash = _digest(current)
+    if current_hash != snapshot["afterHash"]:
+        raise ValueError("源码在上次操作后已被再次修改，拒绝自动撤销以避免覆盖新改动")
+    restored = base64.b64decode(snapshot["beforeBase64"].encode("ascii"))
+    if _digest(restored) != snapshot["beforeHash"]:
+        raise ValueError("撤销快照哈希校验失败")
+    with hub.file_lock(workspace["contextDir"] / ".workcopy.lock"):
+        atomic_bytes(target, restored)
+        if _bytes(target) != restored:
+            raise ValueError("撤销后的文件回读不一致")
+        warning = record_workcopy_file_versions(workspace, snapshot["sourceId"], target, {target: snapshot["beforeHash"]})
+        receipt = _record_workcopy_operation(
+            workspace,
+            action="undo",
+            source_id=snapshot["sourceId"],
+            source_path=source_path,
+            target=target,
+            before_bytes=current,
+            after_bytes=restored,
+            receipt_warning=warning or "",
+        )
+    return {
+        "ok": True,
+        "undoneOperationId": snapshot["operationId"],
+        "operationId": receipt["operationId"],
+        "sourceMode": "database",
+        "sourcePath": source_path,
+        "sourceHash": snapshot["beforeHash"],
+        "beforeHash": current_hash,
+        "afterHash": snapshot["beforeHash"],
+        "localWrite": receipt["localWrite"],
+        "receiptStatus": receipt["receiptStatus"],
+        "recoveryActions": receipt["recoveryActions"],
+        **({"receiptWarning": warning} if warning else {}),
+    }
 
 
 def _revert_workcopy(workspace, row, source_path, source, target, action, review_id):
@@ -234,7 +396,16 @@ def _revert_workcopy(workspace, row, source_path, source, target, action, review
     if warning:
         result["receiptWarning"] = "\n".join(filter(None, (result.get("receiptWarning"), warning)))
     _refresh_checkout(workspace, row, target, mirror)
-    return {**result, "restored": True, "sourceHash": mirror_hash}
+    op_receipt = _record_workcopy_operation(
+        workspace, action="revert-confirm", source_id=row["source_id"], source_path=source_path,
+        target=target, before_bytes=current, after_bytes=mirror,
+        receipt_warning=result.get("receiptWarning", ""),
+    )
+    return {**result, "restored": True, "sourceHash": mirror_hash,
+            "operationId": op_receipt["operationId"], "sourceMode": "database",
+            "beforeHash": op_receipt["beforeHash"], "afterHash": op_receipt["afterHash"],
+            "localWrite": op_receipt["localWrite"], "receiptStatus": op_receipt["receiptStatus"],
+            "recoveryActions": op_receipt["recoveryActions"]}
 
 
 def _merge_workcopy(workspace, row, source_path, source, target, action, payload):
@@ -324,6 +495,17 @@ def _merge_workcopy(workspace, row, source_path, source, target, action, payload
         if warning:
             result["receiptWarning"] = "\n".join(filter(None, (result.get("receiptWarning"), warning)))
         _refresh_checkout(workspace, row, target, candidate)
+        op_receipt = _record_workcopy_operation(
+            workspace, action="merge-confirm", source_id=source_id, source_path=source_path,
+            target=target, before_bytes=current, after_bytes=candidate,
+            receipt_warning=result.get("receiptWarning", ""),
+        )
+        result.update({
+            "operationId": op_receipt["operationId"], "sourceMode": "database",
+            "beforeHash": op_receipt["beforeHash"], "afterHash": op_receipt["afterHash"],
+            "localWrite": op_receipt["localWrite"], "receiptStatus": op_receipt["receiptStatus"],
+            "recoveryActions": op_receipt["recoveryActions"],
+        })
     return result
 
 
@@ -496,7 +678,16 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
             atomic_bytes(target, candidate)
             warning = record_workcopy_file_versions(workspace, source_id, target, {target: _digest(candidate)})
             _refresh_checkout(workspace, row, target, candidate)
+            op_receipt = _record_workcopy_operation(
+                workspace, action="reapply-confirm", source_id=source_id, source_path=source_path,
+                target=target, before_bytes=current, after_bytes=candidate,
+                receipt_warning=warning or "",
+            )
             return {"state": "APPLIED", "sourceHash": _digest(candidate), "path": str(target),
+                    "operationId": op_receipt["operationId"], "sourceMode": "database",
+                    "beforeHash": op_receipt["beforeHash"], "afterHash": op_receipt["afterHash"],
+                    "localWrite": op_receipt["localWrite"], "receiptStatus": op_receipt["receiptStatus"],
+                    "recoveryActions": op_receipt["recoveryActions"],
                     **({"receiptWarning": warning} if warning else {})}
         existing = target.is_file()
         if target.exists() and not existing:
@@ -852,7 +1043,16 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                 raise ValueError("checkout 保存回读与候选不一致")
             warning = record_workcopy_file_versions(workspace, source_id, target, {target: candidate_hash})
             _refresh_checkout(workspace, row, target, encoded)
+            op_receipt = _record_workcopy_operation(
+                workspace, action="edit-save", source_id=source_id, source_path=source_path,
+                target=target, before_bytes=disk_content, after_bytes=encoded,
+                receipt_warning=warning or "",
+            )
             return {**result, "sourceHash": candidate_hash, "path": str(target),
+                    "operationId": op_receipt["operationId"], "sourceMode": "database",
+                    "beforeHash": op_receipt["beforeHash"], "afterHash": op_receipt["afterHash"],
+                    "localWrite": op_receipt["localWrite"], "receiptStatus": op_receipt["receiptStatus"],
+                    "recoveryActions": op_receipt["recoveryActions"],
                     **({"receiptWarning": warning} if warning else {}),
                     **({"writeArtifacts": []} if include_write_artifacts else {})}
         metadata = {**dict(row), "workspaceKey": workspace["workspaceKey"]}

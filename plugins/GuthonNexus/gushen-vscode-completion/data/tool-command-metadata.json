@@ -3,7 +3,35 @@
   "defaultTimeoutMs": 120000,
   "commands": {
     "lint": {
+      "summary": "按工作区与方言版本执行结构化全量或增量谷神 Linter 检查",
       "kind": "read",
+      "timeoutMs": 120000
+    },
+    "governance-status": {
+      "summary": "只读检查团队规范、Linter 载荷、API 索引、Git/宿主 Hook 与本地修改冲突",
+      "kind": "read",
+      "timeoutMs": 120000
+    },
+    "project-health": {
+      "summary": "聚合工作区方言、治理状态、索引、待核验操作与 Linter 摘要",
+      "kind": "read",
+      "timeoutMs": 120000
+    },
+    "impact-assess": {
+      "summary": "基于已安装 Linter 与只读索引评估规则影响面与复杂度热点",
+      "kind": "read",
+      "timeoutMs": 180000
+    },
+    "workspace-dialect": {
+      "summary": "读取或持久化当前工作区的谷神方言版本",
+      "kind": "read",
+      "writeFlags": [
+        "--set",
+        "--clear"
+      ],
+      "writeArguments": [
+        "set"
+      ],
       "timeoutMs": 120000
     },
     "configuration-info": {

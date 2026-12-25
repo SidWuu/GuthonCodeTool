@@ -86,6 +86,146 @@ function readbackHash(record, content) {
     return sourceHash(record.target, content, record.pageHashVersion ?? record.procedureHashVersion ?? 1);
 }
 
+const PRECONDITION_REJECTIONS = new Set([
+    'CHECKOUT_REQUIRED', 'CHECKED_OUT_BY_OTHER', 'PLATFORM_LOGIN_REQUIRED',
+    'CHECKOUT_UNVERIFIED', 'PAGE_DRAFT_PENDING',
+]);
+const DRIFT_REJECTIONS = new Set([
+    'PLATFORM_VERSION_CHANGED', 'PLATFORM_CONTENT_CHANGED', 'PROCEDURE_PRODUCT_CHANGED',
+]);
+
+function normalizePublicationReceipt(record, { dispatched = undefined, accepted = undefined } = {}) {
+    const state = record?.state || 'PLATFORM_UNKNOWN';
+    const reason = record?.reason || '';
+    const hasAccepted = accepted !== undefined ? Boolean(accepted) : Boolean(record?.platformVersion);
+    const wasDispatched = dispatched !== undefined
+        ? Boolean(dispatched)
+        : (state !== 'NOT_WRITTEN'
+            || reason === 'PLATFORM_SAVE_REJECTED'
+            || reason === 'PAGE_FIRST_SAVE_REJECTED');
+
+    let localWrite;
+    let receiptStatus;
+    let dispatchStatus;
+    let platformResult;
+    let readbackStatus;
+    const recoveryActions = [];
+
+    if (state === 'VERIFIED') {
+        localWrite = 'verified';
+        receiptStatus = 'verified';
+        dispatchStatus = 'dispatched_accepted';
+        platformResult = 'saved';
+        readbackStatus = 'matched';
+    } else if (state === 'SAVED_WITH_DIFFERENCES') {
+        localWrite = 'verified';
+        receiptStatus = 'verified_with_differences';
+        dispatchStatus = 'dispatched_accepted';
+        platformResult = 'saved_with_differences';
+        readbackStatus = 'differs';
+        recoveryActions.push({
+            action: 'compare-readback',
+            label: '对比提交内容与平台回读差异',
+            safeToRetry: true,
+        });
+    } else if (state === 'MIRROR_PENDING') {
+        localWrite = reason === 'MIRROR_FAILED' ? 'sync_failed' : 'pending_sync';
+        receiptStatus = 'pending_mirror';
+        dispatchStatus = 'dispatched_accepted';
+        platformResult = record.platformDiffers ? 'saved_with_differences' : 'saved';
+        readbackStatus = record.platformDiffers ? 'differs' : 'matched';
+        recoveryActions.push({
+            action: 'verify-mirror',
+            label: '重新核验源库并更新本地基线（不重复写入平台）',
+            safeToRetry: true,
+        });
+        if (typeof record.submittedContent === 'string') {
+            recoveryActions.push({
+                action: 'compare-readback',
+                label: '对比上传候选与平台回读内容',
+                safeToRetry: true,
+            });
+        }
+    } else if (state === 'CLOSED_UNCHANGED') {
+        localWrite = 'unchanged';
+        receiptStatus = 'closed_unchanged';
+        dispatchStatus = 'dispatched_unchanged';
+        platformResult = 'not_written';
+        readbackStatus = 'base_unchanged';
+        recoveryActions.push({
+            action: 'review-and-retry',
+            label: '原记录已按未变更关闭，可重新审阅后提交',
+            safeToRetry: true,
+        });
+    } else if (state === 'NOT_WRITTEN') {
+        localWrite = 'unchanged';
+        receiptStatus = 'rejected';
+        dispatchStatus = wasDispatched ? 'dispatched_rejected' : 'not_dispatched';
+        platformResult = 'not_written';
+        readbackStatus = wasDispatched ? 'base_unchanged' : 'not_run';
+        if (reason === 'VERSION_RESERVED') {
+            recoveryActions.push({
+                action: 'check-original-operation',
+                label: '先核对同版本正在进行的原发布记录',
+                safeToRetry: false,
+            });
+        } else if (DRIFT_REJECTIONS.has(reason)) {
+            recoveryActions.push({
+                action: 'sync-and-re-review',
+                label: '先同步最新源码并重新审阅后再上传',
+                safeToRetry: false,
+            });
+        } else if (PRECONDITION_REJECTIONS.has(reason)) {
+            recoveryActions.push({
+                action: 'resolve-platform-blocker',
+                label: '处理平台前置条件（登录/检出/草稿）后重新提交',
+                safeToRetry: true,
+            });
+        } else {
+            recoveryActions.push({
+                action: 'review-and-retry',
+                label: '核对拒绝原因后使用新确认重新提交',
+                safeToRetry: true,
+            });
+        }
+    } else {
+        localWrite = 'unchanged';
+        receiptStatus = 'unknown';
+        dispatchStatus = hasAccepted ? 'dispatched_accepted' : 'dispatched_unknown';
+        platformResult = hasAccepted ? 'accepted_unverified' : 'unknown';
+        readbackStatus = reason === 'PLATFORM_BASE_UNCHANGED' ? 'base_unchanged'
+            : reason === 'PROCEDURE_PRODUCT_CHANGED' ? 'product_changed' : 'pending';
+        recoveryActions.push({
+            action: 'verify-platform',
+            label: '核对平台当前状态（仅回读，不重复写入）',
+            safeToRetry: true,
+        });
+        if (reason === 'PLATFORM_BASE_UNCHANGED') {
+            recoveryActions.push({
+                action: 'close-unchanged',
+                label: '确认平台未变更并关闭此未决记录',
+                safeToRetry: true,
+            });
+        }
+        recoveryActions.push({
+            action: 'retry-publish',
+            label: '结果未知期间禁止自动重放写入',
+            safeToRetry: false,
+        });
+    }
+
+    return {
+        ...record,
+        sourceMode: 'database',
+        localWrite,
+        receiptStatus,
+        dispatchStatus,
+        platformResult,
+        readbackStatus,
+        recoveryActions,
+    };
+}
+
 function createDatabasePublishJournal(directory, { readPlatform, savePlatform, refreshMirror, onProgress }) {
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   if (fs.lstatSync(directory).isSymbolicLink()) throw new Error('发布记录目录不得为符号链接');
@@ -110,9 +250,14 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
   }
 
   function statusWithReceipt(file, record = read(file)) {
-    if (record.state !== 'PLATFORM_UNKNOWN') return record;
-    const version = savedReceipt(file)?.version;
-    return version ? {...record, platformVersion:version} : record;
+    const accepted = savedReceipt(file);
+    const enriched = record.state === 'PLATFORM_UNKNOWN' && accepted?.version
+      ? { ...record, platformVersion: accepted.version }
+      : record;
+    return normalizePublicationReceipt(enriched, {
+      dispatched: fs.existsSync(`${file}.dispatch`),
+      accepted: Boolean(accepted),
+    });
   }
 
   function persist(file, record) {
@@ -148,14 +293,18 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
   }
 
   function recordUnwritten(file, record, detail) {
-      persist(`${file}.rejected`, {...record, ...detail});
+      const rejectedRecord = normalizePublicationReceipt({ ...record, ...detail }, {
+          dispatched: fs.existsSync(`${file}.dispatch`),
+          accepted: Boolean(savedReceipt(file)),
+      });
+      persist(`${file}.rejected`, rejectedRecord);
       const slot = reservationPath(record.target, record.expectedVersion);
       if (fs.existsSync(slot)) {
           const owner = read(slot);
           if (owner.workspaceKey === record.workspaceKey && owner.operationId === record.operationId
               && owner.fingerprint === record.fingerprint) fs.unlinkSync(slot);
       }
-      return read(file);
+      return statusWithReceipt(file);
   }
 
   async function publicationStep({workspaceKey, operationId, target}, phase, invoke) {
@@ -196,7 +345,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
           verifyIdentity(record.target, actual);
           if (record.procedureInheritance && procedureProductHash(actual.productContent) !== record.procedureInheritance.productHash) {
               if (closeUnchanged) throw new Error('谷神产品层源码已变化，无法按原审阅核验');
-              return {...statusWithReceipt(file), reason:'PROCEDURE_PRODUCT_CHANGED'};
+              return statusWithReceipt(file, { ...read(file), reason: 'PROCEDURE_PRODUCT_CHANGED' });
           }
           const accepted = savedReceipt(file);
           const actualHash = typeof actual.content === 'string' ? readbackHash(record, actual.content) : '';
@@ -210,7 +359,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
             if (closeUnchanged) {
               return recordUnwritten(file, record, {state:'CLOSED_UNCHANGED', reason:'PLATFORM_BASE_UNCHANGED'});
             }
-            return {...read(file), reason:'PLATFORM_BASE_UNCHANGED'};
+            return statusWithReceipt(file, { ...read(file), reason: 'PLATFORM_BASE_UNCHANGED' });
           }
           if (closeUnchanged) throw new Error('谷神已返回保存回执，或源码与上传前不一致。请重新检查上传结果。');
           if (!actualHash || typeof actual.version !== 'string' || !actual.version || actual.version.length > 128
@@ -231,12 +380,14 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
           throw new Error('这次保存已有回读证据，请继续核对本地更新。');
         }
         const proof = JSON.parse(fs.readFileSync(`${file}.evidence`, 'utf8'));
-        persist(`${file}.mirror`, {...record, state:'MIRROR_PENDING', platformVersion:proof.version,
-          ...(proof.contentHash ? {platformDiffers:true} : {}),
-          ...(proof.pageDifferences ? {pageDifferences:proof.pageDifferences} : {})});
+        persist(`${file}.mirror`, normalizePublicationReceipt({ ...record, state: 'MIRROR_PENDING', platformVersion: proof.version,
+          ...(proof.contentHash ? { platformDiffers: true } : {}),
+          ...(proof.pageDifferences ? { pageDifferences: proof.pageDifferences } : {}) }, {
+          dispatched: true, accepted: true,
+        }));
         record = read(file);
       }
-      if (record.state === 'VERIFIED' || record.state === 'SAVED_WITH_DIFFERENCES') return record;
+      if (record.state === 'VERIFIED' || record.state === 'SAVED_WITH_DIFFERENCES') return statusWithReceipt(file, record);
       const proof = JSON.parse(fs.readFileSync(`${file}.evidence`, 'utf8'));
       const expectedHash = proof.contentHash ?? record.candidateHash;
       if (proof.version !== record.platformVersion || readbackHash(record, proof.content) !== expectedHash
@@ -252,18 +403,20 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
         ...(record.mergedWorkcopy ? {mergedWorkcopy:true, platformDiffers:!!record.platformDiffers} : {}),
         ...(record.reviewedContent !== undefined ? {reviewedContent:record.reviewedContent, submittedContent:record.submittedContent} : {}),
       }));
-      if (!mirror.verified) return { ...read(file), ...(mirror.reason ? {reason:mirror.reason} : {}) };
-      persist(`${file}.verified`, {...record, state:record.platformDiffers ? 'SAVED_WITH_DIFFERENCES' : 'VERIFIED',
-        ...(mirror.workcopyState ? {workcopyState:mirror.workcopyState} : {}) });
+      if (!mirror.verified) return statusWithReceipt(file, { ...read(file), ...(mirror.reason ? { reason: mirror.reason } : {}) });
+      persist(`${file}.verified`, normalizePublicationReceipt({ ...record, state: record.platformDiffers ? 'SAVED_WITH_DIFFERENCES' : 'VERIFIED',
+        ...(mirror.workcopyState ? { workcopyState: mirror.workcopyState } : {}) }, {
+        dispatched: true, accepted: true,
+      }));
     } catch (error) {
       if (closeUnchanged) throw error;
       const current = statusWithReceipt(file);
       if (current.state === 'MIRROR_PENDING') {
-        return {...current, reason:'MIRROR_FAILED', mirrorMessage:mirrorFailure(error)};
+        return statusWithReceipt(file, { ...read(file), reason: 'MIRROR_FAILED', mirrorMessage: mirrorFailure(error) });
       }
       return current;
     }
-    return read(file);
+    return statusWithReceipt(file);
   }
 
   return {
@@ -291,7 +444,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
       const fingerprint = publicationFingerprint({target, databaseIdentity, databaseBaseVersion, expectedVersion,
           candidateHash, procedureInheritance}, expectedHash);
       const existing = () => {
-        const saved = read(file);
+        const saved = statusWithReceipt(file);
         // Operations created before normalization still use their original hashes.
         const retryFingerprint = !saved.pageHashVersion && !saved.procedureHashVersion
             ? publicationFingerprint({target, databaseIdentity, databaseBaseVersion, expectedVersion,
@@ -323,7 +476,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
               : procedureSaveBlockers.includes(before.blockedReason) ? before.blockedReason : 'CHECKOUT_REQUIRED';
       }
       const dispatchVersion = reason ? expectedVersion : before.version;
-      const record = { workspaceKey, operationId, target, databaseBaseVersion, expectedVersion:dispatchVersion, candidateHash, fingerprint,
+      const record = normalizePublicationReceipt({ workspaceKey, operationId, target, databaseBaseVersion, expectedVersion:dispatchVersion, candidateHash, fingerprint,
         state: reason ? 'NOT_WRITTEN' : 'PLATFORM_UNKNOWN',
         ...(dispatchVersion !== expectedVersion ? {reviewedVersion:expectedVersion} : {}),
         ...(target.pageId ? {pageHashVersion:PAGE_HASH_VERSION} : {procedureHashVersion:PROCEDURE_HASH_VERSION}),
@@ -335,17 +488,19 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
         ...(reviewedContent !== undefined ? {reviewedContent,
           submittedContent:target.pageId ? content : content.replaceAll('\r\n', '\n'), sourceIdentity} : {}),
         ...(target.pageId && reviewedContent !== undefined && !reason ? {hasBeforeContent:true} : {}),
-        ...(reason ? {reason} : {}) };
+        ...(reason ? {reason} : {}) }, { dispatched: !reason, accepted: false });
       if (!persist(file, record)) return existing();
-      if (reason) return record;
+      if (reason) return statusWithReceipt(file);
       const slot = reservationPath(target, dispatchVersion);
       persist(slot, { workspaceKey, operationId, fingerprint });
       const owner = read(slot);
       if (owner.workspaceKey !== workspaceKey || owner.operationId !== operationId || owner.fingerprint !== fingerprint) {
-        const blocked = {...record, state:'NOT_WRITTEN', reason:'VERSION_RESERVED',
-          ...(owner.workspaceKey === workspaceKey ? {originalOperationId:owner.operationId} : {})};
+        const blocked = normalizePublicationReceipt({ ...record, state: 'NOT_WRITTEN', reason: 'VERSION_RESERVED',
+          ...(owner.workspaceKey === workspaceKey ? { originalOperationId: owner.operationId } : {}) }, {
+          dispatched: false, accepted: false,
+        });
         persist(`${file}.rejected`, blocked);
-        return read(file);
+        return statusWithReceipt(file);
       }
       if (record.hasBeforeContent) persist(`${file}.before`, {version:before.version,content:before.content});
       if (!persist(`${file}.dispatch`, {operationId})) return existing();
@@ -375,7 +530,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
           }
         }
       } catch {
-        return read(file);
+        return statusWithReceipt(file);
       }
       return reconcile(file, record, false, content);
     },
@@ -437,17 +592,19 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
     async verify(workspaceKey, operationId, closeUnchanged = false) {
       const file = location(workspaceKey, operationId);
       const record = read(file);
-      if (['NOT_WRITTEN', 'VERIFIED', 'SAVED_WITH_DIFFERENCES', 'CLOSED_UNCHANGED'].includes(record.state)) return record;
+      if (['NOT_WRITTEN', 'VERIFIED', 'SAVED_WITH_DIFFERENCES', 'CLOSED_UNCHANGED'].includes(record.state)) return statusWithReceipt(file, record);
       if (closeUnchanged && record.state !== 'PLATFORM_UNKNOWN') throw new Error('这次保存已有回执，请继续核对本地更新。');
       // There is no asynchronous step between persisting the record and its
       // dispatch marker. A missing marker here proves the adapter was never called.
       if (!fs.existsSync(`${file}.dispatch`)) {
-        persist(`${file}.rejected`, {...record, state:'NOT_WRITTEN', reason:'DISPATCH_NOT_RECORDED'});
-        return read(file);
+        persist(`${file}.rejected`, normalizePublicationReceipt({ ...record, state: 'NOT_WRITTEN', reason: 'DISPATCH_NOT_RECORDED' }, {
+          dispatched: false, accepted: false,
+        }));
+        return statusWithReceipt(file);
       }
       return reconcile(file, record, closeUnchanged);
     },
   };
 }
 
-module.exports = { createDatabasePublishJournal, sourceHash, procedureProductHash, MAX_PAGE_BYTES, pageDefaultsFile };
+module.exports = { createDatabasePublishJournal, normalizePublicationReceipt, sourceHash, procedureProductHash, MAX_PAGE_BYTES, pageDefaultsFile };

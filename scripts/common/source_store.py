@@ -111,6 +111,20 @@ def prepare_path(path, *, allow_link=False, regular_file=False):
         path.replace(active["directory"] / name)
 
 
+def active_backup_for(path):
+    """Return the active transaction backup path for `path`, if moved during this transaction."""
+    active = _ACTIVE.get()
+    if active is None:
+        return None
+    resolved = str(Path(path).resolve())
+    for entry in reversed(active["journal"]["paths"]):
+        if entry.get("target") == resolved and entry.get("existed"):
+            backup = active["directory"] / entry["backup"]
+            if os.path.lexists(backup):
+                return backup
+    return None
+
+
 def record_checkout_versions(paths, *, canonical=None, retained=None):
     active = _ACTIVE.get()
     if not active or not active["workspace"].get("databaseCheckout"):

@@ -14,7 +14,9 @@ import uuid
 from urllib.parse import quote
 from common.persistence import atomic_bytes, atomic_text, file_lock
 from common.workspace_source_upload import require_enabled
+from common.write_receipts import normalize_write_receipt, recovery_action
 from .client import ApiError
+from .local_mutation import platform_mutation
 from . import baseline, page_source
 from .download import download, download_prefixes, fetch_object, fetch_system_menu, files_from_item, records, BASE
 from .editor_state import assert_writable, _live
@@ -193,44 +195,364 @@ def _save_upload_result(store, operation):
         and all(result["stage"] in verified for result in operation["results"])
         else "PARTIAL"
     )
+    enriched = _enrich_upload_operation(store.workspace, operation)
+    operation.clear()
+    operation.update(enriched)
     store._receipt(operation)
 
 
+def _extract_idempotency_key(payload):
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("idempotencyKey")
+    if raw is None:
+        raw = payload.get("idempotency_key")
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str) or not 1 <= len(raw) <= 256:
+        raise ApiError("API_INPUT_INVALID", "idempotencyKey 必须为 1 至 256 字符的字符串")
+    return raw
+
+
+def _idempotency_path(store, idempotency_key):
+    return store.directory / "idempotency" / (digest(idempotency_key) + ".json")
+
+
+def _lookup_idempotency(store, workspace, idempotency_key, *, kind=None, request_hash=None):
+    if not idempotency_key:
+        return None
+    key_path = _idempotency_path(store, idempotency_key)
+    if not key_path.is_file():
+        return None
+    try:
+        mapping = json.loads(key_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ApiError("API_OPERATION_INVALID", "幂等键登记文件无法读取") from error
+    if mapping.get("workspaceKey") != workspace["workspaceKey"]:
+        raise ApiError("API_IDEMPOTENCY_CONFLICT", "幂等键不属于当前工作区")
+    if kind is not None and mapping.get("kind") != kind:
+        raise ApiError("API_IDEMPOTENCY_CONFLICT", "幂等键已用于其他类型的操作")
+    if request_hash is not None and mapping.get("requestHash") != request_hash:
+        raise ApiError("API_IDEMPOTENCY_CONFLICT", "幂等键已用于不同参数的请求")
+    record = store.operation(mapping["operationId"])
+    if record.get("kind") == "upload":
+        return {**_upload_result(record, workspace), "mutationRetried": False}
+    return {**_enrich_platform_operation(workspace, record), "mutationRetried": False}
+
+
+def _save_idempotency(store, workspace, idempotency_key, operation_id, *, kind, request_hash):
+    if not idempotency_key:
+        return None
+    key_hash = digest(idempotency_key)
+    atomic_text(
+        _idempotency_path(store, idempotency_key),
+        json.dumps(
+            {
+                "workspaceKey": workspace["workspaceKey"],
+                "operationId": operation_id,
+                "kind": kind,
+                "requestHash": request_hash,
+                "idempotencyKeyHash": key_hash,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        + "\n",
+    )
+    return key_hash
+
+
+def _upload_recovery_actions(workspace, operation):
+    workspace_key = workspace["workspaceKey"]
+    operation_id = operation.get("operationId")
+    stage = str(operation.get("stage") or "").upper()
+    results = operation.get("results") if isinstance(operation.get("results"), list) else []
+    actions = []
+    seen = set()
+
+    def add(item):
+        key = (item["action"], item["command"], json.dumps(item["args"], sort_keys=True, ensure_ascii=False))
+        if key not in seen:
+            seen.add(key)
+            actions.append(item)
+
+    if stage == "REMOTE_READBACK_VERIFIED":
+        return []
+
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        item_stage = str(item.get("stage") or "").upper()
+        path = item.get("path", "")
+        if item_stage == "REMOTE_VERIFIED_LOCAL_CONFLICT" and path:
+            add(
+                recovery_action(
+                    "inspect-conflict",
+                    "查看本地与平台回读的冲突差异（远端已保存成功，切勿重复上传）",
+                    "api conflict",
+                    {"workspaceKey": workspace_key, "path": path},
+                    safe_to_retry=True,
+                )
+            )
+            add(
+                recovery_action(
+                    "resolve-conflict",
+                    "解决本地合并冲突并推进基线",
+                    "api resolve-conflict",
+                    {"workspaceKey": workspace_key, "path": path},
+                    safe_to_retry=False,
+                )
+            )
+        elif item_stage in {"UNKNOWN", "REMOTE_REQUEST_STARTED", "REMOTE_ACKNOWLEDGED"} and operation_id:
+            add(
+                recovery_action(
+                    "verify-upload",
+                    "按原操作编号回读核验平台上传结果（不重发写入）",
+                    "api verify-upload",
+                    {"workspaceKey": workspace_key, "operationId": operation_id},
+                    safe_to_retry=True,
+                )
+            )
+            add(
+                recovery_action(
+                    "inspect-operation",
+                    "只读查看原上传操作回执",
+                    "api operation",
+                    {"workspaceKey": workspace_key, "operationId": operation_id},
+                    safe_to_retry=True,
+                )
+            )
+
+    if stage == "REJECTED_BEFORE_WRITE" or any(
+        isinstance(item, dict) and str(item.get("stage") or "").upper() == "FAILED" for item in results
+    ):
+        add(
+            recovery_action(
+                "inspect-status",
+                "核对本地源码状态与冲突后重新审阅",
+                "api status",
+                {"workspaceKey": workspace_key},
+                safe_to_retry=True,
+            )
+        )
+    return actions
+
+
+def _enrich_upload_operation(workspace, operation):
+    base = {
+        "workspaceKey": workspace["workspaceKey"],
+        "sourceMode": "api",
+        **operation,
+    }
+    return normalize_write_receipt(
+        base,
+        source_mode="api",
+        workspace_key=workspace["workspaceKey"],
+        recovery_actions=_upload_recovery_actions(workspace, base),
+    )
+
+
+def _platform_op_recovery_actions(workspace, operation):
+    workspace_key = workspace["workspaceKey"]
+    operation_id = operation.get("operationId")
+    stage = str(operation.get("stage") or "").upper()
+    if stage in {"PLATFORM_ACKNOWLEDGED", "REMOTE_READBACK_VERIFIED"}:
+        return []
+    actions = []
+    if operation_id:
+        actions.append(
+            recovery_action(
+                "inspect-operation",
+                "只读查询原操作回执，核实平台状态前禁止重放写入",
+                "api operation",
+                {"workspaceKey": workspace_key, "operationId": operation_id},
+                safe_to_retry=True,
+            )
+        )
+    actions.append(
+        recovery_action(
+            "inspect-history",
+            "核对近期 API 操作历史",
+            "api history",
+            {"workspaceKey": workspace_key, "limit": 20},
+            safe_to_retry=True,
+        )
+    )
+    return actions
+
+
+def _enrich_platform_operation(workspace, operation, *, mutation=None):
+    base = {
+        "workspaceKey": workspace["workspaceKey"],
+        "sourceMode": "api",
+        **operation,
+    }
+    return normalize_write_receipt(
+        base,
+        source_mode="api",
+        workspace_key=workspace["workspaceKey"],
+        default_mutation=mutation or "WRITE_STARTED",
+        recovery_actions=_platform_op_recovery_actions(workspace, base),
+    )
+
+
+def get_operation(workspace, operation_id=None, *, idempotency_key=None):
+    """Read-only lookup of an API operation receipt by operationId or idempotencyKey."""
+    store = ApiStore(workspace)
+    if operation_id:
+        record = store.operation(operation_id)
+        if record.get("workspaceKey") and record.get("workspaceKey") != workspace["workspaceKey"]:
+            raise ApiError("API_IDENTITY_MISMATCH", "操作记录不属于当前工作区")
+        if record.get("kind") == "upload":
+            return {**_upload_result(record, workspace), "mutationRetried": False}
+        return {**_enrich_platform_operation(workspace, record), "mutationRetried": False}
+    if idempotency_key:
+        found = _lookup_idempotency(store, workspace, idempotency_key)
+        if found is None:
+            raise ApiError("API_OPERATION_NOT_FOUND", "未找到该幂等键对应的操作记录")
+        return found
+    raise ApiError("API_INPUT_INVALID", "查询操作记录需要 operationId 或 idempotencyKey")
+
+
+def _try_reconcile_unknown_page(store, client, incoming, result, operation):
+    """Reconcile a timed-out native PAGE upload without nativeAcceptedVersion using its frozen submission."""
+    folder = store.directory / "operations" / operation["operationId"]
+    path_hash = digest(incoming.path)
+    try:
+        submitted = (folder / ("submitted-" + path_hash + ".txt")).read_bytes().decode("utf-8")
+        candidate = json.loads((folder / ("submitted-native-" + path_hash + ".json")).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (
+        digest(submitted) != result.get("submittedHash")
+        or page_source.fingerprint(candidate) != result.get("submittedModelHash")
+    ):
+        return None
+    service = page_source.service_component(incoming.metadata)
+    incoming_version = incoming.metadata.get("nativeVersion") or incoming.metadata.get("versionMac")
+    if service:
+        if incoming.content != candidate.get("compScript") or not incoming_version:
+            return None
+        if client is not None:
+            return page_source.recover_upload_file(store, client, incoming, result, operation)
+        proof = {
+            "stage": "REMOTE_READBACK_VERIFIED",
+            "remoteHash": digest(incoming.content),
+            "nativeRemoteVersion": incoming_version,
+            "nativeReadbackHash": page_source.fingerprint({**candidate, "compScript": incoming.content}),
+            "sourceNormalized": False,
+        }
+        return incoming, submitted, proof
+    if incoming.metadata.get("pageSource") == page_source.ORIGIN:
+        try:
+            remote_model = page_source.model(incoming.content)
+        except (ValueError, TypeError, ApiError):
+            return None
+        if not incoming_version or not page_source.saved_model_matches(candidate, remote_model):
+            return None
+        if client is not None:
+            return page_source.recover_upload_file(store, client, incoming, result, operation)
+        proof = {
+            "stage": "REMOTE_READBACK_VERIFIED",
+            "remoteHash": digest(incoming.content),
+            "nativeRemoteVersion": incoming_version,
+            "nativeReadbackHash": page_source.fingerprint(remote_model),
+            "sourceNormalized": not page_source.native_page._same(candidate, remote_model),
+        }
+        return incoming, submitted, proof
+    if client is not None:
+        return page_source.recover_upload_file(store, client, incoming, result, operation)
+    return None
+
+
+def _try_reconcile_unknown_regular(store, incoming, result, operation):
+    """Reconcile a timed-out regular upload when remote canonical bytes match frozen submission."""
+    submitted_hash = result.get("submittedHash")
+    if not submitted_hash:
+        return None
+    expected_remote_hash = result.get("acceptedHash", submitted_hash)
+    if digest(incoming.content) != expected_remote_hash:
+        return None
+    folder = store.directory / "operations" / operation["operationId"]
+    path_hash = digest(incoming.path)
+    try:
+        submitted = (folder / ("submitted-" + path_hash + ".txt")).read_bytes().decode("utf-8")
+    except (OSError, ValueError):
+        return None
+    if digest(submitted) != submitted_hash:
+        return None
+    proof = {
+        "stage": "REMOTE_READBACK_VERIFIED",
+        "remoteHash": digest(incoming.content),
+    }
+    return incoming, submitted, proof
+
+
 def _publish_downloaded(store, client, files, **options):
-    """Rebase a previously accepted PAGE using its submitted source as the ancestor."""
-    targets = {
+    """Rebase previously accepted or timed-out uploads using their frozen submitted source as ancestor."""
+    if not files or not store.path.is_file():
+        return store.publish(files, **options)
+    files = list(files)
+    page_targets = {
         (item.path, item.metadata.get("nativeVersion") or item.metadata.get("versionMac")): position
         for position, item in enumerate(files)
         if item.kind == "page"
     }
-    if not targets or not store.path.is_file():
-        return store.publish(files, **options)
-    files = list(files)
+    by_path = {item.path: position for position, item in enumerate(files)}
     submitted = {}
     verified = []
     recovery = []
     for operation in store.history(100):
         if operation.get("kind") != "upload":
             continue
-        for result in operation["results"]:
-            version = result.get("nativeAcceptedVersion")
-            if (not version or result.get("pageProtocol") != "native-json"
-                    or result.get("stage") not in {"UNKNOWN", "REMOTE_ACKNOWLEDGED"}):
+        for result in operation.get("results", []):
+            stage = result.get("stage")
+            if stage not in {"UNKNOWN", "REMOTE_ACKNOWLEDGED"}:
                 continue
-            path = result["path"]
-            position = targets.pop((path, version), None)
-            if position is None:
+            path = result.get("path")
+            if not path or path in submitted:
                 continue
-            try:
-                accepted, original, proof = page_source.recover_upload_file(
-                    store, client, files[position], result, operation,
-                )
-            except ApiError as error:
-                recovery.append({"path": path, "operationId": operation["operationId"], "code": error.code})
-                continue
-            files[position] = accepted
-            submitted[path] = original
-            verified.append((operation, result, proof))
+            if result.get("pageProtocol") == "native-json":
+                version = result.get("nativeAcceptedVersion")
+                if version:
+                    position = page_targets.pop((path, version), None)
+                    if position is None:
+                        continue
+                    try:
+                        accepted, original, proof = page_source.recover_upload_file(
+                            store, client, files[position], result, operation,
+                        )
+                    except ApiError as error:
+                        recovery.append({"path": path, "operationId": operation["operationId"], "code": error.code})
+                        continue
+                else:
+                    if stage != "UNKNOWN":
+                        continue
+                    position = by_path.get(path)
+                    if position is None or files[position].kind != "page":
+                        continue
+                    try:
+                        matched = _try_reconcile_unknown_page(store, client, files[position], result, operation)
+                    except ApiError as error:
+                        recovery.append({"path": path, "operationId": operation["operationId"], "code": error.code})
+                        continue
+                    if matched is None:
+                        continue
+                    accepted, original, proof = matched
+                files[position] = accepted
+                submitted[path] = original
+                verified.append((operation, result, proof))
+            elif stage == "UNKNOWN":
+                position = by_path.get(path)
+                if position is None:
+                    continue
+                matched = _try_reconcile_unknown_regular(store, files[position], result, operation)
+                if matched is None:
+                    continue
+                accepted, original, proof = matched
+                files[position] = accepted
+                submitted[path] = original
+                verified.append((operation, result, proof))
 
     publication = store.publish(files, uploaded_content=submitted, **options)
     conflicts = {item["path"] for item in publication["conflicts"]}
@@ -239,9 +561,44 @@ def _publish_downloaded(store, client, files, **options):
         path, operation_id = result["path"], operation["operationId"]
         summary = {"path": path, "operationId": operation_id}
         if path in conflicts:
+            result.update(proof)
+            result.update(
+                stage="REMOTE_VERIFIED_LOCAL_CONFLICT",
+                platformResult="VERIFIED",
+                readbackStatus="VERIFIED",
+                localWrite="CONFLICT",
+                receiptStatus="CONFLICT",
+                code="API_LOCAL_AFTER_UPLOAD_CONFLICT",
+                message="平台已回读确认先前上传，本地合并存在冲突，保留本地修改",
+                recoveryActions=[
+                    recovery_action(
+                        "inspect-conflict",
+                        "查看本地与平台回读的冲突差异（远端已保存成功，切勿重复上传）",
+                        "api conflict",
+                        {"workspaceKey": store.workspace["workspaceKey"], "path": path},
+                        safe_to_retry=True,
+                    ),
+                    recovery_action(
+                        "resolve-conflict",
+                        "解决本地合并冲突并推进基线",
+                        "api resolve-conflict",
+                        {"workspaceKey": store.workspace["workspaceKey"], "path": path},
+                        safe_to_retry=False,
+                    ),
+                ],
+            )
+            updated_operations[operation_id] = operation
             summary["code"] = "API_LOCAL_AFTER_UPLOAD_CONFLICT"
+            summary["stage"] = "REMOTE_VERIFIED_LOCAL_CONFLICT"
         else:
             result.update(proof)
+            result.update(
+                platformResult="VERIFIED",
+                readbackStatus="VERIFIED",
+                localWrite="VERIFIED",
+                receiptStatus="VERIFIED",
+                recoveryActions=[],
+            )
             result.pop("code", None)
             result.pop("message", None)
             updated_operations[operation_id] = operation
@@ -618,12 +975,13 @@ UPLOAD_OPERATION_ID_PATTERN = r"^[0-9a-f]{32}$"
 SOURCE_HASH_PATTERN = r"^[0-9a-f]{64}$"
 
 
-def _upload_result(operation):
+def _upload_result(operation, workspace=None):
+    enriched = _enrich_upload_operation(workspace, operation) if workspace is not None else operation
     return {
-        **operation,
-        "complete": operation["stage"] == "REMOTE_READBACK_VERIFIED",
+        **enriched,
+        "complete": enriched["stage"] == "REMOTE_READBACK_VERIFIED",
         "uploaded": sum(
-            result["stage"] == "REMOTE_READBACK_VERIFIED" for result in operation["results"]
+            result["stage"] == "REMOTE_READBACK_VERIFIED" for result in enriched["results"]
         ),
         "platformFinalSubmit": "NOT_PERFORMED",
     }
@@ -637,7 +995,7 @@ def _existing_reviewed_upload(store, identity):
     if (record.get("kind") != "upload" or record.get("workspaceKey") != store.workspace["workspaceKey"]
             or record.get("requestHash") != identity["requestHash"]):
         raise ApiError("API_UPLOAD_OPERATION_MISMATCH", "操作编号已绑定其他上传候选")
-    return _upload_result(record)
+    return _upload_result(record, store.workspace)
 
 
 def _reviewed_upload_identity(workspace, payload):
@@ -654,9 +1012,8 @@ def _reviewed_upload_identity(workspace, payload):
         raise ApiError("API_INPUT_INVALID", "审阅上传需要互不重复的精确路径及逐项已审阅的 SHA-256")
     if payload.get("confirm") is not True:
         raise ApiError("API_CONFIRMATION_REQUIRED", "上传会修改开发平台，请确认本次上传对象")
-    if set(payload) - {"operationId", "paths", "expectedHashes", "remark", "confirm"} or not isinstance(
-        payload.get("remark", ""), str
-    ):
+    allowed = {"operationId", "paths", "expectedHashes", "remark", "confirm", "idempotencyKey", "idempotency_key", "allowInitialSave", "initialSave"}
+    if set(payload) - allowed or not isinstance(payload.get("remark", ""), str):
         raise ApiError("API_INPUT_INVALID", "审阅上传包含未支持的参数或备注")
     identity = {"operationId": operation_id, "workspaceKey": workspace["workspaceKey"],
                 "serverUrl": settings(workspace)["serverUrl"]}
@@ -674,6 +1031,8 @@ def upload(workspace, client, payload, *, reviewed=False):
     require_enabled(workspace)
     store = ApiStore(workspace)
     directory, _ = api_paths(workspace)
+    idempotency_key = _extract_idempotency_key(payload)
+    initial_save = bool(payload.get("allowInitialSave") or payload.get("initialSave"))
     if reviewed:
         identity = _reviewed_upload_identity(workspace, payload)
         if identity["serverUrl"] != client.root_url:
@@ -683,7 +1042,7 @@ def upload(workspace, client, payload, *, reviewed=False):
             return existing
         paths, expected = payload["paths"], payload["expectedHashes"]
     else:
-        identity = {"operationId": uuid.uuid4().hex}
+        identity = {"operationId": uuid.uuid4().hex, "workspaceKey": workspace["workspaceKey"]}
         paths = payload.get("paths")
         if paths is None:
             paths = [
@@ -706,324 +1065,491 @@ def upload(workspace, client, payload, *, reviewed=False):
         if payload.get("confirm") is not True:
             raise ApiError("API_CONFIRMATION_REQUIRED", "上传会修改开发平台，请确认本次上传对象")
     remark = payload.get("remark", "").strip()
-    operation = {
-        **identity,
-        "kind": "upload",
-        "paths": paths,
-        "stage": "PREPARED",
-        "results": [],
-    }
-    if remark:
-        operation["remark"] = remark
-    with file_lock(directory / "sync.lock"):
-        if reviewed:
-            existing = _existing_reviewed_upload(store, identity)
-            if existing is not None:
-                return existing
-        store._receipt(operation)
-        from .content import validate_candidate
-
-        try:
-            assert_writable(workspace, paths)
-            native_pages = {}
-            # Validate every selected object before the first platform mutation.
-            for path in paths:
-                current = store.read(path)
-                if reviewed and current["metadata"].get("sourceType") == "module-parameter":
-                    raise ApiError("API_MODULE_UPLOAD_PREVIEW_REQUIRED", "模块参数需使用模块参数上传预览与确认流程")
-                if expected.get(path) and current["sourceHash"] != expected[path]:
-                    raise ApiError("API_SOURCE_STALE", "确认上传后本地源码发生变化")
-                if current["readonly"] or current["metadata"]["sourceType"] not in UPLOADS:
-                    raise ApiError("API_SOURCE_READONLY", "选择包含继承或不可上传资料")
-                validate_candidate(path, current["metadata"], store.baseline(path), current["content"])
-                if page_source.service_component(current["metadata"]) or page_source.structured(current["metadata"], path):
-                    native_pages[path] = page_source.check_before_upload(client, current, store.baseline(path))
-                if current["metadata"].get("remoteDeleted"):
-                    raise ApiError("API_REMOTE_DELETED", "远端已删除的对象不能作为现有对象上传")
-        except ApiError as error:
+    request_hash = identity.get("requestHash") or digest(
+        json.dumps([workspace["workspaceKey"], paths, expected, remark, initial_save], sort_keys=True)
+    )
+    operation = _enrich_upload_operation(
+        workspace,
+        {
+            **identity,
+            "workspaceKey": workspace["workspaceKey"],
+            "sourceMode": "api",
+            "kind": "upload",
+            "paths": paths,
+            "stage": "PREPARED",
+            "results": [],
+            **({"remark": remark} if remark else {}),
+        },
+    )
+    with platform_mutation(workspace["workspaceKey"], "upload", operationId=operation["operationId"], paths=paths) as mutation:
+        with file_lock(directory / "sync.lock"):
             if reviewed:
-                operation.update(stage="REJECTED_BEFORE_WRITE", error={"code": error.code, "message": str(error)})
-                store._receipt(operation)
-            raise
-        for path in paths:
-            result = {"path": path, "stage": "PRECHECK"}
-            operation["results"].append(result)
+                existing = _existing_reviewed_upload(store, identity)
+                if existing is not None:
+                    return existing
+            if idempotency_key:
+                existing = _lookup_idempotency(store, workspace, idempotency_key, kind="upload", request_hash=request_hash)
+                if existing is not None:
+                    return existing
             store._receipt(operation)
+            mutation["state"] = "PREPARED"
+            from .content import validate_candidate
+
             try:
-                current = store.read(path)
-                if reviewed and current["sourceHash"] != expected[path]:
-                    raise ApiError("API_SOURCE_STALE", "上传前本地源码发生变化，请重新审阅")
-                kind = current["metadata"]["sourceType"]
-                if current["sourceHash"] == current["baseHash"]:
-                    result["stage"] = "UNCHANGED"
-                    continue
-                if path in native_pages:
-                    page_source.finish_upload(store, client, current, result, operation, native_pages[path],
-                                              expected_source_hash=expected[path] if reviewed else None)
-                    continue
-                remote = fetch_object(client, current["metadata"])
-                main = [item for item in remote if item.kind == kind]
-                if len(main) != 1 or main[0].path != path:
-                    raise ApiError(
-                        "API_REMOTE_PATH_CHANGED",
-                        "平台对象路径已变化，未合并或上传；请先核对对象迁移",
-                    )
-                merged = store.publish(remote)
-                if merged["conflicts"]:
-                    raise ApiError(
-                        "API_MERGE_CONFLICT", "本地与平台有冲突，请先解决冲突"
-                    )
-                current = store.read(path)
-                m = current["metadata"]
-                if current["sourceHash"] == current["baseHash"]:
-                    result["stage"] = "ALREADY_REMOTE"
-                    continue
-                if reviewed and current["sourceHash"] != expected[path]:
-                    raise ApiError("API_SOURCE_STALE", "合并后的源码已变化，请重新审阅合并结果")
-                # Match the official routes: table identity is in native JSON;
-                # views use the exact PKID together with their view ID.
-                if kind == "view" and (
-                    type(m.get("pkid")) is not int or m["pkid"] <= 0
-                ):
-                    raise ApiError("API_IDENTITY_MISSING", "视图缺少明确的PKID，未上传")
-                validate_candidate(path, m, store.baseline(path), current["content"])
-                endpoint, keys = UPLOADS[kind]
-                form = {key: m.get(key, "") for key in keys}
-                form["base64"] = quote(
-                    base64.b64encode(current["content"].encode("utf-8")).decode(),
-                    safe="",
-                )
-                result.update(
-                    stage="REMOTE_REQUEST_PREPARED",
-                    beforeHash=current["baseHash"],
-                    submittedHash=current["sourceHash"],
-                )
-                atomic_text(
-                    directory
-                    / "operations"
-                    / operation["operationId"]
-                    / ("submitted-" + digest(path) + ".txt"),
-                    current["content"],
-                )
-                store._receipt(operation)
+                assert_writable(workspace, paths)
+                native_pages = {}
+                # Validate every selected object before the first platform mutation.
+                for path in paths:
+                    current = store.read(path)
+                    if reviewed and current["metadata"].get("sourceType") == "module-parameter":
+                        raise ApiError("API_MODULE_UPLOAD_PREVIEW_REQUIRED", "模块参数需使用模块参数上传预览与确认流程")
+                    if expected.get(path) and current["sourceHash"] != expected[path]:
+                        raise ApiError("API_SOURCE_STALE", "确认上传后本地源码发生变化")
+                    if current["readonly"] or current["metadata"]["sourceType"] not in UPLOADS:
+                        raise ApiError("API_SOURCE_READONLY", "选择包含继承或不可上传资料")
+                    validate_candidate(path, current["metadata"], store.baseline(path), current["content"])
+                    if page_source.service_component(current["metadata"]) or page_source.structured(current["metadata"], path):
+                        native_pages[path] = page_source.check_before_upload(
+                            client, current, store.baseline(path), initial_save=initial_save, store=store,
+                        )
+                    if current["metadata"].get("remoteDeleted"):
+                        raise ApiError("API_REMOTE_DELETED", "远端已删除的对象不能作为现有对象上传")
+            except ApiError as error:
+                mutation["state"] = "REJECTED"
                 if reviewed:
-                    assert_writable(workspace, [path])
-                if store.read(path)["sourceHash"] != result["submittedHash"]:
-                    raise ApiError("API_SOURCE_STALE", "上传前本地源码发生变化")
-                result["stage"] = "REMOTE_REQUEST_STARTED"
+                    operation.update(stage="REJECTED_BEFORE_WRITE", error={"code": error.code, "message": str(error)})
+                    operation = _enrich_upload_operation(workspace, operation)
+                    store._receipt(operation)
+                raise
+            if idempotency_key:
+                operation["idempotencyKeyHash"] = _save_idempotency(
+                    store, workspace, idempotency_key, operation["operationId"], kind="upload", request_hash=request_hash,
+                )
+            for path in paths:
+                result = {"path": path, "stage": "PRECHECK"}
+                operation["results"].append(result)
                 store._receipt(operation)
-                response_error = None
                 try:
-                    response = client.request(
-                        "/develop/vscode/source/upload/" + endpoint, form=form
+                    current = store.read(path)
+                    if reviewed and current["sourceHash"] != expected[path]:
+                        raise ApiError("API_SOURCE_STALE", "上传前本地源码发生变化，请重新审阅")
+                    kind = current["metadata"]["sourceType"]
+                    if current["sourceHash"] == current["baseHash"] and not (initial_save and path in native_pages):
+                        result["stage"] = "UNCHANGED"
+                        continue
+                    if path in native_pages:
+                        mutation["state"] = "WRITE_STARTED"
+                        page_source.finish_upload(
+                            store, client, current, result, operation, native_pages[path],
+                            expected_source_hash=expected[path] if reviewed else None,
+                            allow_initial_save=initial_save,
+                        )
+                        continue
+                    remote = fetch_object(client, current["metadata"])
+                    main = [item for item in remote if item.kind == kind]
+                    if len(main) != 1 or main[0].path != path:
+                        raise ApiError(
+                            "API_REMOTE_PATH_CHANGED",
+                            "平台对象路径已变化，未合并或上传；请先核对对象迁移",
+                        )
+                    merged = store.publish(remote)
+                    if merged["conflicts"]:
+                        raise ApiError(
+                            "API_MERGE_CONFLICT", "本地与平台有冲突，请先解决冲突"
+                        )
+                    current = store.read(path)
+                    m = current["metadata"]
+                    if current["sourceHash"] == current["baseHash"]:
+                        result["stage"] = "ALREADY_REMOTE"
+                        continue
+                    if reviewed and current["sourceHash"] != expected[path]:
+                        raise ApiError("API_SOURCE_STALE", "合并后的源码已变化，请重新审阅合并结果")
+                    # Match the official routes: table identity is in native JSON;
+                    # views use the exact PKID together with their view ID.
+                    if kind == "view" and (
+                        type(m.get("pkid")) is not int or m["pkid"] <= 0
+                    ):
+                        raise ApiError("API_IDENTITY_MISSING", "视图缺少明确的PKID，未上传")
+                    validate_candidate(path, m, store.baseline(path), current["content"])
+                    endpoint, keys = UPLOADS[kind]
+                    form = {key: m.get(key, "") for key in keys}
+                    form["base64"] = quote(
+                        base64.b64encode(current["content"].encode("utf-8")).decode(),
+                        safe="",
                     )
-                except ApiError as error:
-                    if error.code in {
-                        "API_CONNECTION_FAILED",
-                        "API_RESPONSE_INVALID",
-                        "API_HTTP_ERROR",
-                    }:
-                        response_error = error
-                    else:
-                        result["stage"] = "REMOTE_REJECTED"
-                        raise
-                else:
-                    accepted = files_from_item(
-                        m,
-                        response.get("item") if isinstance(response, dict) else None,
-                        expected_path=path,
-                    )
-                    accepted_main = next(x for x in accepted if x.path == path)
                     result.update(
-                        stage="REMOTE_ACKNOWLEDGED",
-                        acceptedHash=digest(accepted_main.content),
-                        sourceNormalized=accepted_main.content != current["content"],
+                        stage="REMOTE_REQUEST_PREPARED",
+                        beforeHash=current["baseHash"],
+                        submittedHash=current["sourceHash"],
                     )
                     atomic_text(
-                        directory / "operations" / operation["operationId"]
-                        / ("accepted-" + digest(path) + ".txt"),
-                        accepted_main.content,
+                        directory
+                        / "operations"
+                        / operation["operationId"]
+                        / ("submitted-" + digest(path) + ".txt"),
+                        current["content"],
                     )
                     store._receipt(operation)
-                # A timeout is an unknown result. Read the remote object; never retry its POST.
-                verified = fetch_object(client, m)
-                exact = [x for x in verified if x.path == path]
-                if (
-                    len(exact) != 1
-                    or digest(exact[0].content)
-                    != result.get("acceptedHash", result["submittedHash"])
-                ):
-                    if response_error:
+                    if reviewed:
+                        assert_writable(workspace, [path])
+                    if store.read(path)["sourceHash"] != result["submittedHash"]:
+                        raise ApiError("API_SOURCE_STALE", "上传前本地源码发生变化")
+                    result["stage"] = "REMOTE_REQUEST_STARTED"
+                    mutation["state"] = "WRITE_STARTED"
+                    store._receipt(operation)
+                    response_error = None
+                    try:
+                        response = client.request(
+                            "/develop/vscode/source/upload/" + endpoint, form=form
+                        )
+                    except ApiError as error:
+                        if error.code in {
+                            "API_CONNECTION_FAILED",
+                            "API_RESPONSE_INVALID",
+                            "API_HTTP_ERROR",
+                        }:
+                            response_error = error
+                        else:
+                            result["stage"] = "REMOTE_REJECTED"
+                            raise
+                    else:
+                        accepted = files_from_item(
+                            m,
+                            response.get("item") if isinstance(response, dict) else None,
+                            expected_path=path,
+                        )
+                        accepted_main = next(x for x in accepted if x.path == path)
+                        result.update(
+                            stage="REMOTE_ACKNOWLEDGED",
+                            acceptedHash=digest(accepted_main.content),
+                            sourceNormalized=accepted_main.content != current["content"],
+                        )
+                        atomic_text(
+                            directory / "operations" / operation["operationId"]
+                            / ("accepted-" + digest(path) + ".txt"),
+                            accepted_main.content,
+                        )
+                        store._receipt(operation)
+                    # A timeout is an unknown result. Read the remote object; never retry its POST.
+                    verified = fetch_object(client, m)
+                    exact = [x for x in verified if x.path == path]
+                    if (
+                        len(exact) != 1
+                        or digest(exact[0].content)
+                        != result.get("acceptedHash", result["submittedHash"])
+                    ):
+                        if response_error:
+                            raise ApiError(
+                                "API_REMOTE_RESULT_UNKNOWN",
+                                "上传应答未知且回读未确认，不自动重试；请检查操作记录",
+                            ) from response_error
                         raise ApiError(
-                            "API_REMOTE_RESULT_UNKNOWN",
-                            "上传应答未知且回读未确认，不自动重试；请检查操作记录",
-                        ) from response_error
-                    raise ApiError(
-                        "API_UPLOAD_READBACK_MISMATCH",
-                        "平台回读与上传应答的源码不同，未标记上传成功",
+                            "API_UPLOAD_READBACK_MISMATCH",
+                            "平台回读与上传应答的源码不同，未标记上传成功",
+                        )
+                    published = store.publish(
+                        verified, uploaded_content={path: current["content"]}
                     )
-                published = store.publish(
-                    verified, uploaded_content={path: current["content"]}
-                )
-                if published["conflicts"]:
-                    raise ApiError(
-                        "API_LOCAL_AFTER_UPLOAD_CONFLICT",
-                        "平台已回读，但本地更新冲突，请检查操作记录",
+                    if published["conflicts"]:
+                        result.update(
+                            remoteHash=digest(exact[0].content),
+                            localConflicts=published["conflicts"],
+                        )
+                        raise ApiError(
+                            "API_LOCAL_AFTER_UPLOAD_CONFLICT",
+                            "平台已回读，但本地更新冲突，请检查操作记录",
+                        )
+                    result.update(
+                        stage="REMOTE_READBACK_VERIFIED",
+                        remoteHash=digest(exact[0].content),
+                        platformResult="VERIFIED",
+                        readbackStatus="VERIFIED",
+                        localWrite="VERIFIED",
+                        receiptStatus="VERIFIED",
+                        recoveryActions=[],
                     )
-                result.update(
-                    stage="REMOTE_READBACK_VERIFIED",
-                    remoteHash=digest(exact[0].content),
-                )
-            except ApiError as error:
-                unknown = result.get("stage") in {
-                    "REMOTE_REQUEST_STARTED",
-                    "REMOTE_ACKNOWLEDGED",
-                }
-                result.update(
-                    stage="UNKNOWN" if unknown else "FAILED",
-                    code=error.code,
-                    message=str(error),
-                )
-                break
-            finally:
-                store._receipt(operation)
-        _save_upload_result(store, operation)
-        from .index import update
+                except ApiError as error:
+                    if error.code == "API_LOCAL_AFTER_UPLOAD_CONFLICT":
+                        result.update(
+                            stage="REMOTE_VERIFIED_LOCAL_CONFLICT",
+                            platformResult="VERIFIED",
+                            readbackStatus="VERIFIED",
+                            localWrite="CONFLICT",
+                            receiptStatus="CONFLICT",
+                            code=error.code,
+                            message=str(error),
+                            recoveryActions=result.get("recoveryActions") or [
+                                recovery_action(
+                                    "inspect-conflict",
+                                    "查看本地与平台回读的冲突差异（远端已保存成功，切勿重复上传）",
+                                    "api conflict",
+                                    {"workspaceKey": workspace["workspaceKey"], "path": path},
+                                    safe_to_retry=True,
+                                ),
+                                recovery_action(
+                                    "resolve-conflict",
+                                    "解决本地合并冲突并推进基线",
+                                    "api resolve-conflict",
+                                    {"workspaceKey": workspace["workspaceKey"], "path": path},
+                                    safe_to_retry=False,
+                                ),
+                            ],
+                        )
+                    else:
+                        unknown = result.get("stage") in {
+                            "REMOTE_REQUEST_STARTED",
+                            "REMOTE_ACKNOWLEDGED",
+                        }
+                        result.update(
+                            stage="UNKNOWN" if unknown else "FAILED",
+                            code=error.code,
+                            message=str(error),
+                            platformResult="UNKNOWN" if unknown else "FAILED",
+                            readbackStatus="UNKNOWN" if unknown else "NOT_PERFORMED",
+                            localWrite="NOT_STARTED",
+                            receiptStatus="UNKNOWN" if unknown else "FAILED",
+                            recoveryActions=(
+                                [
+                                    recovery_action(
+                                        "verify-upload",
+                                        "按原操作编号回读核验平台上传结果（不重发写入）",
+                                        "api verify-upload",
+                                        {"workspaceKey": workspace["workspaceKey"], "operationId": operation["operationId"]},
+                                        safe_to_retry=True,
+                                    )
+                                ]
+                                if unknown
+                                else [
+                                    recovery_action(
+                                        "inspect-status",
+                                        "核对本地源码状态后重新审阅",
+                                        "api status",
+                                        {"workspaceKey": workspace["workspaceKey"]},
+                                        safe_to_retry=True,
+                                    )
+                                ]
+                            ),
+                        )
+                    break
+                finally:
+                    store._receipt(operation)
+            _save_upload_result(store, operation)
+            from .index import update
 
-        update(workspace, paths)
-    return _upload_result(operation)
+            update(workspace, paths)
+    return _upload_result(operation, workspace)
 
 
 def sync_database(workspace, client, payload):
-    source = target(workspace, payload)
-    store = ApiStore(workspace)
-    m = source["metadata"]
-    kind = m["sourceType"]
-    if kind not in {"table", "view"}:
-        raise ApiError("API_INPUT_INVALID", "只支持表/视图结构同步")
-    if payload.get("confirm") is not True:
-        raise ApiError(
-            "API_CONFIRMATION_REQUIRED",
-            "结构同步会在开发平台执行数据库DDL，需要明确确认",
-        )
-    assert_writable(workspace, [source["path"]])
-    if source["sourceHash"] != source["baseHash"]:
-        raise ApiError("API_LOCAL_MODIFIED", "请先上传并回读当前结构修改")
-    pkid = m.get("pkid")
-    if type(pkid) is not int:
-        raise ApiError("API_IDENTITY_MISSING", "结构缺少数值pkid，不能执行结构同步")
-    operation = {
-        "operationId": uuid.uuid4().hex,
-        "kind": "database-structure",
-        "path": source["path"],
-        "pkid": pkid,
-        "stage": "REMOTE_REQUEST_STARTED",
-    }
-    store._receipt(operation)
-    endpoint = "/develop/systems/" + (
-        "tables/createTable.htm" if kind == "table" else "views/createView.htm"
-    )
-    try:
-        client.request(endpoint, form={"pkid": str(pkid)})
-        operation["stage"] = "PLATFORM_ACKNOWLEDGED"
-        operation["databaseVerification"] = "NOT_PERFORMED"
-    except ApiError as error:
-        operation.update(
-            stage="UNKNOWN"
-            if error.code
-            in {"API_CONNECTION_FAILED", "API_RESPONSE_INVALID", "API_HTTP_ERROR"}
-            else "FAILED",
-            code=error.code,
-            message=str(error),
-        )
-        raise
-    finally:
-        store._receipt(operation)
-    return operation
+    idempotency_key = _extract_idempotency_key(payload)
+    with platform_mutation(workspace["workspaceKey"], "database-structure", path=payload.get("path"),
+                           **({"idempotencyKey": idempotency_key} if idempotency_key else {})) as mutation:
+        source = target(workspace, payload)
+        store = ApiStore(workspace)
+        m = source["metadata"]
+        kind = m["sourceType"]
+        if kind not in {"table", "view"}:
+            raise ApiError("API_INPUT_INVALID", "只支持表/视图结构同步")
+        if payload.get("confirm") is not True:
+            raise ApiError(
+                "API_CONFIRMATION_REQUIRED",
+                "结构同步会在开发平台执行数据库DDL，需要明确确认",
+            )
+        assert_writable(workspace, [source["path"]])
+        if source["sourceHash"] != source["baseHash"]:
+            raise ApiError("API_LOCAL_MODIFIED", "请先上传并回读当前结构修改")
+        pkid = m.get("pkid")
+        if type(pkid) is not int:
+            raise ApiError("API_IDENTITY_MISSING", "结构缺少数值pkid，不能执行结构同步")
+        request_hash = digest(json.dumps([workspace["workspaceKey"], source["path"], pkid], sort_keys=True))
+        with file_lock(store.directory / "sync.lock"):
+            if idempotency_key:
+                existing = _lookup_idempotency(
+                    store, workspace, idempotency_key, kind="database-structure", request_hash=request_hash,
+                )
+                if existing is not None:
+                    return existing
+            op_id = uuid.uuid4().hex
+            operation = _enrich_platform_operation(
+                workspace,
+                {
+                    "operationId": op_id,
+                    "workspaceKey": workspace["workspaceKey"],
+                    "sourceMode": "api",
+                    "kind": "database-structure",
+                    "path": source["path"],
+                    "pkid": pkid,
+                    "beforeHash": source["sourceHash"],
+                    "afterHash": source["sourceHash"],
+                    "stage": "REMOTE_REQUEST_STARTED",
+                },
+                mutation="WRITE_STARTED",
+            )
+            if idempotency_key:
+                operation["idempotencyKeyHash"] = _save_idempotency(
+                    store, workspace, idempotency_key, op_id, kind="database-structure", request_hash=request_hash,
+                )
+            mutation.update(state="WRITE_STARTED", operationId=op_id)
+            store._receipt(operation)
+            endpoint = "/develop/systems/" + (
+                "tables/createTable.htm" if kind == "table" else "views/createView.htm"
+            )
+            try:
+                client.request(endpoint, form={"pkid": str(pkid)})
+                operation["stage"] = "PLATFORM_ACKNOWLEDGED"
+                operation["databaseVerification"] = "NOT_PERFORMED"
+                operation = _enrich_platform_operation(workspace, operation, mutation="WRITE_STARTED")
+            except ApiError as error:
+                operation.update(
+                    stage="UNKNOWN"
+                    if error.code
+                    in {"API_CONNECTION_FAILED", "API_RESPONSE_INVALID", "API_HTTP_ERROR"}
+                    else "FAILED",
+                    code=error.code,
+                    message=str(error),
+                )
+                operation = _enrich_platform_operation(workspace, operation, mutation="WRITE_STARTED")
+                raise
+            finally:
+                store._receipt(operation)
+            return operation
 
 
 def create_function(workspace, client, payload):
     """Create an official procedure function and fetch its exact server representation."""
-    for key in ("procedureId", "funId", "funName", "dataSourceId"):
-        if not isinstance(payload.get(key), str) or not payload[key].strip():
-            raise ApiError("API_INPUT_INVALID", key + "不能为空")
-    if len(payload["funName"].encode("utf-8")) > 400:
-        raise ApiError("API_INPUT_INVALID", "函数描述不能超过400字节")
-    if any(type(payload.get(key)) is not bool for key in ("isTran", "isReturn")):
-        raise ApiError("API_INPUT_INVALID", "事务/返回值标记必须为布尔值")
-    if payload.get("confirm") is not True:
-        raise ApiError(
-            "API_CONFIRMATION_REQUIRED", "创建过程函数会修改平台，需要明确确认"
+    idempotency_key = _extract_idempotency_key(payload)
+    with platform_mutation(
+        workspace["workspaceKey"],
+        "create-function",
+        procedureId=payload.get("procedureId"),
+        funId=payload.get("funId"),
+        dataSourceId=payload.get("dataSourceId"),
+        **({"idempotencyKey": idempotency_key} if idempotency_key else {}),
+    ) as mutation:
+        for key in ("procedureId", "funId", "funName", "dataSourceId"):
+            if not isinstance(payload.get(key), str) or not payload[key].strip():
+                raise ApiError("API_INPUT_INVALID", key + "不能为空")
+        if len(payload["funName"].encode("utf-8")) > 400:
+            raise ApiError("API_INPUT_INVALID", "函数描述不能超过400字节")
+        if any(type(payload.get(key)) is not bool for key in ("isTran", "isReturn")):
+            raise ApiError("API_INPUT_INVALID", "事务/返回值标记必须为布尔值")
+        if payload.get("confirm") is not True:
+            raise ApiError(
+                "API_CONFIRMATION_REQUIRED", "创建过程函数会修改平台，需要明确确认"
+            )
+        ds = payload["dataSourceId"]
+        if ds not in active_scope(workspace)["dataSourceIds"]:
+            raise ApiError("API_SOURCE_OUT_OF_SCOPE", "过程包不在当前项目选定的数据源内")
+        store = ApiStore(workspace)
+        request_hash = digest(
+            json.dumps(
+                [
+                    workspace["workspaceKey"],
+                    ds,
+                    payload["procedureId"],
+                    payload["funId"],
+                    payload["funName"],
+                    payload["isTran"],
+                    payload["isReturn"],
+                ],
+                sort_keys=True,
+            )
         )
-    ds = payload["dataSourceId"]
-    if ds not in active_scope(workspace)["dataSourceIds"]:
-        raise ApiError("API_SOURCE_OUT_OF_SCOPE", "过程包不在当前项目选定的数据源内")
-    from .download import paged
+        if idempotency_key:
+            existing = _lookup_idempotency(
+                store, workspace, idempotency_key, kind="create-function", request_hash=request_hash,
+            )
+            if existing is not None:
+                return existing
+        from .download import paged
 
-    procedures = paged(client, BASE + "getProcedures.htm", {"dataSourceId": ds})
-    packages = [
-        x for x in procedures if str(x.get("procedureId")) == payload["procedureId"]
-    ]
-    if len(packages) != 1:
-        raise ApiError("API_IDENTITY_AMBIGUOUS", "未找到唯一过程包")
-    package = packages[0]
-    if str(package.get("dataSourceId", ds)) != ds:
-        raise ApiError("API_IDENTITY_MISMATCH", "过程包数据源不匹配")
-    from .download import function_files, required
-    required(package, ("subPath", "procedureId"))
-    prospective = function_files({"funId": payload["funId"], "funScript": ""}, ds,
-                                 package["subPath"], package["procedureId"])
-    assert_writable(workspace, [item.path for item in prospective])
-    if any(
-        str(x.get("funId")) == payload["funId"] for x in records(package.get("funs"))
-    ):
-        raise ApiError("API_SOURCE_EXISTS", "同名函数已存在，请编辑现有函数")
-    store = ApiStore(workspace)
-    operation = {
-        "operationId": uuid.uuid4().hex,
-        "kind": "create-function",
-        "stage": "REMOTE_REQUEST_STARTED",
-        "procedureId": payload["procedureId"],
-        "funId": payload["funId"],
-        "dataSourceId": ds,
-    }
-    store._receipt(operation)
-    form = {k: payload[k] for k in ("procedureId", "funId", "funName")}
-    form.update(
-        opt="new",
-        isTran="1" if payload["isTran"] else "0",
-        isReturn="1" if payload["isReturn"] else "0",
-    )
-    try:
-        client.request("/develop/procedure/admin/saveFunInfo.htm", form=form)
-        files = fetch_object(
-            client,
-            {
-                "sourceType": "procedure",
-                "procedureId": payload["procedureId"],
-                "funId": payload["funId"],
-                "dataSourceId": ds,
-                "subPath": package["subPath"],
-            },
-        )
-        operation["publication"] = store.publish(files)
-        operation["stage"] = "REMOTE_READBACK_VERIFIED"
-        from .index import update
+        procedures = paged(client, BASE + "getProcedures.htm", {"dataSourceId": ds})
+        packages = [
+            x for x in procedures if str(x.get("procedureId")) == payload["procedureId"]
+        ]
+        if len(packages) != 1:
+            raise ApiError("API_IDENTITY_AMBIGUOUS", "未找到唯一过程包")
+        package = packages[0]
+        if str(package.get("dataSourceId", ds)) != ds:
+            raise ApiError("API_IDENTITY_MISMATCH", "过程包数据源不匹配")
+        from .download import function_files, required
+        required(package, ("subPath", "procedureId"))
+        prospective = function_files({"funId": payload["funId"], "funScript": ""}, ds,
+                                     package["subPath"], package["procedureId"])
+        assert_writable(workspace, [item.path for item in prospective])
+        if any(
+            str(x.get("funId")) == payload["funId"] for x in records(package.get("funs"))
+        ):
+            raise ApiError("API_SOURCE_EXISTS", "同名函数已存在，请编辑现有函数")
+        with file_lock(store.directory / "sync.lock"):
+            if idempotency_key:
+                existing = _lookup_idempotency(
+                    store, workspace, idempotency_key, kind="create-function", request_hash=request_hash,
+                )
+                if existing is not None:
+                    return existing
+            op_id = uuid.uuid4().hex
+            operation = _enrich_platform_operation(
+                workspace,
+                {
+                    "operationId": op_id,
+                    "workspaceKey": workspace["workspaceKey"],
+                    "sourceMode": "api",
+                    "kind": "create-function",
+                    "stage": "REMOTE_REQUEST_STARTED",
+                    "procedureId": payload["procedureId"],
+                    "funId": payload["funId"],
+                    "dataSourceId": ds,
+                },
+                mutation="WRITE_STARTED",
+            )
+            if idempotency_key:
+                operation["idempotencyKeyHash"] = _save_idempotency(
+                    store, workspace, idempotency_key, op_id, kind="create-function", request_hash=request_hash,
+                )
+            mutation.update(state="WRITE_STARTED", operationId=op_id)
+            store._receipt(operation)
+            form = {k: payload[k] for k in ("procedureId", "funId", "funName")}
+            form.update(
+                opt="new",
+                isTran="1" if payload["isTran"] else "0",
+                isReturn="1" if payload["isReturn"] else "0",
+            )
+            try:
+                client.request("/develop/procedure/admin/saveFunInfo.htm", form=form)
+                files = fetch_object(
+                    client,
+                    {
+                        "sourceType": "procedure",
+                        "procedureId": payload["procedureId"],
+                        "funId": payload["funId"],
+                        "dataSourceId": ds,
+                        "subPath": package["subPath"],
+                    },
+                )
+                operation["publication"] = store.publish(files)
+                operation["stage"] = "REMOTE_READBACK_VERIFIED"
+                if files:
+                    operation["path"] = files[0].path
+                    operation["afterHash"] = digest(files[0].content)
+                operation = _enrich_platform_operation(workspace, operation, mutation="WRITE_STARTED")
+                from .index import update
 
-        update(workspace, [x.path for x in files])
-    except ApiError as error:
-        operation.update(
-            stage="UNKNOWN"
-            if error.code
-            in {"API_CONNECTION_FAILED", "API_RESPONSE_INVALID", "API_HTTP_ERROR"}
-            else "FAILED",
-            code=error.code,
-            message=str(error),
-        )
-        raise
-    finally:
-        store._receipt(operation)
-    return operation
+                update(workspace, [x.path for x in files])
+            except ApiError as error:
+                operation.update(
+                    stage="UNKNOWN"
+                    if error.code
+                    in {"API_CONNECTION_FAILED", "API_RESPONSE_INVALID", "API_HTTP_ERROR"}
+                    else "FAILED",
+                    code=error.code,
+                    message=str(error),
+                )
+                operation = _enrich_platform_operation(workspace, operation, mutation="WRITE_STARTED")
+                raise
+            finally:
+                store._receipt(operation)
+            return operation
 
 
 def verify_upload(workspace, client, operation_id):
@@ -1038,7 +1564,7 @@ def verify_upload(workspace, client, operation_id):
         ):
             raise ApiError("API_IDENTITY_MISMATCH", "原上传操作不属于当前工作区或平台地址")
         if operation["stage"] == "REJECTED_BEFORE_WRITE":
-            return {**_upload_result(operation), "mutationRetried": False}
+            return {**_upload_result(operation, workspace), "mutationRetried": False}
         for result in operation["results"]:
             if result.get("stage") not in {
                 "UNKNOWN",
@@ -1051,7 +1577,15 @@ def verify_upload(workspace, client, operation_id):
                 try:
                     page_source.finish_upload(store, client, source, result, operation)
                 except ApiError as error:
-                    result.update(stage="UNKNOWN", code=error.code, message=str(error))
+                    if error.code != "API_LOCAL_AFTER_UPLOAD_CONFLICT":
+                        result.update(
+                            stage="UNKNOWN",
+                            code=error.code,
+                            message=str(error),
+                            platformResult="UNKNOWN",
+                            readbackStatus="UNKNOWN",
+                            receiptStatus="UNKNOWN",
+                        )
                 store._receipt(operation)
                 continue
             files = fetch_object(client, source["metadata"])
@@ -1068,12 +1602,49 @@ def verify_upload(workspace, client, operation_id):
                 published = store.publish(
                     files, uploaded_content={result["path"]: submitted}
                 )
-                result["stage"] = "REMOTE_READBACK_VERIFIED"
                 result["remoteHash"] = digest(exact[0].content)
                 result["localConflicts"] = published["conflicts"]
+                if published["conflicts"]:
+                    result.update(
+                        stage="REMOTE_VERIFIED_LOCAL_CONFLICT",
+                        platformResult="VERIFIED",
+                        readbackStatus="VERIFIED",
+                        localWrite="CONFLICT",
+                        receiptStatus="CONFLICT",
+                        code="API_LOCAL_AFTER_UPLOAD_CONFLICT",
+                        message="平台已回读确认先前上传，本地合并存在冲突，保留本地修改",
+                        recoveryActions=[
+                            recovery_action(
+                                "inspect-conflict",
+                                "查看本地与平台回读的冲突差异（远端已保存成功，切勿重复上传）",
+                                "api conflict",
+                                {"workspaceKey": workspace["workspaceKey"], "path": result["path"]},
+                                safe_to_retry=True,
+                            ),
+                            recovery_action(
+                                "resolve-conflict",
+                                "解决本地合并冲突并推进基线",
+                                "api resolve-conflict",
+                                {"workspaceKey": workspace["workspaceKey"], "path": result["path"]},
+                                safe_to_retry=False,
+                            ),
+                        ],
+                    )
+                else:
+                    result.update(
+                        stage="REMOTE_READBACK_VERIFIED",
+                        platformResult="VERIFIED",
+                        readbackStatus="VERIFIED",
+                        localWrite="VERIFIED",
+                        receiptStatus="VERIFIED",
+                        recoveryActions=[],
+                    )
             else:
                 result.update(
                     stage="UNKNOWN",
+                    platformResult="UNKNOWN",
+                    readbackStatus="UNKNOWN",
+                    receiptStatus="UNKNOWN",
                     message="当前平台内容不能证明先前上传结果；请人工核对，不自动重发",
                 )
             store._receipt(operation)
@@ -1082,8 +1653,7 @@ def verify_upload(workspace, client, operation_id):
 
         update(workspace, [x["path"] for x in operation["results"]])
     return {
-        **operation,
-        "complete": operation["stage"] == "REMOTE_READBACK_VERIFIED",
+        **_upload_result(operation, workspace),
         "mutationRetried": False,
     }
 
@@ -1093,90 +1663,122 @@ def platform_request(workspace, client, payload):
     from urllib.parse import urlsplit
     import json
 
+    idempotency_key = _extract_idempotency_key(payload)
     path = payload.get("path")
     method = payload.get("method", "GET")
-    if (
-        not isinstance(path, str)
-        or not path.startswith("/develop/")
-        or path.startswith("/develop/login/")
-    ):
-        raise ApiError(
-            "API_INPUT_INVALID",
-            "请输入当前项目的 /develop/ 业务接口；登录由独立认证入口处理",
-        )
-    parts = urlsplit(path)
-    if (
-        parts.netloc
-        or parts.scheme
-        or parts.query
-        or parts.fragment
-        or "\\" in path
-        or ".." in path.split("/")
-    ):
-        raise ApiError(
-            "API_INPUT_INVALID", "接口仅接受当前项目相对路径，查询参数单独提供"
-        )
-    if method not in {"GET", "POST"}:
-        raise ApiError("API_INPUT_INVALID", "接口方法仅支持GET/POST")
-    params = payload.get("params", {})
-    form = payload.get("form", {})
-    for values in (params, form):
-        if not isinstance(values, dict) or any(
-            not isinstance(k, str) or not isinstance(v, (str, int, float, bool))
-            for k, v in values.items()
-        ):
-            raise ApiError("API_INPUT_INVALID", "参数必须为扁平JSON对象")
-    scope = active_scope(workspace)
-    for values in (params, form):
-        if values.get("systemId") and str(values["systemId"]) not in scope["systemIds"]:
-            raise ApiError("API_SOURCE_OUT_OF_SCOPE", "接口系统不在当前项目选择范围内")
+    with platform_mutation(
+        workspace["workspaceKey"],
+        "platform-request",
+        path=path,
+        method=method,
+        **({"idempotencyKey": idempotency_key} if idempotency_key else {}),
+    ) as mutation:
         if (
-            values.get("dataSourceId")
-            and str(values["dataSourceId"]) not in scope["dataSourceIds"]
+            not isinstance(path, str)
+            or not path.startswith("/develop/")
+            or path.startswith("/develop/login/")
         ):
             raise ApiError(
-                "API_SOURCE_OUT_OF_SCOPE", "接口数据源不在当前项目选择范围内"
+                "API_INPUT_INVALID",
+                "请输入当前项目的 /develop/ 业务接口；登录由独立认证入口处理",
             )
-    if payload.get("confirm") is not True:
-        raise ApiError(
-            "API_CONFIRMATION_REQUIRED",
-            "通用平台接口可能产生业务副作用，请明确确认当前接口与参数",
+        parts = urlsplit(path)
+        if (
+            parts.netloc
+            or parts.scheme
+            or parts.query
+            or parts.fragment
+            or "\\" in path
+            or ".." in path.split("/")
+        ):
+            raise ApiError(
+                "API_INPUT_INVALID", "接口仅接受当前项目相对路径，查询参数单独提供"
+            )
+        if method not in {"GET", "POST"}:
+            raise ApiError("API_INPUT_INVALID", "接口方法仅支持GET/POST")
+        params = payload.get("params", {})
+        form = payload.get("form", {})
+        for values in (params, form):
+            if not isinstance(values, dict) or any(
+                not isinstance(k, str) or not isinstance(v, (str, int, float, bool))
+                for k, v in values.items()
+            ):
+                raise ApiError("API_INPUT_INVALID", "参数必须为扁平JSON对象")
+        scope = active_scope(workspace)
+        for values in (params, form):
+            if values.get("systemId") and str(values["systemId"]) not in scope["systemIds"]:
+                raise ApiError("API_SOURCE_OUT_OF_SCOPE", "接口系统不在当前项目选择范围内")
+            if (
+                values.get("dataSourceId")
+                and str(values["dataSourceId"]) not in scope["dataSourceIds"]
+            ):
+                raise ApiError(
+                    "API_SOURCE_OUT_OF_SCOPE", "接口数据源不在当前项目选择范围内"
+                )
+        if payload.get("confirm") is not True:
+            raise ApiError(
+                "API_CONFIRMATION_REQUIRED",
+                "通用平台接口可能产生业务副作用，请明确确认当前接口与参数",
+            )
+        max_chars = payload.get("maxChars", 12000)
+        if type(max_chars) is not int or not 1 <= max_chars <= 50000:
+            raise ApiError("API_INPUT_INVALID", "maxChars必须在1至50000之间")
+        store = ApiStore(workspace)
+        request_hash = digest(
+            json.dumps([workspace["workspaceKey"], method, path, params, form], sort_keys=True, ensure_ascii=False)
         )
-    max_chars = payload.get("maxChars", 12000)
-    if type(max_chars) is not int or not 1 <= max_chars <= 50000:
-        raise ApiError("API_INPUT_INVALID", "maxChars必须在1至50000之间")
-    store = ApiStore(workspace)
-    operation = {
-        "operationId": uuid.uuid4().hex,
-        "kind": "platform-request",
-        "method": method,
-        "endpoint": path,
-        "stage": "REMOTE_REQUEST_STARTED",
-    }
-    store._receipt(operation)
-    try:
-        response = client.request(
-            path, params or None, **({"form": form} if method == "POST" else {})
-        )
-        operation["stage"] = "PLATFORM_ACKNOWLEDGED"
-    except ApiError as error:
-        operation.update(
-            stage="UNKNOWN"
-            if error.code
-            in {"API_CONNECTION_FAILED", "API_HTTP_ERROR", "API_RESPONSE_INVALID"}
-            else "FAILED",
-            code=error.code,
-            message=str(error),
-        )
-        raise
-    finally:
-        store._receipt(operation)
-    content = json.dumps(response, ensure_ascii=False)
-    return {
-        **operation,
-        "content": content[:max_chars],
-        "totalChars": len(content),
-        "truncated": len(content) > max_chars,
-        "verification": "PLATFORM_RESPONSE_ONLY",
-        "mutationRetried": False,
-    }
+        with file_lock(store.directory / "sync.lock"):
+            if idempotency_key:
+                existing = _lookup_idempotency(
+                    store, workspace, idempotency_key, kind="platform-request", request_hash=request_hash,
+                )
+                if existing is not None:
+                    return existing
+            op_id = uuid.uuid4().hex
+            operation = _enrich_platform_operation(
+                workspace,
+                {
+                    "operationId": op_id,
+                    "workspaceKey": workspace["workspaceKey"],
+                    "sourceMode": "api",
+                    "kind": "platform-request",
+                    "method": method,
+                    "endpoint": path,
+                    "stage": "REMOTE_REQUEST_STARTED",
+                },
+                mutation="WRITE_STARTED",
+            )
+            if idempotency_key:
+                operation["idempotencyKeyHash"] = _save_idempotency(
+                    store, workspace, idempotency_key, op_id, kind="platform-request", request_hash=request_hash,
+                )
+            mutation.update(state="WRITE_STARTED", operationId=op_id)
+            store._receipt(operation)
+            try:
+                response = client.request(
+                    path, params or None, **({"form": form} if method == "POST" else {})
+                )
+                operation["stage"] = "PLATFORM_ACKNOWLEDGED"
+                operation = _enrich_platform_operation(workspace, operation, mutation="WRITE_STARTED")
+            except ApiError as error:
+                operation.update(
+                    stage="UNKNOWN"
+                    if error.code
+                    in {"API_CONNECTION_FAILED", "API_HTTP_ERROR", "API_RESPONSE_INVALID"}
+                    else "FAILED",
+                    code=error.code,
+                    message=str(error),
+                )
+                operation = _enrich_platform_operation(workspace, operation, mutation="WRITE_STARTED")
+                raise
+            finally:
+                store._receipt(operation)
+        content = json.dumps(response, ensure_ascii=False)
+        return {
+            **operation,
+            "content": content[:max_chars],
+            "totalChars": len(content),
+            "truncated": len(content) > max_chars,
+            "verification": "PLATFORM_RESPONSE_ONLY",
+            "mutationRetried": False,
+        }

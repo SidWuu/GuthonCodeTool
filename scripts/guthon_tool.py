@@ -117,6 +117,10 @@ CLI_COMMANDS = tuple(
             "serve",
             "mcp",
             "lint",
+            "governance-status",
+            "project-health",
+            "impact-assess",
+            "workspace-dialect",
             "api",
             "svn",
             "legacy-source",
@@ -162,6 +166,7 @@ CLI_COMMANDS = tuple(
 )
 GLOBAL_COMMANDS = {
     "setup",
+    "governance-status",
     "configuration-info",
     "workspace-create",
     "workspace-delete",
@@ -378,8 +383,56 @@ def build_setup_parser():
     return parser
 
 
+def build_lint_parser():
+    parser = argparse.ArgumentParser(prog="guthon_tool.py lint")
+    parser.add_argument("targets", nargs="*", help="可选检查目标文件或目录")
+    parser.add_argument("--mode", choices=("full", "incremental"), default="full", help="检查模式：full 或 incremental")
+    parser.add_argument("--format", choices=("json", "text"), default="json", help="输出格式：json 或 text")
+    parser.add_argument("--guthon-version", default=None, help="显式指定谷神版本（1.5、2.0、3.0.0）")
+    parser.add_argument("--patch", default=None, help="增量模式统一 diff 文件路径，或 - 从 stdin 读取")
+    parser.add_argument("--target", action="append", default=[], help="指定检查目标文件或目录（可重复）")
+    return parser
+
+
+def build_governance_status_parser():
+    parser = argparse.ArgumentParser(prog="guthon_tool.py governance-status")
+    parser.add_argument("--team-source", default=None, help="可选本地 guthon-team 仓库路径，用于核对最新发布规范版本")
+    return parser
+
+
+def build_project_health_parser():
+    parser = argparse.ArgumentParser(prog="guthon_tool.py project-health")
+    parser.add_argument("--no-lint", action="store_true", help="仅汇总元数据与待核验操作，不执行全量 Linter")
+    parser.add_argument("--team-source", default=None, help="可选本地 guthon-team 仓库路径")
+    return parser
+
+
+def build_impact_assess_parser():
+    parser = argparse.ArgumentParser(prog="guthon_tool.py impact-assess")
+    parser.add_argument("--guthon-version", default=None, help="显式指定谷神版本（1.5、2.0、3.0.0）")
+    parser.add_argument("--patch", default=None, help="可选统一 diff 文件路径，或 - 从 stdin 读取")
+    parser.add_argument("--limit", type=int, default=200, help="最多评估的索引片段数（默认 200）")
+    return parser
+
+
+def build_workspace_dialect_parser():
+    parser = argparse.ArgumentParser(prog="guthon_tool.py workspace-dialect")
+    parser.add_argument("action", nargs="?", choices=("get", "set"), default="get", help="读取或设置工作区方言版本")
+    parser.add_argument("value", nargs="?", default=None, help="set 动作的目标版本（1.5、2.0、3.0.0）")
+    parser.add_argument("--version", dest="version", default=None, help="目标谷神版本（1.5、2.0、3.0.0）")
+    parser.add_argument("--set", dest="set_version", default=None, help="设置并持久化当前工作区的谷神版本")
+    parser.add_argument("--clear", action="store_true", help="清除 api-versions.json 中当前工作区的显式登记")
+    parser.add_argument("--guthon-version", default=None, help="get 动作下的临时覆盖版本")
+    return parser
+
+
 COMMAND_PARSER_BUILDERS = {
     "setup": build_setup_parser,
+    "lint": build_lint_parser,
+    "governance-status": build_governance_status_parser,
+    "project-health": build_project_health_parser,
+    "impact-assess": build_impact_assess_parser,
+    "workspace-dialect": build_workspace_dialect_parser,
     "api": build_api_parser,
     "configuration-upgrade": build_configuration_upgrade_parser,
     "svn-api-migration": build_svn_api_migration_parser,
@@ -452,8 +505,8 @@ def _top_level_parser() -> argparse.ArgumentParser:
 def _print_command_help(topic: str, rest: list[str]) -> int:
     topic = COMMAND_ALIASES.get(topic, topic)
     if topic == "lint":
-        print("lint --home <toolHome> [Linter 参数]：调用已安装的团队 Linter。")
-        print("查看完整参数：lint --home <toolHome> --help")
+        build_lint_parser().print_help()
+        print("\n兼容旧透传参数（如 --changed / --staged / --write-target / --repo / --scope-from / --api-index / --quiet）。")
         return 0
     if topic in HELP_DELEGATES:
         module_name, function_name = HELP_DELEGATES[topic]
@@ -525,16 +578,65 @@ def run(
     command = COMMAND_ALIASES.get(command, command)
     os.environ["GUTHON_HOME"] = str(home)
     if command == "lint":
-        import runpy
+        legacy_flags = {
+            "--changed", "--staged", "--write-target", "--quiet",
+            "--repo", "--scope-from", "--api-index",
+        }
+        structured_flags = {"--mode", "--patch", "--target", "--format"}
+        has_legacy = any(
+            token in legacy_flags or any(token.startswith(flag + "=") for flag in legacy_flags)
+            for token in extra_args
+        )
+        has_structured = any(
+            token in structured_flags or any(token.startswith(flag + "=") for flag in structured_flags)
+            for token in extra_args
+        )
+        if (has_legacy or (not has_structured and not selected_workspace)) and not has_structured:
+            import runpy
 
-        from common.runtime_paths import workspace_root
+            from common.runtime_paths import workspace_root
 
-        root = workspace_root(home)
-        script = root / ".guthon" / "bin" / "guthon_lint.py"
-        if not script.is_file():
-            raise SystemExit(f"未安装 Guthon Linter：{script}；请先初始化团队规范")
-        lint = runpy.run_path(str(script))
-        return lint["main"](["--repo", str(root), "--scope-from", str(Path.cwd()), *extra_args])
+            root = workspace_root(home)
+            script = root / ".guthon" / "bin" / "guthon_lint.py"
+            if not script.is_file():
+                raise SystemExit(f"未安装 Guthon Linter：{script}；请先初始化团队规范")
+            lint = runpy.run_path(str(script))
+            return lint["main"](["--repo", str(root), "--scope-from", str(Path.cwd()), *extra_args])
+
+        from common.lint_runner import run_workspace_lint
+
+        parsed = build_lint_parser().parse_args(extra_args)
+        patch_text = None
+        if parsed.patch is not None:
+            if parsed.patch == "-":
+                patch_text = sys.stdin.read()
+            else:
+                patch_text = Path(parsed.patch).expanduser().read_text(encoding="utf-8")
+        targets = [*parsed.target, *parsed.targets]
+        result = run_workspace_lint(
+            home,
+            workspace_key=selected_workspace or None,
+            targets=targets or None,
+            mode=parsed.mode,
+            guthon_version=parsed.guthon_version,
+            patch_text=patch_text,
+        )
+        if parsed.format == "text":
+            for finding in result["findings"]:
+                print(
+                    f"{finding['path']}:{finding['line']}:{finding['column']}: "
+                    f"{finding['code']} {finding['severity']} {finding['message']}"
+                )
+            if not result["findings"]:
+                status_word = "PASS" if result["status"] == "clean" else result["status"].upper()
+                print(
+                    f"guthon-lint: {status_word} checked={result['checkedCount']} "
+                    f"mode={result['mode']}"
+                    + (f" reason={result['reason']}" if result["reason"] else "")
+                )
+        else:
+            print(json.dumps(result, ensure_ascii=False))
+        return int(result["exitCode"]) if result["exitCode"] is not None else 2
 
     from common import gusen_hub
 
@@ -587,6 +689,24 @@ def run(
         result = {"ok": True, "created": [str(x) for x in created]}
         if team_source:
             result["governance"] = "ready"
+            try:
+                from common.team_governance import inspect_team_governance
+
+                local_source = team_source if Path(team_source).expanduser().is_dir() else None
+                result["governanceDetail"] = inspect_team_governance(home, team_source=local_source)
+            except (OSError, ValueError):
+                pass
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    if command == "governance-status":
+        from common.team_governance import inspect_team_governance
+
+        parsed = build_governance_status_parser().parse_args(extra_args)
+        result = inspect_team_governance(
+            home,
+            workspace_key=selected_workspace or None,
+            team_source=parsed.team_source,
+        )
         print(json.dumps(result, ensure_ascii=False))
         return 0
     if command == "svn-api-migration":
@@ -704,10 +824,67 @@ def _run_workspace_command(command, extra_args, gusen_hub, config, workspace):
         print(json.dumps(result, ensure_ascii=False))
         return 0
     if workspace and workspace["sourceMode"] != "api" and command not in {
-        "workspace-resolve", "workspace-summary", "pull-log", "index-doctor", *DATABASE_COMMANDS
+        "workspace-resolve", "workspace-summary", "pull-log", "index-doctor",
+        "project-health", "impact-assess", "workspace-dialect", *DATABASE_COMMANDS
     }:
         from common.legacy_source_cli import run as run_legacy
         return run_legacy(command, extra_args, config, workspace)
+    if command == "project-health":
+        from common.team_governance import workspace_project_health
+
+        parsed = build_project_health_parser().parse_args(extra_args)
+        result = workspace_project_health(
+            Path(gusen_hub.CONFIG_DIR).parent.resolve(),
+            workspace["workspaceKey"],
+            include_lint=not parsed.no_lint,
+            team_source=parsed.team_source,
+        )
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    if command == "impact-assess":
+        from common.lint_runner import assess_rule_impact
+
+        parsed = build_impact_assess_parser().parse_args(extra_args)
+        patch_text = None
+        if parsed.patch is not None:
+            if parsed.patch == "-":
+                patch_text = sys.stdin.read()
+            else:
+                patch_text = Path(parsed.patch).expanduser().read_text(encoding="utf-8")
+        result = assess_rule_impact(
+            Path(gusen_hub.CONFIG_DIR).parent.resolve(),
+            workspace["workspaceKey"],
+            guthon_version=parsed.guthon_version,
+            patch_text=patch_text,
+            limit=parsed.limit,
+        )
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    if command == "workspace-dialect":
+        from common.workspace_dialect import resolve_workspace_dialect, set_workspace_dialect
+
+        parsed = build_workspace_dialect_parser().parse_args(extra_args)
+        home_path = Path(gusen_hub.CONFIG_DIR).parent.resolve()
+        if parsed.clear:
+            dialect = set_workspace_dialect(home_path, workspace["workspaceKey"], None)
+            print(json.dumps({"ok": True, "updated": True, **dialect}, ensure_ascii=False))
+            return 0
+        if parsed.action == "set" or parsed.set_version is not None:
+            target_version = parsed.set_version or parsed.version or parsed.value
+            if not target_version:
+                raise SystemExit("workspace-dialect set 需要提供版本号（--version / --set / 位置参数）")
+            dialect = set_workspace_dialect(home_path, workspace["workspaceKey"], target_version)
+            print(json.dumps({"ok": True, "updated": True, **dialect}, ensure_ascii=False))
+            return 0
+        dialect = resolve_workspace_dialect(
+            home_path,
+            workspace["workspaceKey"],
+            guthon_version=parsed.guthon_version,
+            workspace=workspace,
+            config=config,
+        )
+        print(json.dumps({"ok": True, **dialect}, ensure_ascii=False))
+        return 0
     if command in {"svn", "legacy-source", "pull", "workcopy", "create-workcopy"}:
         raise SystemExit(f"{command} requires an explicitly selected legacy workspace")
     if command == "api":
@@ -955,13 +1132,15 @@ def serve_stdio(home: Path) -> int:
             protocol_output.flush()
 
     os.environ["GUTHON_HOME"] = str(home)
+    build_info = application_build_info()
     reply(
         {
             "type": "ready",
             "protocolVersion": 1,
             "version": application_version(),
+            "buildId": build_info.get("buildId", ""),
             "pid": os.getpid(),
-            "capabilities": ["cancel-index-v1"],
+            "capabilities": ["cancel-index-v1", "lint-structured-v1", "operation-error-v1"],
         }
     )
     requests = ToolHostRequests(protocol_input, reply, COMMAND_METADATA)
@@ -1046,12 +1225,22 @@ def serve_stdio(home: Path) -> int:
             if native_text:
                 print(native_text, file=sys.stderr, end="", flush=True)
             output = capture.getvalue()
-            if code not in (None, 0):
-                raise RuntimeError(f"Command failed with exit code {code}")
+            parsed_output = None
             try:
-                result = json.loads(output)
+                parsed_output = json.loads(output)
             except json.JSONDecodeError:
-                result = {"stdout": output}
+                parsed_output = None
+            if (
+                command == "lint"
+                and isinstance(parsed_output, dict)
+                and "status" in parsed_output
+                and "executed" in parsed_output
+            ):
+                result = parsed_output
+            else:
+                if code not in (None, 0):
+                    raise RuntimeError(f"Command failed with exit code {code}")
+                result = parsed_output if parsed_output is not None else {"stdout": output}
             response = {
                 "id": request_id,
                 "type": "result",
@@ -1078,13 +1267,27 @@ def main(argv=None) -> int:
     _configure_stdio_utf8()
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw[:1] == ["lint"]:
+        if len(raw) == 2 and raw[1] in {"-h", "--help"}:
+            return _print_command_help("lint", [])
         # Leave all linter options (including --format/--json) untouched.
         parser = argparse.ArgumentParser(prog="guthon_tool.py lint", add_help=False)
-        parser.add_argument("--home", required=True)
+        parser.add_argument("--home")
+        parser.add_argument("--workspace")
         parsed, lint_args = parser.parse_known_args(raw[1:])
         if lint_args[:1] == ["--"]:
             lint_args = lint_args[1:]
-        return run("lint", Path(parsed.home).expanduser().resolve(), lint_args)
+        if not parsed.home:
+            parsed.home = os.environ.get("GUTHON_HOME") or os.environ.get("GUTHON_TOOL_HOME")
+        if not parsed.home:
+            if any(token in {"-h", "--help"} for token in lint_args):
+                return _print_command_help("lint", [])
+            parser.error("--home or GUTHON_HOME / GUTHON_TOOL_HOME is required")
+        return run(
+            "lint",
+            Path(parsed.home).expanduser().resolve(),
+            lint_args,
+            selected_workspace=parsed.workspace,
+        )
     if raw[:1] == ["help"]:
         return _command_help(raw[1:])
     help_code = _dispatch_help(raw)
@@ -1161,6 +1364,8 @@ def main(argv=None) -> int:
         access.add_argument("--enable-page-write", action="store_true")
         access.add_argument("--enable-platform-tools", action="store_true",
                             help="enable the existing platform workflows for the auto provider")
+        mcp_parser.add_argument("--tool-profile", choices=["full", "slim"], default="full",
+                                help="MCP tool list profile for auto provider (full keeps all provider tools; slim exposes unified core tools while retaining legacy call routing)")
         options = mcp_parser.parse_args(extra_args)
         if args.workspace:
             parser.error("MCP tools require an explicit workspaceKey per request")
@@ -1175,7 +1380,8 @@ def main(argv=None) -> int:
         if provider == "auto":
             from providers.source_helper import serve_stdio as serve_mcp_stdio
             return serve_mcp_stdio(home, application_version(), enable_writes=not options.read_only,
-                                   enable_platform_tools=options.enable_platform_tools)
+                                   enable_platform_tools=options.enable_platform_tools,
+                                   tool_profile=options.tool_profile)
         if options.enable_platform_tools:
             mcp_parser.error("--enable-platform-tools requires --provider auto")
         if provider == "svn":

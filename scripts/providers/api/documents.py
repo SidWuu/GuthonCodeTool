@@ -11,6 +11,7 @@ from pathlib import Path
 
 from common import page_editor
 from common.persistence import atomic_text, file_lock
+from common.write_receipts import normalize_write_receipt, recovery_action
 from .client import ApiError
 from .local_mutation import local_mutation
 from .page_source import BATCH_EXPORT
@@ -46,6 +47,56 @@ def _load(path):
 
 def _save(path, value):
     atomic_text(path, json.dumps(value, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def _document_recovery_actions(workspace, record):
+    phase = str(record.get("phase") or "").upper()
+    workspace_key = workspace["workspaceKey"]
+    operation_id = record.get("operationId")
+    if phase == "VERIFIED":
+        return []
+    actions = []
+    if operation_id and phase in {"LOCAL_WRITTEN", "INDEX_PARTIAL", "INDEX_FAILED"}:
+        actions.append(
+            recovery_action(
+                "resume-document-operation",
+                "修复文档操作的回读与索引（不重发写入）",
+                "api_resume_document_operation",
+                {"workspaceKey": workspace_key, "operationId": operation_id},
+                safe_to_retry=True,
+            )
+        )
+    if operation_id and phase in {"PENDING", "WRITE_UNKNOWN", "VERIFY_FAILED", "RECOVERY_REQUIRED", "LOCAL_WRITTEN", "INDEX_PARTIAL", "INDEX_FAILED"}:
+        actions.append(
+            recovery_action(
+                "verify-document-operation",
+                "核对当前磁盘文件与文档操作哈希",
+                "api_verify_document_operation",
+                {"workspaceKey": workspace_key, "operationId": operation_id},
+                safe_to_retry=True,
+            )
+        )
+    if phase == "REJECTED" and record.get("path"):
+        actions.append(
+            recovery_action(
+                "reopen-document",
+                "保存或关闭脏草稿后重新打开编辑租约",
+                "api_open_document",
+                {"workspaceKey": workspace_key, "path": record["path"]},
+                safe_to_retry=False,
+            )
+        )
+    return actions
+
+
+def _enrich_document_receipt(workspace, record, *, mutation=None):
+    return normalize_write_receipt(
+        record,
+        source_mode="api",
+        workspace_key=workspace["workspaceKey"],
+        default_mutation=mutation or "PREPARED",
+        recovery_actions=_document_recovery_actions(workspace, record),
+    )
 
 
 def _lease(workspace, lease_id):
@@ -321,17 +372,21 @@ def write(workspace, lease_id, preview_id, idempotency_key, *, editor_token=None
                 return operation(workspace, key["operationId"])
             lease, draft = _prepared_preview(workspace, lease_id, preview_id)
             op_id = uuid.uuid4().hex
-            record = {
-                "workspaceKey": workspace["workspaceKey"],
-                "operationId": op_id,
-                "leaseId": lease_id,
-                "previewId": preview_id,
-                "path": lease["path"],
-                "beforeHash": draft["sourceHash"],
-                "afterHash": draft["candidateHash"],
-                "phase": "PENDING",
-                "createdAt": time.time(),
-            }
+            record = _enrich_document_receipt(
+                workspace,
+                {
+                    "workspaceKey": workspace["workspaceKey"],
+                    "operationId": op_id,
+                    "leaseId": lease_id,
+                    "previewId": preview_id,
+                    "path": lease["path"],
+                    "beforeHash": draft["sourceHash"],
+                    "afterHash": draft["candidateHash"],
+                    "phase": "PENDING",
+                    "createdAt": time.time(),
+                },
+                mutation="PREPARED",
+            )
             op_path = directory / "operations" / (op_id + ".json")
             _save(op_path, record)
             mutation.update(state="PREPARED", operationId=op_id)
@@ -360,6 +415,7 @@ def write(workspace, lease_id, preview_id, idempotency_key, *, editor_token=None
                 if rejected:
                     mutation["state"] = "REJECTED"
                     record["errorCode"] = error.code
+                record = _enrich_document_receipt(workspace, record, mutation=mutation["state"])
                 _save(op_path, record)
                 raise
             if written["sourceHash"] != draft["candidateHash"]:
@@ -368,11 +424,13 @@ def write(workspace, lease_id, preview_id, idempotency_key, *, editor_token=None
                     actualHash=written["sourceHash"],
                     updatedAt=time.time(),
                 )
+                record = _enrich_document_receipt(workspace, record, mutation="WRITE_STARTED")
                 _save(op_path, record)
                 raise ApiError(
                     "API_DOCUMENT_VERIFY_FAILED", "写后回读哈希不匹配，请核查操作记录"
                 )
             record.update(phase="LOCAL_WRITTEN", updatedAt=time.time())
+            record = _enrich_document_receipt(workspace, record, mutation="WRITE_STARTED")
             _save(op_path, record)
             lease.update(sourceHash=written["sourceHash"], closed=True)
             _save(directory / "leases" / (lease_id + ".json"), lease)
@@ -389,6 +447,7 @@ def write(workspace, lease_id, preview_id, idempotency_key, *, editor_token=None
             except Exception as error:
                 record.update(phase="INDEX_FAILED", indexError=str(error))
             record["updatedAt"] = time.time()
+            record = _enrich_document_receipt(workspace, record, mutation="WRITE_STARTED")
             _save(op_path, record)
             return record
 
@@ -402,7 +461,7 @@ def operation(workspace, operation_id):
         or record.get("operationId") != operation_id
     ):
         raise ApiError("API_DOCUMENT_RECORD_INVALID", "操作记录身份不匹配")
-    return record
+    return _enrich_document_receipt(workspace, record)
 
 
 def find_operation(workspace, idempotency_key, *, lease_id=None, preview_id=None):
@@ -452,7 +511,11 @@ def resume_operation(workspace, operation_id):
           file_lock(directory / "documents.lock"), file_lock(workspace["contextDir"] / "api/source.lock")):
         checked = verify(workspace, operation_id)
         if not checked["matchesAfter"]:
-            return {**checked, "phase": "RECOVERY_REQUIRED", "mutationRetried": False}
+            return _enrich_document_receipt(
+                workspace,
+                {**checked, "phase": "RECOVERY_REQUIRED", "mutationRetried": False},
+                mutation="WRITE_STARTED",
+            )
         record = operation(workspace, operation_id)
         result = index.update(workspace, [record["path"]])
         record.update(phase="VERIFIED" if result.get("complete") else "INDEX_PARTIAL",
@@ -463,6 +526,7 @@ def resume_operation(workspace, operation_id):
             raise ApiError("API_DOCUMENT_RECORD_INVALID", "恢复租约身份不匹配")
         lease.update(closed=True, closedAt=time.time())
         _save(lease_path, lease)
+        record = _enrich_document_receipt(workspace, record, mutation="WRITE_STARTED")
         _save(directory / "operations" / (operation_id + ".json"), record)
         return record
 

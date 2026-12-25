@@ -27,6 +27,21 @@ function runtimeKey(tool) {
   return JSON.stringify([tool.toolPath, tool.toolEntry || '', tool.toolHome, tool.env || {}, tool.developmentVersion || '']);
 }
 
+function toolHostError(message, { code, dispatched, outcomeKnown, details } = {}) {
+  const error = new Error(message);
+  if (code !== undefined) error.code = code;
+  error.dispatched = Boolean(dispatched);
+  error.outcomeKnown = Boolean(outcomeKnown);
+  if (details !== undefined) error.details = details;
+  return error;
+}
+
+function defaultRejectionMessage(code) {
+  if (code === 'ID_CONFLICT') return 'ToolHost 请求编号冲突，请求未执行';
+  if (code === 'QUEUE_FULL') return 'ToolHost 队列已满，请等待当前操作完成';
+  return 'ToolHost 拒绝了请求';
+}
+
 class ToolProcessClient {
   constructor({ spawnProcess = spawn, env = process.env, onError = () => {}, onProgress = () => {}, allowReadLane = true } = {}) {
     this.allowReadLane = allowReadLane;
@@ -38,6 +53,7 @@ class ToolProcessClient {
     this.onError = onError;
     this.onProgress = onProgress;
     this.backendVersion = undefined;
+    this.backendBuildId = undefined;
     this.child = null;
     this.key = '';
     this.starting = null;
@@ -53,14 +69,30 @@ class ToolProcessClient {
     return Boolean(this.starting || this.active || this.jobs.length || this.readClient?.hasPendingRequests);
   }
 
+  _takeJobById(id) {
+    if (this.active && this.active.id === id) {
+      const job = this.active;
+      this.active = null;
+      return { job, wasActive: true };
+    }
+    const index = this.jobs.findIndex(item => item.id === id);
+    if (index !== -1) {
+      const [job] = this.jobs.splice(index, 1);
+      return { job, wasActive: false };
+    }
+    return null;
+  }
+
   async _start(tool) {
     const key = runtimeKey(tool);
     if (this.child && this.key === key && !this.starting) return;
     if (this.starting && this.key === key) return this.starting;
     if (this.child && this.key !== key && (this.starting || this.active?.kind === 'write' || this.jobs.some(job => job.kind === 'write'))) {
-      const error = new Error('旧运行环境仍有请求正在启动或写入；请等待完成后重试切换，原写入未被中断。');
-      error.code = 'TOOLHOST_BUSY';
-      throw error;
+      throw toolHostError('旧运行环境仍有请求正在启动或写入；请等待完成后重试切换，原写入未被中断。', {
+        code: 'TOOLHOST_BUSY',
+        dispatched: false,
+        outcomeKnown: true,
+      });
     }
     if (this.child) {
       await this.stop();
@@ -71,6 +103,8 @@ class ToolProcessClient {
     }
     this.key = key;
     this.backendVersion = undefined;
+    this.backendBuildId = undefined;
+    this.capabilities = new Set();
     const args = [
       ...(tool.toolEntry ? [tool.toolEntry] : []),
       'serve', '--stdio', '--home', tool.toolHome,
@@ -87,7 +121,11 @@ class ToolProcessClient {
     });
     this.startReject = readyReject;
     this.startTimer = setTimeout(() => {
-      readyReject(new Error('ToolHost 启动超时'));
+      readyReject(toolHostError('ToolHost 启动超时', {
+        code: 'TOOLHOST_START_TIMEOUT',
+        dispatched: false,
+        outcomeKnown: true,
+      }));
       child.kill('SIGKILL');
     }, 30000);
     let protocolBytes = 0;
@@ -95,7 +133,11 @@ class ToolProcessClient {
       for (const part of chunk.toString().split(/(?<=\n)/)) {
         protocolBytes += Buffer.byteLength(part);
         if (protocolBytes > 8 * 1024 * 1024) {
-          child.protocolFailure = new Error('ToolHost 协议输出超过限制');
+          child.protocolFailure = toolHostError('ToolHost 协议输出超过限制', {
+            code: 'TOOLHOST_PROTOCOL',
+            dispatched: true,
+            outcomeKnown: false,
+          });
           this.onError(child.protocolFailure);
           child.kill('SIGKILL');
           return;
@@ -110,18 +152,28 @@ class ToolProcessClient {
       try {
         message = JSON.parse(line);
       } catch {
-        child.protocolFailure = new Error(`ToolHost 协议输出无效：${line.slice(0, 200)}`);
+        child.protocolFailure = toolHostError(`ToolHost 协议输出无效：${line.slice(0, 200)}`, {
+          code: 'TOOLHOST_PROTOCOL',
+          dispatched: true,
+          outcomeKnown: false,
+        });
         this.onError(child.protocolFailure);
         child.kill('SIGKILL');
         return;
       }
       if (message.type === 'ready') {
         if (message.protocolVersion !== 1) {
-          readyReject(new Error(`ToolHost 协议版本不匹配：${message.protocolVersion}`));
+          readyReject(toolHostError(`ToolHost 协议版本不匹配：${message.protocolVersion}`, {
+            code: 'TOOLHOST_PROTOCOL',
+            dispatched: false,
+            outcomeKnown: true,
+          }));
           child.kill('SIGKILL');
         } else {
-          this.capabilities = new Set(Array.isArray(message.capabilities) ? message.capabilities : []);
+          this.capabilities = new Set(Array.isArray(message.capabilities)
+            ? message.capabilities.filter(item => typeof item === 'string') : []);
           if (typeof message.version === 'string' && /^\d+\.\d+\.\d+$/.test(message.version)) this.backendVersion = message.version;
+          if (typeof message.buildId === 'string' && message.buildId.trim()) this.backendBuildId = message.buildId.trim();
           clearTimeout(this.startTimer);
           this.startTimer = null;
           this.startReject = null;
@@ -136,6 +188,28 @@ class ToolProcessClient {
           this.active.onOutput?.(message.accepted
             ? '已请求协作式取消，等待安全检查点结果。\n'
             : '当前阶段未接受取消，任务继续；请以最终结果为准。\n');
+          return;
+        }
+        if (message.operation === 'request-rejected'
+            || message.errorCode === 'ID_CONFLICT'
+            || message.errorCode === 'QUEUE_FULL') {
+          const matched = typeof message.id === 'string' ? this._takeJobById(message.id) : null;
+          if (matched) {
+            const { job, wasActive } = matched;
+            clearTimeout(job.timer);
+            clearTimeout(job.queueTimer);
+            job.cancelSubscription?.dispose();
+            if (!job.settled) {
+              job.settled = true;
+              const code = message.errorCode || 'REQUEST_REJECTED';
+              job.reject(toolHostError(message.message || defaultRejectionMessage(code), {
+                code,
+                dispatched: false,
+                outcomeKnown: true,
+              }));
+            }
+            if (wasActive) this._next();
+          }
         }
         return;
       }
@@ -149,27 +223,49 @@ class ToolProcessClient {
         this.onProgress(message);
         return;
       }
-      if (message.type !== 'result' || !this.active || message.id !== this.active.id) {
-        this.onError(new Error('ToolHost 返回了未匹配的请求结果'));
-        child.kill('SIGKILL');
+      if (message.type === 'result') {
+        const rejectionCode = !message.ok && ['ID_CONFLICT', 'QUEUE_FULL'].includes(message.error?.code)
+          ? message.error.code : undefined;
+        let matched = null;
+        if (this.active && message.id === this.active.id) {
+          matched = { job: this.active, wasActive: true };
+          this.active = null;
+        } else if (rejectionCode && typeof message.id === 'string') {
+          matched = this._takeJobById(message.id);
+        }
+        if (!matched) {
+          this.onError(new Error('ToolHost 返回了未匹配的请求结果'));
+          child.kill('SIGKILL');
+          return;
+        }
+        const { job, wasActive } = matched;
+        clearTimeout(job.timer);
+        clearTimeout(job.queueTimer);
+        job.cancelSubscription?.dispose();
+        if (!job.settled) {
+          job.settled = true;
+          if (message.ok) job.resolve(message.result);
+          else if (rejectionCode) {
+            job.reject(toolHostError(message.error?.message || defaultRejectionMessage(rejectionCode), {
+              code: rejectionCode,
+              dispatched: false,
+              outcomeKnown: true,
+              details: message.error?.details,
+            }));
+          } else {
+            job.reject(toolHostError(message.error?.message || 'ToolHost 命令失败', {
+              code: message.error?.code || 'TOOLHOST_COMMAND_FAILED',
+              dispatched: true,
+              outcomeKnown: true,
+              details: message.error?.details,
+            }));
+          }
+        }
+        if (wasActive) this._next();
         return;
       }
-      const job = this.active;
-      this.active = null;
-      clearTimeout(job.timer);
-      clearTimeout(job.queueTimer);
-      job.cancelSubscription?.dispose();
-      if (!job.settled) {
-        job.settled = true;
-        if (message.ok) job.resolve(message.result);
-        else {
-          const error = new Error(message.error?.message || 'ToolHost 命令失败');
-          error.code = message.error?.code;
-          error.details = message.error?.details;
-          job.reject(error);
-        }
-      }
-      this._next();
+      this.onError(new Error('ToolHost 返回了未匹配的请求结果'));
+      child.kill('SIGKILL');
     });
     child.stderr.on('data', (chunk) => {
       if (this.child !== child) return;
@@ -184,32 +280,58 @@ class ToolProcessClient {
       clearTimeout(this.startTimer);
       this.startTimer = null;
       if (this.starting) {
-        error.code = child.protocolFailure ? 'TOOLHOST_PROTOCOL' : 'TOOLHOST_EXIT';
-        readyReject(error);
+        const startError = toolHostError(error.message, {
+          code: child.protocolFailure ? 'TOOLHOST_PROTOCOL' : 'TOOLHOST_EXIT',
+          dispatched: false,
+          outcomeKnown: true,
+        });
+        readyReject(startError);
         this.starting = null;
         this.startReject = null;
       }
-      const jobs = [this.active, ...this.jobs].filter(Boolean);
+      const activeJob = this.active;
+      const queuedJobs = this.jobs;
       this.active = null;
       this.jobs = [];
-      for (const job of jobs) {
+      if (activeJob) {
+        clearTimeout(activeJob.timer);
+        clearTimeout(activeJob.queueTimer);
+        activeJob.cancelSubscription?.dispose();
+        if (!activeJob.settled) {
+          activeJob.settled = true;
+          if (activeJob.timeoutError) {
+            activeJob.reject(activeJob.timeoutError);
+          } else {
+            const code = child.protocolFailure ? 'TOOLHOST_PROTOCOL' : 'TOOLHOST_EXIT';
+            const message = activeJob.kind === 'write'
+              ? `ToolHost 已退出，写入结果未知；请先重新读取状态。${error.message}`
+              : `ToolHost 已退出：${error.message}`;
+            activeJob.reject(toolHostError(message, {
+              code,
+              dispatched: true,
+              outcomeKnown: activeJob.kind === 'read',
+            }));
+          }
+        }
+      }
+      for (const job of queuedJobs) {
         clearTimeout(job.timer);
         clearTimeout(job.queueTimer);
         job.cancelSubscription?.dispose();
         if (!job.settled) {
           job.settled = true;
-          const failure = job.timeoutError || new Error(job.kind === 'write'
-            ? `ToolHost 已退出，写入结果未知；请先重新读取状态。${error.message}`
-            : `ToolHost 已退出：${error.message}`);
-          failure.code ??= child.protocolFailure ? 'TOOLHOST_PROTOCOL' : 'TOOLHOST_EXIT';
-          job.reject(failure);
+          job.reject(toolHostError('ToolHost 在发送请求前已退出；本请求尚未发送，未执行写入。', {
+            code: 'TOOLHOST_EXIT_BEFORE_DISPATCH',
+            dispatched: false,
+            outcomeKnown: true,
+          }));
         }
       }
     };
     child.on('error', failed);
     child.on('exit', (code) => {
-      if (this.child !== child || this.active?.timeoutError?.code !== 'SETUP_REQUEST_TIMEOUT') return;
-      // A Git descendant may still hold an inherited output handle after ToolHost exits.
+      if (this.child !== child || !this.active?.timeoutError) return;
+      // A descendant process may still hold an inherited output handle after ToolHost exits.
       failed(new Error(`退出码 ${code}`));
       child.stdout.destroy();
       child.stderr.destroy();
@@ -229,12 +351,17 @@ class ToolProcessClient {
       if (!job.settled) {
         if (job.request.command === 'setup') {
           const phase = job.setupPhase ? `最后进入「${job.setupPhase}」` : '后端尚未返回初始化阶段';
-          job.timeoutError = new Error(`工作空间初始化等待超时（${job.timeoutMs / 1000} 秒） · ${phase}。写入结果未知。`);
-          job.timeoutError.code = 'SETUP_REQUEST_TIMEOUT';
+          job.timeoutError = toolHostError(
+            `工作空间初始化等待超时（${job.timeoutMs / 1000} 秒） · ${phase}。写入结果未知。`,
+            { code: 'SETUP_REQUEST_TIMEOUT', dispatched: true, outcomeKnown: false }
+          );
         } else {
-          job.timeoutError = new Error(job.kind === 'write'
-            ? 'ToolHost 写入等待超时，结果未知；请先重新读取状态。'
-            : 'ToolHost 读取等待超时');
+          job.timeoutError = toolHostError(
+            job.kind === 'write'
+              ? 'ToolHost 写入等待超时，结果未知；请先重新读取状态。'
+              : 'ToolHost 读取等待超时',
+            { code: 'TOOLHOST_REQUEST_TIMEOUT', dispatched: true, outcomeKnown: job.kind === 'read' }
+          );
         }
         this.child?.kill('SIGKILL');
       }
@@ -243,8 +370,22 @@ class ToolProcessClient {
   }
 
   async request(tool, command, args = [], workspaceKey = '', input = undefined, options = {}) {
-    if (this.disposed) throw new Error('ToolHost 客户端已关闭');
+    if (this.disposed) {
+      throw toolHostError('ToolHost 客户端已关闭', {
+        code: 'TOOLHOST_DISPOSED',
+        dispatched: false,
+        outcomeKnown: true,
+      });
+    }
+    if (options.token?.isCancellationRequested) {
+      throw toolHostError('已取消尚未执行的请求', {
+        code: 'TOOLHOST_CANCELLED_BEFORE_DISPATCH',
+        dispatched: false,
+        outcomeKnown: true,
+      });
+    }
     const kind = requestKind(command, args);
+    const isCancellable = Boolean(commandMetadata(command, args)?.cancellable);
     if (kind === 'read' && this.allowReadLane && this.active?.kind === 'write') {
       this.readClient ||= new ToolProcessClient(this.readClientOptions);
       return this.readClient.request(tool, command, args, workspaceKey, input, options);
@@ -267,8 +408,13 @@ class ToolProcessClient {
               clearTimeout(job.queueTimer);
               job.settled = true;
               job.cancelSubscription?.dispose();
-              const error = new Error('已取消尚未执行的请求'); error.code = 'OPERATION_CANCELLED';
-              reject(error);
+              reject(toolHostError('已取消尚未执行的请求', {
+                code: 'TOOLHOST_CANCELLED_BEFORE_DISPATCH',
+                dispatched: false,
+                outcomeKnown: true,
+              }));
+            } else if (!isCancellable) {
+              job.onOutput?.('当前命令不支持执行中取消，原任务继续。\n');
             } else if (this.capabilities.has('cancel-index-v1')) {
               if (!job.cancelSent) {
                 job.cancelSent = true;
@@ -286,13 +432,15 @@ class ToolProcessClient {
               this.jobs = this.jobs.filter(item => item !== job);
               job.settled = true;
               job.cancelSubscription?.dispose();
-              const error = new Error('ToolHost 排队超过等待上限，请等待当前操作完成后重试；本请求尚未发送，未执行写入。');
-              error.code = 'TOOLHOST_QUEUE_TIMEOUT';
-              job.reject(error);
+              job.reject(toolHostError('ToolHost 排队超过等待上限，请等待当前操作完成后重试；本请求尚未发送，未执行写入。', {
+                code: 'TOOLHOST_QUEUE_TIMEOUT',
+                dispatched: false,
+                outcomeKnown: true,
+              }));
             }, options.queueTimeoutMs || 120000);
           }
           this.jobs.push(job);
-          if (commandMetadata(command, args)?.cancellable && options.token) {
+          if (options.token) {
             job.cancelSubscription = options.token.onCancellationRequested(cancel);
             if (options.token.isCancellationRequested) cancel();
             if (job.settled) job.cancelSubscription?.dispose();
@@ -300,7 +448,7 @@ class ToolProcessClient {
           this._next();
         });
       } catch (error) {
-        if (kind !== 'read' || attempt === 1 || error.code !== 'TOOLHOST_EXIT') throw error;
+        if (kind !== 'read' || attempt === 1 || !['TOOLHOST_EXIT', 'TOOLHOST_REQUEST_TIMEOUT'].includes(error.code)) throw error;
       }
     }
   }
@@ -316,28 +464,54 @@ class ToolProcessClient {
     this.key = '';
     clearTimeout(this.startTimer);
     this.startTimer = null;
-    this.startReject?.(new Error('ToolHost 已停止'));
+    this.startReject?.(toolHostError('ToolHost 已停止', {
+      code: 'TOOLHOST_STOPPED_BEFORE_DISPATCH',
+      dispatched: false,
+      outcomeKnown: true,
+    }));
     this.startReject = null;
     this.starting = null;
-    const jobs = [this.active, ...this.jobs].filter(Boolean);
+    const activeJob = this.active;
+    const queuedJobs = this.jobs;
     this.active = null;
     this.jobs = [];
-    for (const job of jobs) {
+    if (activeJob) {
+      clearTimeout(activeJob.timer);
+      clearTimeout(activeJob.queueTimer);
+      activeJob.cancelSubscription?.dispose();
+      if (!activeJob.settled) {
+        activeJob.settled = true;
+        activeJob.reject(toolHostError(activeJob.kind === 'write'
+          ? 'ToolHost 已停止，写入结果未知；请先重新读取状态。'
+          : 'ToolHost 已停止', {
+          code: 'TOOLHOST_STOPPED',
+          dispatched: true,
+          outcomeKnown: activeJob.kind === 'read',
+        }));
+      }
+    }
+    for (const job of queuedJobs) {
       clearTimeout(job.timer);
       clearTimeout(job.queueTimer);
       job.cancelSubscription?.dispose();
       if (!job.settled) {
         job.settled = true;
-        job.reject(new Error(job.kind === 'write'
-          ? 'ToolHost 已停止，写入结果未知；请先重新读取状态。'
-          : 'ToolHost 已停止'));
+        job.reject(toolHostError('ToolHost 已停止；本请求尚未发送，未执行写入。', {
+          code: 'TOOLHOST_STOPPED_BEFORE_DISPATCH',
+          dispatched: false,
+          outcomeKnown: true,
+        }));
       }
     }
     let stopError;
     try {
       await new Promise((resolve, reject) => {
       const terminate = setTimeout(() => child.kill('SIGKILL'), 2000);
-      const deadline = setTimeout(() => reject(new Error('ToolHost 停止超时')), 5000);
+      const deadline = setTimeout(() => reject(toolHostError('ToolHost 停止超时', {
+        code: 'TOOLHOST_STOP_TIMEOUT',
+        dispatched: true,
+        outcomeKnown: false,
+      })), 5000);
       child.once('close', () => {
         clearTimeout(terminate);
         clearTimeout(deadline);

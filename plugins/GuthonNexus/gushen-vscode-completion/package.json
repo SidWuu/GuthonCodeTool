@@ -2,7 +2,7 @@
   "name": "guthon-nexus-vscode",
   "displayName": "Guthon Nexus",
   "description": "Guthon API workspace, source management, database diagnostics, completions, hover documentation, and source navigation.",
-  "version": "2.9.23",
+  "version": "3.0.0",
   "publisher": "gushen-local",
   "icon": "resources/icon.png",
   "private": true,
@@ -83,6 +83,11 @@
           "enum": ["tree", "flat"],
           "default": "tree",
           "description": "过程函数包按目录层级或完整包名显示。"
+        },
+        "gushenCompletion.muteWorkspaceSounds": {
+          "type": "boolean",
+          "default": true,
+          "description": "打开已连接的谷神本地工作区时自动关闭 IDE 提示音（关闭后可通过命令恢复原工作区设置）。"
         },
         "gushenCompletion.sourceTreeOrder": {
           "type": "string",
@@ -243,6 +248,10 @@
       {"command":"gushenCompletion.exportSystemScripts","title":"Guthon Nexus: 导出系统脚本","shortTitle":"导出系统脚本"},
       {"command":"gushenCompletion.exportViews","title":"Guthon Nexus: 导出视图源码","shortTitle":"导出视图"},
       {"command":"gushenCompletion.runDoctor","title":"Guthon Nexus: 检查本地环境"},
+      {"command":"gushenCompletion.runRuleLint","title":"Guthon Nexus: 运行规范检查","shortTitle":"运行规范检查","icon":"$(shield)"},
+      {"command":"gushenCompletion.showProjectHealth","title":"Guthon Nexus: 查看项目健康与规范状态","shortTitle":"项目健康与规范状态","icon":"$(heart)"},
+      {"command":"gushenCompletion.openImpactAssessment","title":"Guthon Nexus: 打开复杂度与规则影响评估","shortTitle":"复杂度与规则影响评估","icon":"$(graph)"},
+      {"command":"gushenCompletion.restoreWorkspaceSounds","title":"Guthon Nexus: 恢复工作区提示音设置"},
       {"command":"gushenCompletion.runDiagnosis","title":"Guthon Nexus: 执行源码逻辑排查","shortTitle":"执行源码排查"},
       {"command":"gushenCompletion.refreshToolView","title":"Guthon Nexus: 刷新项目状态","shortTitle":"刷新项目状态","icon":"$(refresh)"},
       {"command":"gushenCompletion.refreshApiSourceView","title":"Guthon Nexus: 刷新指定 API 项目源码"},

@@ -2,8 +2,34 @@
 if (!globalThis.GuthonBridgeHost?.isAllowed(location.href)) return;
 globalThis.__guthonContentCleanup?.();
 for (const id of ['guthon-bridge-floating-root', 'guthon-bridge-copy-overlay', 'guthon-bridge-fields-mover-overlay', 'guthon-bridge-relations-overlay']) document.getElementById(id)?.remove();
-const stopPlatformLayout = globalThis.GuthonBridgePlatformLayout?.start();
-const stopTabSorter = globalThis.GuthonBridgeTabSorter?.start();
+let stopPlatformLayout = globalThis.GuthonBridgePlatformLayout?.start();
+let stopTabSorter = globalThis.GuthonBridgeTabSorter?.start();
+let currentUiPrefs = globalThis.GuthonBridgeUiPrefs?.normalizeUiPrefs(null) || {
+  enableLayout: true,
+  enableTabSorter: true,
+  toolbarHidden: false,
+};
+function applyUiPrefs(nextPrefs) {
+  currentUiPrefs = globalThis.GuthonBridgeUiPrefs
+    ? globalThis.GuthonBridgeUiPrefs.normalizeUiPrefs(nextPrefs)
+    : { ...currentUiPrefs, ...(nextPrefs || {}) };
+  if (currentUiPrefs.enableLayout && !stopPlatformLayout) {
+    try { stopPlatformLayout = globalThis.GuthonBridgePlatformLayout?.start(); } catch {}
+  } else if (!currentUiPrefs.enableLayout && stopPlatformLayout) {
+    try { stopPlatformLayout(); } catch {}
+    stopPlatformLayout = null;
+  }
+  if (currentUiPrefs.enableTabSorter && !stopTabSorter) {
+    try { stopTabSorter = globalThis.GuthonBridgeTabSorter?.start(); } catch {}
+  } else if (!currentUiPrefs.enableTabSorter && stopTabSorter) {
+    try { stopTabSorter(); } catch {}
+    stopTabSorter = null;
+  }
+  const floatingRoot = document.getElementById('guthon-bridge-floating-root');
+  if (floatingRoot) {
+    floatingRoot.style.display = currentUiPrefs.toolbarHidden ? 'none' : '';
+  }
+}
 const documentListeners = [];
 function listenDocument(type, listener, options) {
   document.addEventListener(type, listener, options);
@@ -12,7 +38,17 @@ function listenDocument(type, listener, options) {
 function blockSyntheticClick(event) {
   if (!event.isTrusted && event.target?.closest?.('[id^="guthon-bridge-"]')) event.stopImmediatePropagation();
 }
+function handleQuickShortcut(event) {
+  if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey && String(event.key || '').toUpperCase() === 'G') {
+    event.preventDefault();
+    const next = { ...currentUiPrefs, toolbarHidden: !currentUiPrefs.toolbarHidden };
+    applyUiPrefs(next);
+    void globalThis.GuthonBridgeUiPrefs?.saveUiPrefs(getStorageLocal(), next);
+  }
+}
 listenDocument("click", blockSyntheticClick, true);
+listenDocument("keydown", handleQuickShortcut, false);
+void globalThis.GuthonBridgeUiPrefs?.readUiPrefs(getStorageLocal()).then((prefs) => applyUiPrefs(prefs));
 const OUTPUT_DIR_STORAGE_KEY = "guthonBridgeOutputDir";
 const FLOATING_ROOT_ID = "guthon-bridge-floating-root";
 const COPY_OVERLAY_ID = "guthon-bridge-copy-overlay";
@@ -54,7 +90,9 @@ function getStorageLocal() {
 
 function stopExtensionLoops() {
   stopPlatformLayout?.();
+  stopPlatformLayout = null;
   stopTabSorter?.();
+  stopTabSorter = null;
   if (gIntervalId !== null) {
     clearInterval(gIntervalId);
     gIntervalId = null;
@@ -446,9 +484,11 @@ function installFloatingToolbar() {
             });
         }
         root.hidden = true;
+        if (currentUiPrefs.toolbarHidden) root.style.display = 'none';
         document.body.appendChild(root);
     }
     root.dataset.mode = mode;
+    root.style.display = currentUiPrefs.toolbarHidden ? 'none' : '';
     return root;
 }
 
@@ -1141,7 +1181,12 @@ window.addEventListener("popstate", refreshToolbarButtonsSafely);
 window.addEventListener("focus", refreshToolbarButtonsSafely);
 
 function onToolbarSettingsChanged(changes, area) {
-    if (area !== "local" || !(changes.guthonBridgeToken || changes.guthonBridgePort
+    if (area !== "local") return;
+    const prefsKey = globalThis.GuthonBridgeUiPrefs?.UI_PREFS_STORAGE_KEY || "guthonBridgeUiPrefs";
+    if (changes[prefsKey]) {
+        applyUiPrefs(changes[prefsKey].newValue);
+    }
+    if (!(changes.guthonBridgeToken || changes.guthonBridgePort
         || changes[GuthonBridgeWorkspace.STORAGE_KEY])) return;
     const root = document.getElementById(FLOATING_ROOT_ID);
     if (root) renderFloatingToolbar(root);

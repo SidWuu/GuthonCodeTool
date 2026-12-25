@@ -333,7 +333,13 @@ def _execute(workspace, action, payload):
     if action == "history":
         return {"operations": store.history(payload.get("limit", 20))}
     if action == "operation":
-        return store.operation(payload.get("operationId"))
+        from . import sync
+
+        return sync.get_operation(
+            workspace,
+            payload.get("operationId"),
+            idempotency_key=payload.get("idempotencyKey") or payload.get("idempotency_key"),
+        )
     if action == "inherited-write":
         from .inheritance_edit import write
 

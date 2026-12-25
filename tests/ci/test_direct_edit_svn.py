@@ -254,7 +254,7 @@ class DirectEditSvnTest(WorkspaceCase):
         svn("svn", "checkout", self.url, str(remote))
         svn("svn", "propset", "svn:eol-style", "CRLF", str(remote / self.relative))
         svn("svn", "commit", str(remote / self.relative), "-m", "set eol")
-        svn("svn", "update", str(self.checkout))
+        svn("svn", "update", "--non-interactive", "--accept", "postpone", str(self.checkout))
         self.assertIn(b"\r\n", self.path.read_bytes())
         result = direct_edit.inspect_file(self.workspace, self.path, refresh=True)
         self.assertFalse(result["modified"])
@@ -273,7 +273,7 @@ class DirectEditSvnTest(WorkspaceCase):
         (remote / self.relative).write_text("return 'remote';\n")
         svn("svn", "commit", str(remote / self.relative), "-m", "remote")
         self.path.write_text("return 'local';\n")
-        svn("svn", "update", str(self.checkout))
+        svn("svn", "update", "--non-interactive", "--accept", "postpone", str(self.checkout))
         with self.assertRaisesRegex(ValueError, "冲突|不可编辑"):
             direct_edit.inspect_file(self.workspace, self.path, refresh=True)
 

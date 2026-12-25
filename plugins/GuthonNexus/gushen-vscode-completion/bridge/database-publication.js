@@ -1,5 +1,5 @@
 const {createHash} = require('node:crypto');
-const {createDatabasePublishJournal, sourceHash, procedureProductHash, MAX_PAGE_BYTES} = require('./database-source-publish');
+const {createDatabasePublishJournal, normalizePublicationReceipt, sourceHash, procedureProductHash, MAX_PAGE_BYTES} = require('./database-source-publish');
 
 function createDatabasePublication(directory, { resolveContext, assertDatabaseWorkspace, authorizeTarget, confirmCandidate, browserRequest, refreshMirror, onProgress }) {
   const journalFor = (context, recheckCandidate) => createDatabasePublishJournal(directory, {
@@ -148,8 +148,8 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
           ? item.target.pageId === target.pageId
           : item.target.funId === target.funId && item.target.dataSourceId === target.dataSourceId));
       if (pending && !journal.find(workspaceKey, operationId)) {
-        return {workspaceKey, target, operationId, state:'NOT_WRITTEN', reason:'VERSION_RESERVED',
-          originalOperationId:pending.operationId};
+        return normalizePublicationReceipt({workspaceKey, target, operationId, state:'NOT_WRITTEN', reason:'VERSION_RESERVED',
+          originalOperationId:pending.operationId}, { dispatched: false, accepted: false });
       }
       let {baseContent, content} = candidate;
       if (mergeReviewId !== undefined) {
@@ -206,16 +206,21 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
 }
 
 function publicationStatus(record) {
+  const normalized = record?.sourceMode === 'database' && Array.isArray(record?.recoveryActions)
+    ? record
+    : normalizePublicationReceipt(record);
   const {workspaceKey, operationId, state, reason, originalOperationId, platformVersion, platformCode, platformMessage,
-    target, workcopyState, platformDiffers, pageDifferences} = record;
+    target, workcopyState, platformDiffers, pageDifferences,
+    sourceMode, localWrite, receiptStatus, dispatchStatus, platformResult, readbackStatus, recoveryActions} = normalized;
   return {workspaceKey, operationId, state, reason, originalOperationId, platformVersion, platformCode, workcopyState, platformDiffers,
-    ...(record.sourceIdentity?.sourcePath ? {sourcePath:record.sourceIdentity.sourcePath} : {}),
-    ...(record.mirrorMessage ? {mirrorMessage:record.mirrorMessage} : {}),
+    sourceMode, localWrite, receiptStatus, dispatchStatus, platformResult, readbackStatus, recoveryActions,
+    ...(normalized.sourceIdentity?.sourcePath ? {sourcePath:normalized.sourceIdentity.sourcePath} : {}),
+    ...(normalized.mirrorMessage ? {mirrorMessage:normalized.mirrorMessage} : {}),
     ...(platformMessage ? {platformMessage} : {}),
-    ...(record.reviewedVersion ? {saveBaseVersion:record.expectedVersion} : {}),
+    ...(normalized.reviewedVersion ? {saveBaseVersion:normalized.expectedVersion} : {}),
     ...(pageDifferences ? {pageDifferences} : {}),
-    ...((state === 'MIRROR_PENDING' || state === 'SAVED_WITH_DIFFERENCES' || state === 'VERIFIED' && record.hasBeforeContent)
-        && typeof record.submittedContent === 'string' ? {canCompareReadback:true} : {}),
+    ...((state === 'MIRROR_PENDING' || state === 'SAVED_WITH_DIFFERENCES' || state === 'VERIFIED' && normalized.hasBeforeContent)
+        && typeof normalized.submittedContent === 'string' ? {canCompareReadback:true} : {}),
     target: {sourceId:target.sourceId, origin:target.origin, systemId:target.systemId, dataSourceId:target.dataSourceId,
       procedureId:target.procedureId, procedureAlias:target.procedureAlias, funId:target.funId,
       pageId:target.pageId, pageAlias:target.pageAlias, pageType:target.pageType}};

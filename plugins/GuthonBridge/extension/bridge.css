@@ -200,6 +200,145 @@ body.guthon-bridge-popup {
   font-size: 12px;
 }
 
+.guthon-bridge-popup .component-banner {
+  padding: 6px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 12px;
+  display: grid;
+  gap: 2px;
+  background: #fff;
+}
+
+.guthon-bridge-popup .component-banner.is-mismatch {
+  border-color: #dc2626;
+  background: #fef2f2;
+  color: #991b1b;
+}
+
+.guthon-bridge-popup .component-banner.is-pending {
+  border-color: #d97706;
+  background: #fffbeb;
+  color: #92400e;
+}
+
+.guthon-bridge-popup .component-banner.is-offline {
+  border-color: #94a3b8;
+  background: #f8fafc;
+  color: #475569;
+}
+
+.guthon-bridge-popup .component-banner.is-active {
+  border-color: #86efac;
+  background: #f0fdf4;
+  color: #166534;
+}
+
+.guthon-bridge-popup .component-banner-title {
+  font-weight: 600;
+}
+
+.guthon-bridge-popup .component-banner-meta,
+.guthon-bridge-popup .component-banner-tip {
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.guthon-bridge-popup .capacity-summary,
+.guthon-bridge-popup .history-counts {
+  font-size: 12px;
+  color: #334155;
+}
+
+.guthon-bridge-popup .capacity-workspaces {
+  display: grid;
+  gap: 3px;
+  font-size: 11px;
+  color: #475569;
+}
+
+.guthon-bridge-popup .history-filters,
+.guthon-bridge-popup .history-cleanup-actions,
+.guthon-bridge-popup .recent-pulls-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 4px;
+  align-items: center;
+}
+
+.guthon-bridge-popup .history-cleanup-actions {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.guthon-bridge-popup select {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  background: #fff;
+  font-size: 11px;
+}
+
+.guthon-bridge-popup .bridge-history-list {
+  display: grid;
+  gap: 5px;
+  max-height: 180px;
+  overflow-y: auto;
+  font-size: 11px;
+}
+
+.guthon-bridge-popup .bridge-history-item {
+  padding: 5px 6px;
+  border: 1px solid #e2e8f0;
+  border-radius: 4px;
+  background: #fff;
+  display: grid;
+  gap: 2px;
+}
+
+.guthon-bridge-popup .bridge-history-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.guthon-bridge-popup .state-badge {
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  background: #e2e8f0;
+  color: #334155;
+}
+
+.guthon-bridge-popup .state-completed { background: #dcfce7; color: #166534; }
+.guthon-bridge-popup .state-failed { background: #fee2e2; color: #991b1b; }
+.guthon-bridge-popup .state-unknown,
+.guthon-bridge-popup .state-invalid { background: #fef3c7; color: #92400e; }
+.guthon-bridge-popup .state-running,
+.guthon-bridge-popup .state-queued { background: #dbeafe; color: #1d4ed8; }
+
+.guthon-bridge-popup .bridge-history-time {
+  margin-left: auto;
+  color: #64748b;
+}
+
+.guthon-bridge-popup .bridge-history-summary {
+  color: #475569;
+  overflow-wrap: anywhere;
+}
+
+.guthon-bridge-popup .history-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: #475569;
+}
+
 /* Floating actions and overlays */
 .guthon-bridge-inline {
     position: fixed;

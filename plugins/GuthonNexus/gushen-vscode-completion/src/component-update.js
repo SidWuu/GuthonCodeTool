@@ -63,6 +63,18 @@ function managedChrome(root) {
   return { directory, version: manifest.version, installId: marker.installId, sourceBuildId: marker.sourceBuildId, status: '已托管' };
 }
 
+const LIFECYCLE_STATES = Object.freeze(['downloaded', 'installed', 'pending-reload', 'active-running', 'mismatch']);
+const EXPECTED_BRIDGE_PROTOCOL_VERSION = 2;
+
+function safeCompareVersions(left, right) {
+  if (typeof left !== 'string' || typeof right !== 'string') return undefined;
+  try {
+    return compareVersions(left, right);
+  } catch {
+    return undefined;
+  }
+}
+
 function updatePlan(catalog, current) {
   const tool = { id: 'tool', label: 'GuthonCodeTool' + (current.mode === 'script' ? '（调试 pyz）' : ''),
     current: current.toolVersion, target: catalog.components.tool.version, unknown: !current.toolVersion,
@@ -73,8 +85,10 @@ function updatePlan(catalog, current) {
     target: catalog.components.bridge.version, unknown: !current.chromeVersion,
     update: Boolean(current.chromeVersion && compareVersions(catalog.components.bridge.version, current.chromeVersion) > 0),
     bootstrap: !current.chromeVersion };
-  for (const [item, buildId] of [[nexus, current.nexusBuildId], [chrome, current.chromeBuildId]]) {
-    const targetBuild = catalog.components[item.id].buildId;
+  const buildChecks = [[nexus, current.nexusBuildId], [chrome, current.chromeBuildId]];
+  if (current.mode !== 'source-development') buildChecks.unshift([tool, current.toolBuildId]);
+  for (const [item, buildId] of buildChecks) {
+    const targetBuild = catalog.components[item.id]?.buildId;
     if (item.target === item.current && targetBuild && targetBuild !== buildId && (buildId || catalog.local)) {
       item.codeChanged = true;
       item.update = true;
@@ -84,6 +98,325 @@ function updatePlan(catalog, current) {
   if (tool.current && compareVersions(tool.target, tool.current) < 0) tool.status = '当前版本较新';
   if (current.mode === 'source-development') tool.status = '工具源码由开发者管理';
   return [tool, nexus, chrome];
+}
+
+function evaluateComponentCompatibility({
+  nexusVersion,
+  nexusBuildId,
+  backendVersion,
+  backendBuildId,
+  runningBackendVersion,
+  runningBackendBuildId,
+  backendCapabilities,
+  bridgeProtocolVersion,
+  bridgeVersion,
+  chromeProtocolVersion,
+  chromeVersion,
+  expectedBridgeProtocolVersion = EXPECTED_BRIDGE_PROTOCOL_VERSION,
+} = {}) {
+  const warnings = [];
+  const errors = [];
+  const push = (list, entry) => list.push(entry);
+
+  if (backendCapabilities !== undefined && backendCapabilities !== null) {
+    const capSet = backendCapabilities instanceof Set
+      ? new Set([...backendCapabilities].filter(item => typeof item === 'string'))
+      : new Set(Array.isArray(backendCapabilities) ? backendCapabilities.filter(item => typeof item === 'string') : []);
+    if (!capSet.has('cancel-index-v1')) {
+      push(warnings, {
+        code: 'BACKEND_CAPABILITY_MISSING_CANCEL_INDEX',
+        severity: 'warning',
+        component: 'tool',
+        message: '当前后端不支持索引协作式取消（缺少 cancel-index-v1）',
+        affectedCapabilities: ['cancel-index-v1'],
+        remediation: '请升级 GuthonCodeTool 后端至支持协作式取消的版本',
+      });
+    }
+    if (!capSet.has('lint-structured-v1')) {
+      push(warnings, {
+        code: 'BACKEND_CAPABILITY_MISSING_LINT_STRUCTURED',
+        severity: 'warning',
+        component: 'tool',
+        message: '当前后端不支持结构化规则诊断（缺少 lint-structured-v1）',
+        affectedCapabilities: ['lint-structured-v1'],
+        remediation: '请升级 GuthonCodeTool 后端至支持结构化规则检查的版本',
+      });
+    }
+  }
+
+  if (runningBackendVersion && backendVersion) {
+    const versionDiff = safeCompareVersions(runningBackendVersion, backendVersion);
+    if (versionDiff !== undefined && versionDiff < 0) {
+      push(errors, {
+        code: 'TOOLHOST_VERSION_STALE',
+        severity: 'error',
+        component: 'tool',
+        message: `运行中的 ToolHost 版本（${runningBackendVersion}）落后于磁盘后端版本（${backendVersion}）`,
+        affectedCapabilities: ['toolhost-runtime', 'backend-cli'],
+        remediation: '请重启 ToolHost 或重新加载编辑器窗口以切换到最新后端',
+      });
+    } else if (versionDiff !== undefined && versionDiff > 0) {
+      push(warnings, {
+        code: 'TOOLHOST_VERSION_AHEAD',
+        severity: 'warning',
+        component: 'tool',
+        message: `运行中的 ToolHost 版本（${runningBackendVersion}）与磁盘后端版本（${backendVersion}）不一致`,
+        affectedCapabilities: ['toolhost-runtime'],
+        remediation: '请核对工具路径并重启 ToolHost',
+      });
+    }
+  }
+
+  if (runningBackendBuildId && backendBuildId && runningBackendBuildId !== backendBuildId) {
+    push(warnings, {
+      code: 'TOOLHOST_BUILD_DRIFT',
+      severity: 'warning',
+      component: 'tool',
+      message: '运行中的 ToolHost 构建标识与磁盘后端不一致',
+      affectedCapabilities: ['toolhost-runtime'],
+      remediation: '请重启 ToolHost 或重新加载窗口以启用最新后端构建',
+    });
+  }
+
+  if (bridgeProtocolVersion !== undefined && bridgeProtocolVersion !== null
+      && bridgeProtocolVersion !== expectedBridgeProtocolVersion) {
+    push(errors, {
+      code: 'BRIDGE_PROTOCOL_MISMATCH',
+      severity: 'error',
+      component: 'bridge',
+      message: `Guthon Bridge 服务协议版本不匹配（当前 ${bridgeProtocolVersion}，期望 ${expectedBridgeProtocolVersion}）`,
+      affectedCapabilities: ['browser-navigation', 'page-context', 'database-publish', 'component-updates'],
+      remediation: '请重启 Guthon Bridge 服务或同步更新三组件',
+    });
+  }
+
+  if (chromeProtocolVersion !== undefined && chromeProtocolVersion !== null) {
+    if (bridgeProtocolVersion !== undefined && bridgeProtocolVersion !== null
+        && chromeProtocolVersion !== bridgeProtocolVersion) {
+      push(errors, {
+        code: 'CHROME_BRIDGE_PROTOCOL_MISMATCH',
+        severity: 'error',
+        component: 'chrome',
+        message: `Chrome 扩展协议版本（${chromeProtocolVersion}）与 Bridge 服务（${bridgeProtocolVersion}）不一致`,
+        affectedCapabilities: ['browser-navigation', 'page-context', 'database-publish'],
+        remediation: '请在 chrome://extensions 更新并重新加载 Guthon Bridge 扩展',
+      });
+    } else if (chromeProtocolVersion !== expectedBridgeProtocolVersion) {
+      push(errors, {
+        code: 'CHROME_PROTOCOL_MISMATCH',
+        severity: 'error',
+        component: 'chrome',
+        message: `Chrome 扩展协议版本不兼容（当前 ${chromeProtocolVersion}，期望 ${expectedBridgeProtocolVersion}）`,
+        affectedCapabilities: ['browser-navigation', 'page-context', 'database-publish'],
+        remediation: '请在 chrome://extensions 更新并重新加载 Guthon Bridge 扩展',
+      });
+    }
+  }
+
+  if (bridgeVersion && chromeVersion && bridgeVersion !== chromeVersion) {
+    const cmp = safeCompareVersions(bridgeVersion, chromeVersion);
+    const bridgeMajor = String(bridgeVersion).split('.')[0];
+    const chromeMajor = String(chromeVersion).split('.')[0];
+    if (cmp !== undefined && bridgeMajor !== chromeMajor) {
+      push(errors, {
+        code: 'CHROME_BRIDGE_VERSION_MISMATCH',
+        severity: 'error',
+        component: 'chrome',
+        message: `Chrome 扩展版本（${chromeVersion}）与 Bridge 版本（${bridgeVersion}）主版本不一致`,
+        affectedCapabilities: ['browser-navigation', 'page-context', 'database-publish'],
+        remediation: '请同步更新并重载 Chrome 扩展与 Bridge 服务',
+      });
+    } else if (cmp !== undefined) {
+      push(warnings, {
+        code: 'CHROME_BRIDGE_VERSION_DRIFT',
+        severity: 'warning',
+        component: 'chrome',
+        message: `Chrome 扩展版本（${chromeVersion}）与 Bridge 版本（${bridgeVersion}）存在版本差异`,
+        affectedCapabilities: ['browser-navigation', 'page-context'],
+        remediation: '建议在 chrome://extensions 重新加载扩展以保持版本一致',
+      });
+    }
+  }
+
+  const allIssues = [...errors, ...warnings];
+  const affectedCapabilities = [...new Set(allIssues.flatMap(item => item.affectedCapabilities || []))];
+  const remediation = [...new Set(allIssues.map(item => item.remediation).filter(Boolean))];
+  return {
+    compatible: errors.length === 0,
+    status: errors.length ? 'incompatible' : warnings.length ? 'degraded' : 'compatible',
+    versions: {
+      nexusVersion,
+      nexusBuildId,
+      backendVersion,
+      backendBuildId,
+      runningBackendVersion,
+      runningBackendBuildId,
+      bridgeProtocolVersion,
+      bridgeVersion,
+      chromeProtocolVersion,
+      chromeVersion,
+    },
+    warnings,
+    errors,
+    affectedCapabilities,
+    remediation,
+  };
+}
+
+function componentLifecycleStates({ rows = [], actual = {}, operation, nexusState, reloadRequest, compatibility } = {}) {
+  const rowFor = id => rows.find(item => item.id === id);
+  const issuesFor = components => [
+    ...(compatibility?.errors || []),
+    ...(compatibility?.warnings || []),
+  ].filter(item => components.includes(item.component));
+  const errorsFor = components => (compatibility?.errors || []).filter(item => components.includes(item.component));
+
+  // Backend (tool)
+  const toolRow = rowFor('tool');
+  const toolIssues = issuesFor(['tool']);
+  const toolErrors = errorsFor(['tool']);
+  const runningToolVersion = actual.runningToolVersion;
+  const runningToolBuildId = actual.runningToolBuildId;
+  const toolDrift = Boolean(
+    (runningToolVersion && actual.toolVersion && runningToolVersion !== actual.toolVersion)
+    || (runningToolBuildId && actual.toolBuildId && runningToolBuildId !== actual.toolBuildId)
+  );
+  const toolDownloaded = Boolean(actual.toolDownloaded || operation?.downloaded?.includes('tool') || operation?.phase === 'PREPARED');
+  let toolState = 'installed';
+  let toolAffected = [...new Set(toolIssues.flatMap(item => item.affectedCapabilities || []))];
+  let toolRemediation = toolIssues[0]?.remediation || '';
+  if (operation?.completed?.includes('tool') && toolDrift) {
+    toolState = 'pending-reload';
+    toolAffected = [...new Set([...toolAffected, 'toolhost-runtime'])];
+    toolRemediation ||= '后端更新已安装，请重启 ToolHost 或重新加载窗口使新版本生效';
+  } else if (toolErrors.length || toolDrift) {
+    toolState = 'mismatch';
+    toolAffected = [...new Set([...toolAffected, 'toolhost-runtime'])];
+    toolRemediation ||= '运行中的后端与磁盘版本不一致，请重启 ToolHost 或核对工具路径';
+  } else if (toolDownloaded && !operation?.completed?.includes('tool')) {
+    toolState = 'downloaded';
+    toolRemediation ||= '后端更新包已下载校验，等待执行安装';
+  } else if (runningToolVersion && (!actual.toolVersion || runningToolVersion === actual.toolVersion)) {
+    toolState = 'active-running';
+  } else if (actual.toolVersion) {
+    toolState = 'installed';
+  } else {
+    toolState = 'mismatch';
+    toolAffected = [...new Set([...toolAffected, 'backend-cli'])];
+    toolRemediation ||= '未能确认 GuthonCodeTool 后端版本，请检查运行模式和工具路径';
+  }
+
+  // Nexus
+  const nexusRow = rowFor('nexus');
+  const nexusErrors = errorsFor(['nexus']);
+  const nexusPendingReload = Boolean(
+    (nexusState?.phase === 'INSTALLED'
+      && (actual.nexusVersion !== nexusState.version || (nexusState.buildId && actual.nexusBuildId !== nexusState.buildId)))
+    || operation?.pendingReload
+  );
+  const nexusDownloaded = Boolean(
+    actual.nexusDownloaded || operation?.phase === 'READY_NEXUS' || nexusState?.phase === 'DOWNLOADED'
+  );
+  let nexusLifecycle = 'active-running';
+  let nexusAffected = [...new Set(issuesFor(['nexus']).flatMap(item => item.affectedCapabilities || []))];
+  let nexusRemediation = issuesFor(['nexus'])[0]?.remediation || '';
+  if (nexusErrors.length) {
+    nexusLifecycle = 'mismatch';
+    nexusAffected = [...new Set([...nexusAffected, 'nexus-ui'])];
+    nexusRemediation ||= 'Nexus 版本与当前运行组件存在不兼容，请更新并重新加载窗口';
+  } else if (nexusPendingReload) {
+    nexusLifecycle = 'pending-reload';
+    nexusAffected = [...new Set([...nexusAffected, 'nexus-ui', 'mcp-session', 'component-updates'])];
+    nexusRemediation ||= 'Nexus 更新已安装，请重新加载编辑器窗口以启用新版本';
+  } else if (nexusDownloaded) {
+    nexusLifecycle = 'downloaded';
+    nexusAffected = [...new Set([...nexusAffected, 'nexus-ui'])];
+    nexusRemediation ||= 'Nexus VSIX 已下载并校验，等待安装并重载窗口';
+  } else if (actual.nexusVersion) {
+    nexusLifecycle = 'active-running';
+  } else {
+    nexusLifecycle = 'installed';
+  }
+
+  // Chrome extension (bridge)
+  const bridgeRow = rowFor('bridge');
+  const bridgeIssues = issuesFor(['bridge', 'chrome']);
+  const bridgeErrors = errorsFor(['bridge', 'chrome']);
+  const relevantClients = (actual.clients || []).filter(item =>
+    !actual.chrome?.installId || !item.installId || item.installId === actual.chrome.installId
+  );
+  const clientMismatch = relevantClients.length > 0 && relevantClients.some(item =>
+    (actual.chromeVersion && item.version && item.version !== actual.chromeVersion)
+    || (actual.chrome?.sourceBuildId && item.sourceBuildId && item.sourceBuildId !== actual.chrome.sourceBuildId)
+  );
+  const chromeReloadPending = Boolean(
+    reloadRequest
+    && (!actual.chrome?.installId || !reloadRequest.installId || reloadRequest.installId === actual.chrome.installId)
+    && (!actual.chromeVersion || !reloadRequest.version || reloadRequest.version === actual.chromeVersion)
+  );
+  const chromeDownloaded = Boolean(actual.chromeDownloaded || operation?.downloaded?.includes('bridge'));
+  let bridgeLifecycle = 'installed';
+  let bridgeAffected = [...new Set(bridgeIssues.flatMap(item => item.affectedCapabilities || []))];
+  let bridgeRemediation = bridgeIssues[0]?.remediation || '';
+  if (bridgeErrors.length) {
+    bridgeLifecycle = 'mismatch';
+    bridgeAffected = [...new Set([...bridgeAffected, 'browser-navigation', 'page-context', 'database-publish'])];
+    bridgeRemediation ||= 'Bridge 或 Chrome 扩展协议版本不兼容，请同步更新并重载';
+  } else if (clientMismatch) {
+    bridgeLifecycle = chromeReloadPending ? 'pending-reload' : 'mismatch';
+    bridgeAffected = [...new Set([...bridgeAffected, 'browser-navigation', 'page-context', 'database-publish'])];
+    bridgeRemediation ||= chromeReloadPending
+      ? 'Chrome 扩展新版本已托管，请在 chrome://extensions 重新加载扩展并刷新平台页面'
+      : 'Chrome 扩展运行版本与托管文件不一致，请在 chrome://extensions 重新加载扩展';
+  } else if (relevantClients.length > 0 && actual.chromeVersion) {
+    bridgeLifecycle = 'active-running';
+  } else if (chromeReloadPending && actual.chromeVersion) {
+    bridgeLifecycle = 'pending-reload';
+    bridgeAffected = [...new Set([...bridgeAffected, 'browser-navigation', 'page-context'])];
+    bridgeRemediation ||= 'Chrome 扩展新版本已托管，等待重新加载并连接 Bridge';
+  } else if (chromeDownloaded && !actual.chromeVersion) {
+    bridgeLifecycle = 'downloaded';
+    bridgeRemediation ||= 'Chrome 扩展更新包已下载，等待提取至托管目录';
+  } else if (actual.chromeVersion) {
+    bridgeLifecycle = 'installed';
+    bridgeRemediation ||= 'Chrome 扩展已托管，当前未检测到浏览器连接';
+  } else {
+    bridgeLifecycle = 'mismatch';
+    bridgeAffected = [...new Set([...bridgeAffected, 'browser-navigation', 'page-context'])];
+    bridgeRemediation ||= 'Chrome 扩展尚未托管，请在 chrome://extensions 加载托管目录';
+  }
+
+  return {
+    tool: {
+      id: 'tool',
+      state: toolState,
+      currentVersion: actual.toolVersion,
+      targetVersion: toolRow?.target,
+      runningVersion: runningToolVersion,
+      currentBuildId: actual.toolBuildId,
+      runningBuildId: runningToolBuildId,
+      affectedCapabilities: toolAffected,
+      remediation: toolRemediation,
+    },
+    nexus: {
+      id: 'nexus',
+      state: nexusLifecycle,
+      currentVersion: actual.nexusVersion,
+      targetVersion: nexusRow?.target,
+      currentBuildId: actual.nexusBuildId,
+      affectedCapabilities: nexusAffected,
+      remediation: nexusRemediation,
+    },
+    bridge: {
+      id: 'bridge',
+      state: bridgeLifecycle,
+      currentVersion: actual.chromeVersion,
+      targetVersion: bridgeRow?.target,
+      currentBuildId: actual.chromeBuildId,
+      affectedCapabilities: bridgeAffected,
+      remediation: bridgeRemediation,
+    },
+  };
 }
 
 function hostSettings(source) {
@@ -269,4 +602,5 @@ function interruptedUpdate(root, loadedNexusVersion, loadedNexusBuildId) {
 }
 
 module.exports = { updateRoot, readJson, saveJson, managedChrome, updatePlan, hostSettings,
-  prepareUpdate, applyUpdate, interruptedUpdate, withUpdateLock, ownedDirectory };
+  prepareUpdate, applyUpdate, interruptedUpdate, withUpdateLock, ownedDirectory,
+  LIFECYCLE_STATES, evaluateComponentCompatibility, componentLifecycleStates };

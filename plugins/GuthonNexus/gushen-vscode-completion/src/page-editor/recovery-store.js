@@ -8,11 +8,41 @@ function reference(value) {
   return true;
 }
 
+const MAX_RETAINED_RECORDS = 60;
+
 class PageRecoveryStore {
-  constructor(context) { this.root = context?.storageUri?.fsPath || context?.globalStorageUri?.fsPath; }
+  constructor(context, { maxRetained = MAX_RETAINED_RECORDS } = {}) {
+    this.root = context?.storageUri?.fsPath || context?.globalStorageUri?.fsPath;
+    this.maxRetained = Number.isInteger(maxRetained) && maxRetained > 0 ? maxRetained : MAX_RETAINED_RECORDS;
+  }
   directory(key) {
     if (!this.root || !/^guthon\.pageDraft\.[a-f0-9]{64}$/.test(key)) throw new Error('页面恢复记录缺少明确的 IDE 私有存储位置或页面身份');
     return path.join(this.root, 'page-recovery', key.slice('guthon.pageDraft.'.length));
+  }
+  async prune(key, keepIds = new Set()) {
+    const directory = this.directory(key);
+    let entries;
+    try { entries = await fs.readdir(directory); }
+    catch (error) { if (error.code === 'ENOENT') return 0; throw error; }
+    const candidates = [];
+    for (const name of entries) {
+      if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+      const id = name.slice(0, -5);
+      if (keepIds.has(id)) continue;
+      try {
+        const stat = await fs.lstat(path.join(directory, name));
+        if (stat.isFile()) candidates.push({ name, mtimeMs: stat.mtimeMs });
+      } catch { /* ignore concurrent removal */ }
+    }
+    const allowedExtra = Math.max(0, this.maxRetained - keepIds.size);
+    if (candidates.length <= allowedExtra) return 0;
+    candidates.sort((a, b) => a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name));
+    let removed = 0;
+    for (const victim of candidates.slice(0, candidates.length - allowedExtra)) {
+      try { await fs.unlink(path.join(directory, victim.name)); removed++; }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+    return removed;
   }
   async save(key, value) {
     if (!value || reference(value)) return value;
@@ -23,6 +53,8 @@ class PageRecoveryStore {
     }
     const directory = this.directory(key);
     await fs.mkdir(directory, {recursive: true, mode: 0o700});
+    const activeIds = new Set();
+    if (reference(previous)) activeIds.add(previous.id);
     for (const record of pending.reverse()) {
       const text = JSON.stringify({...record, previous}), id = crypto.createHash('sha256').update(text).digest('hex');
       const target = path.join(directory, id + '.json');
@@ -39,8 +71,10 @@ class PageRecoveryStore {
       } finally {
         try { await fs.unlink(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; }
       }
+      activeIds.add(id);
       previous = {kind: 'page-recovery-v1', id};
     }
+    await this.prune(key, activeIds).catch(() => {});
     if (process.platform !== 'win32') for (const name of [directory, path.dirname(directory), this.root]) {
       const handle = await fs.open(name, 'r');
       try { await handle.sync(); } finally { await handle.close(); }

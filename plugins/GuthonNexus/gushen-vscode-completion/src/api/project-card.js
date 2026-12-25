@@ -26,8 +26,26 @@ function diagnosticModel(diagnostic) {
   }
   return model;
 }
-function cardModel(workspace,status={},authentication={authenticated:true,session:status.lastLogin}) {
+function extractHealthSummary(health) {
+  if(!health || typeof health!=='object')return undefined;
+  const dialect=health.dialect?.dialect ? String(health.dialect.dialect) : (health.dialect ? '未确认' : undefined);
+  const standardsVersion=health.governance?.standardsVersion ? String(health.governance.standardsVersion) : undefined;
+  const governanceStatus=health.governance?.installed===false ? '未安装'
+    : Number(health.governance?.conflictCount)>0 ? `冲突 ${health.governance.conflictCount}`
+    : health.governance?.status ? String(health.governance.status) : undefined;
+  const pendingOps=Number.isInteger(health.pendingOperations?.count) ? health.pendingOperations.count : undefined;
+  const lint=health.lint && typeof health.lint==='object' ? {
+    status: String(health.lint.status || 'not-executed'),
+    executed: health.lint.executed,
+    errorCount: Number(health.lint.errorCount) || 0,
+    warningCount: Number(health.lint.warningCount) || 0,
+  } : undefined;
+  if(!dialect && !standardsVersion && !governanceStatus && pendingOps===undefined && !lint)return undefined;
+  return {dialect,standardsVersion,governanceStatus,pendingOps,lint,status:health.status};
+}
+function cardModel(workspace,status={},authentication={authenticated:true,session:status.lastLogin},health=undefined) {
   const sourceMode=workspace.sourceMode || 'api';
+  const healthSummary=extractHealthSummary(health || workspace.health || status?.health);
   if(sourceMode!=='api') {
     const summary=workspace.sourceSummary || {};
     const connection=workspace.sourceConnection;
@@ -41,6 +59,7 @@ function cardModel(workspace,status={},authentication={authenticated:true,sessio
       address:sourceMode==='database' ? formatSourceDatabaseUrl(connection?.connection) : connection?.repositoryUrl,
       user:sourceMode==='database' ? connection?.connection?.username : connection?.username,
       scope,sourceCount:summary.sourceCount ?? null,changed:status.changedCount ?? summary.changedCount ?? null,
+      ...(healthSummary ? {health:healthSummary} : {}),
       canPull:sourceMode==='svn'
         ? !!(workspace.capabilities?.['svn.refresh'] || workspace.capabilities?.['svn.initialize'])
           && (workspace.checkoutLayout!=='manifest-working-copies' || workspace.scopeConfigReady!==false || workspace.scopeManifestReady)
@@ -58,6 +77,7 @@ function cardModel(workspace,status={},authentication={authenticated:true,sessio
     address:status.settings.serverUrl||'',user:session?.userName||'',loginId:status.loginId,
     scope:status.pendingScope?`${scopeLabel}（待更新）`:scopeLabel,
     sourceCount:status.summary?.sourceCount ?? files.length,changed:status.summaryComplete===false ? null : status.summary?.changedCount ?? files.filter(file=>file.state!=='CLEAN').length,
+    ...(healthSummary ? {health:healthSummary} : {}),
     canPull:!!status.settings.serverUrl&&(scope.allSystems||scope.systemIds.length>0),
     canUpload:status.summaryComplete===false || (status.summary ? status.summary.uploadableCount>0 : files.some(file=>file.state==='MODIFIED'&&!file.readonly))};
 }
@@ -87,9 +107,27 @@ function projectCardHtml(model,{nonce=crypto.randomBytes(18).toString('base64'),
     const sourceLabel=model.sourceCount==null ? (model.index?.ready?'源码待检查':'索引待建立') : model.sourceCount+' 源码';
     const uploadLabel=mode==='SVN'?'提交 SVN':mode==='DATABASE'?'上传源码':'上传代码';
     const pullHint=model.pending?'正在核验登录状态':model.canPull?'拉取当前范围源码':'请检查项目连接和同步范围';
+    let healthStrip='';
+    if(model.health) {
+      const parts=[];
+      if(model.health.dialect)parts.push(`<span title="当前项目谷神方言">方言 ${e(model.health.dialect)}</span>`);
+      if(model.health.standardsVersion || model.health.governanceStatus)parts.push(`<span title="团队规范与治理状态">规范 ${e(model.health.standardsVersion || model.health.governanceStatus)}</span>`);
+      if(Number(model.health.pendingOps)>0)parts.push(`<span class="has-changes" title="待核验操作数">待核验 ${e(model.health.pendingOps)}</span>`);
+      if(model.health.lint) {
+        const l=model.health.lint;
+        const lintText=l.status==='env-error'?'检查异常'
+          : (l.status==='not-executed' || l.executed===false)?'未检查'
+          : (l.status==='error' || l.errorCount>0)?`错误 ${l.errorCount}`
+          : (l.status==='warning' || l.warningCount>0)?`警告 ${l.warningCount}`
+          : l.status==='clean'?'检查通过':'未检查';
+        const cls=(l.status==='error' || l.status==='env-error' || l.errorCount>0)?' class="health-error"':(l.status==='warning' || l.warningCount>0)?' class="has-changes"':'';
+        parts.push(`<span${cls} title="最近一次规范检查状态">${e(lintText)}</span>`);
+      }
+      if(parts.length)healthStrip=`\n<div class="health-summary" aria-label="项目健康摘要">${parts.join('')}</div>`;
+    }
     content=`<section aria-label="当前项目详情" class="project-card"><dl>${row('项目',model.project)}${row('同步',mode)}${details}</dl></section>
 <div class="primary-actions"><button data-action="pull" ${ready&&model.canPull&&!model.pending?'':'disabled'} title="${pullHint}">更新源码</button><button class="secondary" data-action="upload" ${ready&&model.canUpload&&!model.pending?'':'disabled'}>${uploadLabel}</button></div>
-<div class="source-summary" aria-label="当前拉取范围"><span>${e(model.scope)}</span><span>${e(sourceLabel)}</span><span title="最近一次源码状态检查结果" class="${model.changed?'has-changes':''}">${model.changed==null?'修改待检查':e(model.changed)+' 修改'}</span></div>
+<div class="source-summary" aria-label="当前拉取范围"><span>${e(model.scope)}</span><span>${e(sourceLabel)}</span><span title="最近一次源码状态检查结果" class="${model.changed?'has-changes':''}">${model.changed==null?'修改待检查':e(model.changed)+' 修改'}</span></div>${healthStrip}
 <nav class="project-tools" aria-label="项目常用操作">
 ${tool('search','搜索源码','<circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3.5 3.5"/>',ready)}
 ${tool('changes','本地修改','<path d="M9.5 1.5h-6v13h9v-10zM9.5 1.5v4h3M5.5 8h5m-5 3h5"/>',ready)}
@@ -128,6 +166,7 @@ class ProjectCardProvider {
   constructor({vscode,context,api,getWorkspaces,getDiagnostic=()=>undefined,getSetup=()=>undefined,onSummary,onLegacyAction,onLegacyLogin}) {
     Object.assign(this,{vscode,context,api,getWorkspaces,getDiagnostic,getSetup,onSummary,onLegacyAction,onLegacyLogin});this.generation=0;this.disposables=[];this.form={};this.authentication=new Map();
     this.legacyStatus=new Map();
+    this.healthByWorkspace=new Map();
     this.css=fs.readFileSync(path.join(context.extensionPath,'src/api/project-card.css'),'utf8');
   }
   resolveWebviewView(view) {
@@ -255,26 +294,38 @@ class ProjectCardProvider {
     this.legacyStatus.set(workspace.workspaceKey,{binding,changedCount:status.changes.length});
     if(this.view && this.currentWorkspace?.workspaceKey===workspace.workspaceKey) this.render(this.currentWorkspace);
   }
+  updateHealth(workspaceKey,health) {
+    if(!workspaceKey)return;
+    if(!health || typeof health!=='object')this.healthByWorkspace.delete(workspaceKey);
+    else this.healthByWorkspace.set(workspaceKey,health);
+    if(this.view && this.currentWorkspace?.workspaceKey===workspaceKey) {
+      this.render(this.currentWorkspace,this.lastRenderState,this.lastRenderAuth);
+    }
+  }
   render(workspace,state,authentication) {
+    this.lastRenderState=state;
+    this.lastRenderAuth=authentication;
     if(workspace?.sourceMode==='svn') {
       const current=this.legacyStatus.get(workspace.workspaceKey);
       if(current && current.binding===(workspace.workspaceBinding?.digest || workspace.root)) state={changedCount:current.changedCount};
     }
-    const model=this.setup?{kind:'setup',...this.setup}:this.diagnostic || (workspace?cardModel(workspace,state,authentication):undefined);
+    const health=workspace ? this.healthByWorkspace.get(workspace.workspaceKey) : undefined;
+    const model=this.setup?{kind:'setup',...this.setup}:this.diagnostic || (workspace?cardModel(workspace,state,authentication,health):undefined);
     const signature=JSON.stringify({model:model?.kind==='diagnostic'||model?.sourceMode!=='api'||model?.authenticated||model?.pending?model:model?{authenticated:false,key:model.key,project:model.project,address:model.address,loginId:model.loginId}:null,form:this.form});
     if(signature===this.lastSignature)return;
     this.lastSignature=signature;
     this.view.webview.html=projectCardHtml(model,{css:this.css,form:this.form});
   }
-  invalidate(){this.generation++;this.currentKey=undefined;this.currentWorkspace=undefined;this.diagnostic=undefined;this.setup=undefined;this.form={};this.lastSignature=undefined;}
+  invalidate(){this.generation++;this.currentKey=undefined;this.currentWorkspace=undefined;this.diagnostic=undefined;this.setup=undefined;this.form={};this.lastSignature=undefined;this.lastRenderState=undefined;this.lastRenderAuth=undefined;}
   clearSelection(){this.invalidate();if(this.view)this.render();}
-  dispose(){this.generation++;for(const disposable of this.disposables)disposable.dispose();this.disposables=[];this.view=null;this.form={};this.authentication.clear();this.legacyStatus.clear();}
+  dispose(){this.generation++;for(const disposable of this.disposables)disposable.dispose();this.disposables=[];this.view=null;this.form={};this.authentication.clear();this.legacyStatus.clear();this.healthByWorkspace.clear();}
 }
 function registerProjectCard(options) {
   const provider=new ProjectCardProvider(options);
   const registration=options.vscode.window.registerWebviewViewProvider('gushenCompletion.projectDetails',provider);
   return {refresh:()=>provider.refresh(),invalidate:()=>provider.invalidate(),clearSelection:()=>provider.clearSelection(),
     updateLegacyStatus:(workspace,status)=>provider.updateLegacyStatus(workspace,status),
+    updateHealth:(workspaceKey,health)=>provider.updateHealth(workspaceKey,health),
     dispose:()=>{provider.dispose();registration.dispose();}};
 }
 module.exports={registerProjectCard,ProjectCardProvider,cardModel,projectCardHtml,escapeHtml};

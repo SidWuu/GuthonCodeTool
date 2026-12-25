@@ -3,12 +3,19 @@ const { toolArguments } = require('./tool-runtime');
 const { StringDecoder } = require('node:string_decoder');
 const { requestTimeoutMs, requestKind } = require('./tool-process-client');
 
+function attachTransportMetadata(error, { code, dispatched, outcomeKnown }) {
+  if (code && !error.code) error.code = code;
+  if (typeof error.dispatched !== 'boolean') error.dispatched = Boolean(dispatched);
+  if (typeof error.outcomeKnown !== 'boolean') error.outcomeKnown = Boolean(outcomeKnown);
+  return error;
+}
+
 function payloadError(payload) {
   const error=new Error(payload?.errors?.map(item=>item.error).join('; ') || payload?.error?.message || payload?.message || '后端返回 ok=false');
   const code=payload?.error?.code || payload?.errorCode || payload?.code;
   if(typeof code==='string' && /^[A-Z][A-Z0-9_]{2,63}$/.test(code))error.code=code;
   error.details=payload?.error?.details;
-  return error;
+  return attachTransportMetadata(error, { code: 'TOOL_COMMAND_FAILED', dispatched: true, outcomeKnown: true });
 }
 
 class ToolJsonClient {
@@ -20,14 +27,30 @@ class ToolJsonClient {
     this.outputLabel = outputLabel;
   }
 
-  async run(workspaceKey, command, args = [], input, { onOutput, timeoutMs = requestTimeoutMs(command, args), queueTimeoutMs } = {}) {
+  async run(workspaceKey, command, args = [], input, { onOutput, timeoutMs = requestTimeoutMs(command, args), queueTimeoutMs, token } = {}) {
     const tool = await this.getTool();
-    if (!tool) throw new Error('请先配置 GuthonCodeTool 运行模式和本地数据目录');
+    if (!tool) {
+      throw attachTransportMetadata(new Error('请先配置 GuthonCodeTool 运行模式和本地数据目录'), {
+        code: 'TOOL_NOT_CONFIGURED',
+        dispatched: false,
+        outcomeKnown: true,
+      });
+    }
     if (this.processClient) {
-      const payload = await this.processClient.request(tool, command, args, workspaceKey, input, {onOutput, timeoutMs, queueTimeoutMs});
+      const requestOptions = { onOutput, timeoutMs, queueTimeoutMs };
+      if (token !== undefined) requestOptions.token = token;
+      const payload = await this.processClient.request(tool, command, args, workspaceKey, input, requestOptions);
       if (payload?.ok !== true) throw payloadError(payload);
       return payload;
     }
+    if (token?.isCancellationRequested) {
+      throw attachTransportMetadata(new Error('已取消尚未执行的请求'), {
+        code: 'TOOLHOST_CANCELLED_BEFORE_DISPATCH',
+        dispatched: false,
+        outcomeKnown: true,
+      });
+    }
+    const kind = requestKind(command, args);
     const serializedInput = input === undefined ? undefined : JSON.stringify(input);
     return new Promise((resolve, reject) => {
       const child = this.spawnProcess(
@@ -51,18 +74,30 @@ class ToolJsonClient {
         killTimer.unref?.();
         finish(error);
       };
-      const timer = setTimeout(() => terminate(new Error(`${this.outputLabel} 请求超时${requestKind(command,args) === 'write' ? '；写入结果未知，请先核验工作区' : ''}`)), timeoutMs);
+      const timer = setTimeout(() => terminate(attachTransportMetadata(
+        new Error(`${this.outputLabel} 请求超时${kind === 'write' ? '；写入结果未知，请先核验工作区' : ''}`),
+        { code: 'TOOL_SPAWN_TIMEOUT', dispatched: true, outcomeKnown: kind === 'read' }
+      )), timeoutMs);
       const collect = (chunks, value, progress = false) => {
         if (settled) return;
         const chunk = Buffer.isBuffer(value) ? value : Buffer.from(String(value), 'utf8');
         outputBytes += chunk.length;
-        if (outputBytes > 4 * 1024 * 1024) return terminate(new Error(`${this.outputLabel} 输出超过 4 MiB；请使用有界查询并核验操作状态`));
+        if (outputBytes > 4 * 1024 * 1024) {
+          return terminate(attachTransportMetadata(
+            new Error(`${this.outputLabel} 输出超过 4 MiB；请使用有界查询并核验操作状态`),
+            { code: 'TOOL_OUTPUT_OVERFLOW', dispatched: true, outcomeKnown: kind === 'read' }
+          ));
+        }
         chunks.push(chunk);
         if (progress) onOutput?.(decoder.write(chunk));
       };
       child.stdout.on('data', value => collect(stdout, value));
       child.stderr.on('data', value => collect(stderr, value, true));
-      child.on('error', error => finish(error));
+      child.on('error', error => finish(attachTransportMetadata(error, {
+        code: 'TOOL_SPAWN_ERROR',
+        dispatched: false,
+        outcomeKnown: true,
+      })));
       child.on('close', (code) => {
         clearTimeout(killTimer);
         if (settled) return;
@@ -77,17 +112,28 @@ class ToolJsonClient {
           const error=new Error(this.errorMessage(errorOutput, output, code));
           const semantic=/^([A-Z][A-Z0-9_]{2,63}):/.exec(error.message);
           if(semantic)error.code=semantic[1];
-          return finish(error);
+          return finish(attachTransportMetadata(error, {
+            code: 'TOOL_SPAWN_FAILED',
+            dispatched: true,
+            outcomeKnown: true,
+          }));
         }
         try {
           const payload = JSON.parse(output);
           if (payload?.ok !== true) return finish(payloadError(payload));
           finish(null, payload);
         } catch (error) {
-          finish(new Error(`${this.outputLabel} 输出无效：${error.message}`));
+          finish(attachTransportMetadata(
+            new Error(`${this.outputLabel} 输出无效：${error.message}`),
+            { code: 'TOOL_INVALID_OUTPUT', dispatched: true, outcomeKnown: kind === 'read' }
+          ));
         }
       });
-      child.stdin.on?.('error', error => terminate(error));
+      child.stdin.on?.('error', error => terminate(attachTransportMetadata(error, {
+        code: 'TOOL_STDIN_ERROR',
+        dispatched: true,
+        outcomeKnown: kind === 'read',
+      })));
       child.stdin.end(serializedInput);
     });
   }

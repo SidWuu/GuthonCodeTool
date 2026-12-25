@@ -448,19 +448,30 @@ def read(workspace, record_id, *, limit=24000, pointer="", fragments=False, expo
     return result
 
 
-def search(workspace, keyword, *, limit=80, source_type=""):
+def search(workspace, keyword, *, limit=80, offset=0, source_type=""):
     if not isinstance(keyword, str) or not 1 <= len(keyword.strip()) <= 256:
         raise ValueError("请输入 1–256 字符的源码关键词")
     if source_type and source_type not in DATABASE_TYPES:
         raise ValueError("Unsupported source category")
+    if not isinstance(offset, int) or offset < 0:
+        raise ValueError("offset 必须为非负整数")
     keyword = keyword.strip()
+    fetch_limit = min(limit + offset + 1, 2000)
     items = []
     visited = set()
+    generation = ""
     excerpt = """CASE WHEN position>0 THEN substr(body,max(1,position-36),length(:keyword)+111) END AS excerpt,
                  CASE WHEN position>0 THEN position-length(replace(substr(body,1,position-1),char(10),'')) END AS line"""
     with hub.index_connection(workspace, action="database-source-search") as conn:
+        gen_row = conn.execute(
+            "SELECT state_value FROM gusen_sync_state WHERE state_key IN ('generation', 'source_transaction_id') ORDER BY state_key LIMIT 1"
+        ).fetchone()
+        if gen_row and gen_row[0]:
+            generation = str(gen_row[0])
+        elif workspace.get("indexPath") and workspace["indexPath"].is_file():
+            generation = str(workspace["indexPath"].stat().st_mtime_ns)
         columns = ", ".join(f"s.{column.strip()}" for column in RECORD_COLUMNS.split(","))
-        params = {"scope": workspace["scopeId"], "keyword": keyword, "limit": limit + 1, "source_type": source_type}
+        params = {"scope": workspace["scopeId"], "keyword": keyword, "limit": fetch_limit, "source_type": source_type}
         rows = conn.execute(f"""SELECT {columns}, NULL AS pointer, NULL AS excerpt, NULL AS line
             FROM gusen_source_record s WHERE s.scope_id=:scope AND s.provider='database'
             AND (:source_type='' OR s.source_table=:source_type)
@@ -535,7 +546,15 @@ def search(workspace, keyword, *, limit=80, source_type=""):
             if not item["pointer"].endswith(("/fields", "/buttons")):
                 item["line"] = row["line"]
             items.append(item)
-    return {"items": items[:limit], "truncated": len(items) > limit}
+    page_items = items[offset:offset + limit]
+    has_more = len(items) > offset + limit
+    return {
+        "items": page_items,
+        "truncated": has_more,
+        "offset": offset,
+        "nextOffset": (offset + len(page_items)) if has_more else None,
+        "indexGeneration": generation,
+    }
 
 
 def callers(workspace, alias, fun_id, *, locations=False, page_id=""):

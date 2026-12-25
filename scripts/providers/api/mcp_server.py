@@ -14,7 +14,7 @@ from common.runtime_paths import runtime_home_context
 from common.workspace_identity import WORKSPACE_KEY_PATTERN
 from . import documents, index
 from .client import ApiError
-from .local_mutation import invocation_attempt
+from .local_mutation import TRACKED_WRITE_TOOLS, error_recovery_actions, invocation_attempt
 from .sync import SOURCE_HASH_PATTERN, UPLOAD_OPERATION_ID_PATTERN
 
 PROTOCOL_VERSION = "2025-11-25"
@@ -236,9 +236,9 @@ TOOLS = [
     ),
     _tool(
         "get_api_operation",
-        "读取指定 API 操作记录。",
-        {**W, "operationId": PATH},
-        ["workspaceKey", "operationId"],
+        "读取指定 API 操作记录（按 operationId 或 idempotencyKey 只读查询）。",
+        {**W, "operationId": PATH, "idempotencyKey": S},
+        ["workspaceKey"],
     ),
     _tool(
         "get_platform_system_menu",
@@ -369,6 +369,7 @@ WRITE_TOOLS = [
             "isTran": {"type": "boolean"},
             "isReturn": {"type": "boolean"},
             "confirm": {"type": "boolean", "enum": [True]},
+            "idempotencyKey": S,
         },
         [
             "workspaceKey",
@@ -387,7 +388,7 @@ WRITE_TOOLS = [
     _tool(
         "sync_database_structure",
         "将当前表或视图结构同步到平台数据库；会执行 DDL，需要明确确认。",
-        {**P, "confirm": {"type": "boolean", "enum": [True]}},
+        {**P, "confirm": {"type": "boolean", "enum": [True]}, "idempotencyKey": S},
         ["workspaceKey", "path", "confirm"],
         write=True,
         destructive=True,
@@ -415,6 +416,7 @@ WRITE_TOOLS = [
             },
             "confirm": {"type": "boolean", "enum": [True]},
             "maxChars": CHARS,
+            "idempotencyKey": S,
         },
         ["workspaceKey", "path", "confirm"],
         write=True,
@@ -607,7 +609,7 @@ class ApiMcpServer:
             try:
                 workspace = self._workspace(args["workspaceKey"])
             except (Exception, SystemExit) as error:
-                if name in {"write_document", "apply_source_batch", "recover_source_batch"}:
+                if name in TRACKED_WRITE_TOOLS:
                     error.mutation = invocation_attempt(name, args)
                 raise
             path = args.get("path", "")
@@ -1046,11 +1048,21 @@ class ApiMcpServer:
             if next_action := getattr(error, "next_action", None):
                 envelope["error"]["nextAction"] = next_action
             mutation = getattr(error, "mutation", None)
-            if mutation is None and not invocation_started and tool["name"] in {"write_document", "apply_source_batch", "recover_source_batch"}:
+            if mutation is None and tool["name"] in TRACKED_WRITE_TOOLS:
                 mutation = invocation_attempt(tool["name"], args)
             if mutation is not None:
                 envelope["error"]["mutation"] = mutation
-                envelope["workspaceKey"] = mutation.get("workspaceKey")
+                envelope["workspaceKey"] = mutation.get("workspaceKey") or args.get("workspaceKey")
+            details = getattr(error, "details", None)
+            if isinstance(details, dict):
+                envelope["error"]["details"] = details
+                for key in ("stalePid", "dispatched", "outcomeKnown"):
+                    if key in details:
+                        envelope["error"][key] = details[key]
+            if tool["name"] in TRACKED_WRITE_TOOLS or (isinstance(details, dict) and details.get("recoveryActions")):
+                recovery = error_recovery_actions(tool["name"], args, error, mutation=mutation)
+                if recovery:
+                    envelope["error"]["recoveryActions"] = recovery
             result = {
                 "content": [
                     {"type": "text", "text": json.dumps(envelope, ensure_ascii=False)}

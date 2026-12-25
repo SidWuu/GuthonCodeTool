@@ -308,8 +308,9 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
   }
   async function search(workspace) {
     const chosen=await showWorkspaceSearch({vscode,sourceOnly:true,sourceMode:'database',title:`搜索当前项目 · ${workspace.displayName}`,
-      search:async (text,_offset,sourceType)=>{
+      search:async (text,offset,sourceType)=>{
         const args=['search','--keyword='+text];
+        if(Number.isInteger(offset) && offset > 0) args.push('--offset', String(offset));
         if(sourceType) args.push('--type',sourceType);
         const result=await query(workspace,...args);
         return {...result,items:result.items.map(record=>({kind:'source',label:label(record),
@@ -345,9 +346,15 @@ function createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelect
   return {children,treeItem,open,search,workcopy,syncTarget,findSource,loadChanges,
     refreshChanges(workspaceKey,paths) {
       changes.clear();
-      roots.clear();
-      branches.clear();
-      catalog.clear();
+      if (!paths || paths.size === 0) {
+        roots.clear();
+        branches.clear();
+        catalog.clear();
+      } else {
+        for (const [key] of branches) {
+          if (workspaceKey === undefined || key.startsWith(`${workspaceKey}:`)) branches.delete(key);
+        }
+      }
       for(const [key,entry] of fragments) {
         if((workspaceKey===undefined || entry.workspaceKey===workspaceKey) && (!paths || paths.has(entry.sourcePath)))fragments.delete(key);
       }
