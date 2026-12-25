@@ -90,6 +90,20 @@ def _page_readback_model(content, source_id, alias):
     return page_publication_model(_page(content, source_id)[1], page_alias=alias, readback=True)
 
 
+def _publication_connection(datasource):
+    try:
+        return hub.db_connect(datasource)
+    except Exception as error:
+        # Only report the endpoint, never driver diagnostics containing credentials.
+        endpoint = f"{datasource.get('host')}:{datasource.get('port')}"
+        cause = getattr(error, "original_exception", error)
+        if isinstance(cause, ConnectionRefusedError) or "connection refused" in str(error).lower():
+            raise ValueError(f"源库连接被拒绝（{endpoint}），请检查数据库服务或端口转发") from error
+        if isinstance(cause, TimeoutError) or "timed out" in str(error).lower():
+            raise ValueError(f"源库连接超时（{endpoint}），请检查网络和数据库服务") from error
+        raise
+
+
 def sync_verified_source(workspace, config, identity, *, base_version, database_version, content,
                          advance_workcopy=False, reviewed_workcopy_hash=None, readback_datasource=None,
                          merged_workcopy=False, platform_differs=False, reviewed_content=None, submitted_content=None,
@@ -104,7 +118,8 @@ def sync_verified_source(workspace, config, identity, *, base_version, database_
             or kind not in {"page", "procedure"} or not database_version):
         raise ValueError("源码回拉身份或源库回读版本无效")
     if identity.get("workspaceBinding", workspace["workspaceBinding"]) != workspace["workspaceBinding"]:
-        raise ValueError("发布以后项目来源或数据源配置发生变化")
+        from common.database_source_publish import check_recovery
+        check_recovery(config, workspace, operation_id, identity["workspaceBinding"], identity, database_version)
     is_page = kind == "page"
     checkout = workspace.get("databaseCheckout")
     publication = None
@@ -132,7 +147,7 @@ def sync_verified_source(workspace, config, identity, *, base_version, database_
     context = workspace["contextDir"]
     with hub.file_lock(context / ".source-write.lock"), hub.index_connection(
             workspace, action="database-publish-readback", readonly=False) as conn:
-        with hub.db_connect(datasource) as remote, hub.source_transaction(conn, workspace):
+        with _publication_connection(datasource) as remote, hub.source_transaction(conn, workspace):
             indexed = conn.execute(index_sql, index_params).fetchone()
             if indexed is None or any(indexed[key] != identity[key] for key in fields):
                 raise ValueError("已核验的源码不再属于本地索引")
@@ -147,7 +162,7 @@ def sync_verified_source(workspace, config, identity, *, base_version, database_
                 cursor.execute(sql, params)
                 rows = cursor.fetchall()
             if not rows:
-                return {"verified": False}
+                return {"verified": False, "reason": "MIRROR_VERSION_MISSING"}
             if len(rows) != 1:
                 raise ValueError("已核验的源码在源库中匹配多条记录")
             row, = rows
@@ -160,20 +175,20 @@ def sync_verified_source(workspace, config, identity, *, base_version, database_
                 raise ValueError("数据库回读身份或范围不一致")
             source_content = row["source_content"] or ""
             if row["version_mac"] != database_version:
-                return {"verified": False}
+                return {"verified": False, "reason": "MIRROR_VERSION_MISSING"}
             if is_page:
                 from common.page_comparison import same_json_value
 
                 actual, expected = (_page_readback_model(value, source_id, alias)
                                     for value in (source_content, content))
                 if not same_json_value(actual, expected):
-                    return {"verified": False}
+                    return {"verified": False, "reason": "MIRROR_CONTENT_CHANGED"}
                 row["model_path"] = hub.load_model_paths(remote, config["source_tables"]).get(hub._str(row.get("model_id")))
             else:
                 from common.page_projection import comparable_script
 
                 if comparable_script(source_content) != comparable_script(content):
-                    return {"verified": False}
+                    return {"verified": False, "reason": "MIRROR_CONTENT_CHANGED"}
                 if expected_product_hash is not None:
                     from common.database_checkout import procedure_product_hash
 

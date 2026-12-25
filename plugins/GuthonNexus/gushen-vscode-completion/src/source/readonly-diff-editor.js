@@ -21,6 +21,17 @@ class ReadonlyDiffEditor {
     return uri?.scheme === this.scheme ? this.documents.get(uri.path)?.context : undefined;
   }
 
+    async openSnapshot(content, filename) {
+        const uri = this.vscode.Uri.from({scheme:this.scheme, path:`/${randomUUID()}/${filename}`});
+        this.documents.set(uri.path, {content});
+        try {
+            return await this.vscode.window.showTextDocument(uri);
+        } catch (error) {
+            this.documents.delete(uri.path);
+            throw error;
+        }
+    }
+
   async show(before, after, { beforeName, afterName, title, editorOptions, rightUri, context }) {
     if (!this.registration) throw new Error('只读差异文档不可用');
     const id = randomUUID();

@@ -2,6 +2,7 @@ const path = require('node:path');
 const {ToolJsonClient} = require('../tool-json-client');
 const {ToolProcessClient} = require('../tool-process-client');
 const {operationTimer} = require('../output-logging');
+const { withOperationProgress } = require('../operation-progress');
 const {sourceSyncLines,scopeReportLines} = require('./source-results');
 const {ApiLoginStore}=require('./login-store');
 const {ApiAuthentication}=require('./authentication');
@@ -359,8 +360,8 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
         if(!scopePending) assertClean(vscode,state.checkoutPath);
         pulled=await withDeferredIndexEvents(key,async()=>{
           await editorState.flush(key);
-          return vscode.window.withProgress({location:vscode.ProgressLocation.Notification,
-            title:scopePending?'更新所选范围的源码和索引':'通过 API 拉取当前范围源码',cancellable:false},()=>run(key,'pull'));
+          return withOperationProgress(vscode, {
+            title:scopePending?'更新所选范围的源码和索引':'通过 API 拉取当前范围源码'},()=>run(key,'pull'));
         });
       } catch(error) {
         if(!scopePending)throw error;
@@ -457,13 +458,13 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
     previewModuleParameter: async (key,path,value)=>getModuleEditor().preview(key,path,require('./module-parameter-editor').moduleParameterSelector(value)),
     uploadModuleParameters: async (key,path,value)=>getModuleEditor().upload(key,Array.isArray(path)?path:path?[path]:undefined,require('./module-parameter-editor').moduleParameterSelector(Array.isArray(path)?undefined:value)),
     syncModuleParameters: async key => {
-      await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:'同步模块参数',cancellable:false},async()=>{
+      await withOperationProgress(vscode, {title:'同步模块参数'},async()=>{
         const result=await run(key,'module-parameters-sync',{});ui.invalidate(key);ui.setIndexResult(key,result.index);await ui.updateScm(key);onUpdated?.();
         ui.showResult(key,'模块参数同步结果',sourceSyncLines(result));
       });
     },
     syncPlatformReferences: async key => {
-      await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:'同步官方参考资料',cancellable:false},async()=>{
+      await withOperationProgress(vscode, {title:'同步官方参考资料'},async()=>{
         const result=await run(key,'reference-sync',{});ui.invalidate(key);ui.setIndexResult(key,result.index);await ui.updateScm(key);onUpdated?.();
         ui.showResult(key,'官方参考资料同步结果',sourceSyncLines(result));
       });
@@ -473,7 +474,7 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
       const choice=await vscode.window.showQuickPick([{label:'启用官方参考资料',value:true,description:'纳入已同步的配置索引和 skills；更新源码时同步资料'},
         {label:'关闭官方参考资料',value:false,description:'保留本地文件，不再纳入当前范围'}],{title:`官方参考资料 · 当前${state.settings.includeProjectFiles?'启用':'关闭'}`});
       if(!choice || choice.value===state.settings.includeProjectFiles)return;
-      await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:'更新官方参考资料索引',cancellable:false},async()=>{
+      await withOperationProgress(vscode, {title:'更新官方参考资料索引'},async()=>{
         const result=await run(key,'configure',{includeProjectFiles:choice.value});ui.invalidate(key);ui.setIndexResult(key,result.index || {});await ui.updateScm(key);onUpdated?.();
       });
     },

@@ -915,6 +915,7 @@ test("page bridge resolves and opens native-modifier procedure targets", async (
     },
     NodeFilter: { SHOW_TEXT: 4 },
     document: {
+      querySelector: () => null,
       querySelectorAll: () => [],
       createElement: () => ({ remove() {} }),
       createTreeWalker: (root) => {
@@ -1287,7 +1288,7 @@ test("page bridge resolves and opens native-modifier procedure targets", async (
   assert.equal(pageBridge.includes("editor.onMouseMove?.("), true);
   assert.equal(fs.readFileSync(BRIDGE_CSS_PATH, "utf8").includes(".guthon-procedure-link"), true);
   assert.equal(pageBridge.includes("developVm.handleNodeClick(openNode)"), true);
-  assert.equal(pageBridge.includes("developVm.loadProcTree(() =>"), true);
+  assert.equal(pageBridge.includes("developVm.loadProcTree(resolve)"), true);
   assert.equal(pageBridge.includes("developVm.toLocation?.(treeNode)"), true);
 });
 

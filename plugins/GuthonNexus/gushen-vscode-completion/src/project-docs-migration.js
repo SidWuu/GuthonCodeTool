@@ -2,6 +2,7 @@ const fs = require('node:fs/promises');
 const { constants, createReadStream } = require('node:fs');
 const { createHash } = require('node:crypto');
 const path = require('node:path');
+const { withOperationProgress } = require('./operation-progress');
 
 async function statIfPresent(file) {
   try {
@@ -118,8 +119,7 @@ async function migrateProjectDocs({ vscode, getTool, getCurrentWorkspace, worksp
     || current.docsDir !== workspace.docsDir) {
     throw new Error('当前项目或数据目录已变化，请重新执行迁移');
   }
-  const result = await vscode.window.withProgress({
-    location: vscode.ProgressLocation.Notification,
+  const result = await withOperationProgress(vscode, {
     title: `正在迁移「${workspace.name || workspace.displayName}」的文档`,
   }, () => copyProjectDocs({ backupWorkspace, originalProject: picked[0].fsPath, docsDir: current.docsDir }));
   const duplicates = result.identical ? `，已存在 ${result.identical} 个相同文件` : '';

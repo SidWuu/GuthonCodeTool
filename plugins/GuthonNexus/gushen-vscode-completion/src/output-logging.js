@@ -97,7 +97,7 @@ function indexResultSummary(command, result) {
       diagnostics:diagnostics.slice(0,10),truncated:!!index.truncated || diagnostics.length>10}},null,2);
 }
 
-function databaseSyncProgress(output, details, progress) {
+function databaseSyncProgress(output, progress) {
     let pending = '';
     let latestPhase = '';
     let latestActivity = '';
@@ -105,14 +105,13 @@ function databaseSyncProgress(output, details, progress) {
     let indexResult = '';
     const recentDiagnostics = [];
     const append = value => {
-        details?.append(value);
         const lines = (pending + value).split(/\r?\n/);
         pending = lines.pop();
         let latestMessage;
         for (const line of lines) {
+            output.appendLine(line);
             const message = line.replace(/^\[\d{2}:\d{2}:\d{2}\.\d{3}\] /, '');
             if (/^表结构未导出 · |^\[ToolHost\] (?:请求排队|排队结束)|^(?:\[DATABASE\] )?(?:警告|错误)[：:]/.test(message)) {
-                output.appendLine(line);
                 continue;
             }
             if (!message.startsWith('[DATABASE] ')) {
@@ -131,9 +130,6 @@ function databaseSyncProgress(output, details, progress) {
                     recentDiagnostics.length = 0;
                     latestActivity = '';
                 }
-                if (phase.includes(' · 完成 · 耗时 ')) output.appendLine(line);
-            } else if (/^(?:table|view|system-script|bill-type) · /.test(latestMessage)) {
-                output.appendLine(line);
             } else {
                 latestActivity = latestMessage;
             }

@@ -1,3 +1,13 @@
+.procedure-script-editor .function.head > .guthon-bridge-procedure-locate {
+    margin-right: 6px;
+    padding: 3px;
+    vertical-align: middle;
+}
+
+.guthon-bridge-procedure-locate > .iconfont {
+    font-size: 16px;
+}
+
 /* Popup */
 body.guthon-bridge-popup {
   margin: 0;

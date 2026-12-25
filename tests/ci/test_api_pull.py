@@ -99,6 +99,19 @@ class ApiFullPullTest(WorkspaceCase):
                 "params": {"name": name, "arguments": {"workspaceKey": self.key, **arguments}},
             })["result"]["structuredContent"]
 
+    def test_index_catalog_tree_batch_keeps_a_continuation_when_meeting_its_byte_budget(self):
+        self.api("pull")
+        original = self.api("catalog")["objects"]
+        self.assertGreaterEqual(len(original), 2)
+        with patch.object(index, "_TREE_CATALOG_PAGE_BYTES", 1):
+            first = self.api("catalog", {"tree": True, "limit": 500})
+        self.assertEqual([original[0]], first["objects"])
+        self.assertEqual(1, first["nextOffset"])
+        self.assertEqual(500, first["treePageSize"])
+        remainder = self.api("catalog", {"tree": True, "limit": 500, "offset": first["nextOffset"]})
+        self.assertEqual(original, first["objects"] + remainder["objects"])
+        self.assertIsNone(remainder["nextOffset"])
+
     def test_reviewed_upload_mcp_session_cli_fallback_and_lost_save_response(self):
         server = SourceHelperMcpServer(self.home, "fixture", enable_platform_tools=True)
         server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -174,6 +187,37 @@ class ApiFullPullTest(WorkspaceCase):
         self.assertTrue(fallback["complete"], fallback)
         self.assertEqual([form["funId"] for form in saves], ["first", "second"])
 
+    def test_verify_procedure_upload_preserves_submitted_newlines_and_rejects_tampering(self):
+        self.api("pull")
+        path = next(row["path"] for row in self.store.status() if row["path"].endswith("/first.gss"))
+        for index, endings in enumerate((("\n", "\n"), ("\r\n", "\r\n"), ("\r\n", "\n")), 1):
+            with self.subTest(endings=endings):
+                submitted = f"#set($n = {index}){endings[0]}#return($n){endings[1]}"
+                self.platform.functions["first"]["funScript"] = submitted
+                (self.store.root / path).write_bytes(submitted.encode("utf-8"))
+                operation_id = f"{index:032x}"
+                self.store._receipt({
+                    "operationId": operation_id, "kind": "upload", "stage": "PARTIAL",
+                    "paths": [path], "results": [{"path": path, "stage": "UNKNOWN",
+                                                  "submittedHash": digest(submitted)}],
+                })
+                folder = self.store.directory / "operations" / operation_id
+                original = folder / ("submitted-" + digest(path) + ".txt")
+                baseline = self.store.baseline(path)
+                original.write_bytes((submitted + "changed").encode("utf-8"))
+                with self.assertRaisesRegex(ApiError, "提交记录正文与哈希不一致"):
+                    self.api("verify-upload", {"operationId": operation_id})
+                self.assertEqual(self.store.baseline(path), baseline)
+                self.assertEqual(self.store.operation(operation_id)["results"][0]["stage"], "UNKNOWN")
+
+                original.write_bytes(submitted.encode("utf-8"))
+                result = self.api("verify-upload", {"operationId": operation_id})
+                self.assertEqual(result["results"][0]["stage"], "REMOTE_READBACK_VERIFIED")
+                self.assertEqual(result["results"][0]["remoteHash"], digest(submitted))
+                self.assertFalse(result["mutationRetried"])
+                self.assertEqual(self.store.baseline(path), submitted)
+        self.assertFalse(any(path.endswith("/commitProcFun.htm") for path, _ in self.platform.requests))
+
     def test_reviewed_upload_rejects_missing_hashes_stale_candidates_and_rebased_content(self):
         self.platform.functions["first"]["funScript"] = "#set($fixture = 1)\n## base\n#return($fixture)\n"
         self.api("pull")
@@ -234,6 +278,145 @@ class ApiFullPullTest(WorkspaceCase):
         self.assertEqual(saves, [candidate])
         self.assertEqual(result["results"][0]["submittedHash"], digest(submitted))
         self.assertEqual(result["results"][0]["nativeRemoteVersion"], "v2")
+
+    def test_service_component_first_save_and_versioned_update_use_native_form(self):
+        for position, empty_version in enumerate(({}, {"version": None}, {"version": ""})):
+            with self.subTest(empty_version=empty_version):
+                page_id = f"PG-SERVICE-{position}"
+                metadata = {
+                    "systemId": "S1", "pageId": page_id, "pageSubId": "service", "pageType": 0,
+                    "pageAliasId": f"fixture.service{position}", "fileName": f"fixture.service{position}.gss",
+                }
+                path = f"systems/S1/pages/service/{page_id}/{metadata['fileName']}"
+                exported = {**metadata, "xml": ""}
+                if "version" in empty_version:
+                    exported["versionMac"] = empty_version["version"]
+                self.platform.pages.append(exported)
+                model = {"pageId": page_id, "pageType": 0, "runInTran": 1, "isCanInter": 0}
+                self.platform.native_pages[page_id] = {"bean": model, **empty_version}
+                self.assertTrue(self.api("pull")["complete"])
+                original_request = self.platform.request
+                actions = []
+
+                def request(endpoint, params=None, *, form=None):
+                    if endpoint == page_source.INFO:
+                        self.assertEqual(form, {"pageId": page_id})
+                        return {"page": metadata}
+                    if endpoint == page_source.READ:
+                        actions.append("read")
+                    if endpoint == page_source.SAVE:
+                        actions.append("save")
+                        before = self.platform.native_pages[page_id].get("version") or ""
+                        self.assertEqual(form["pageVersion"], before)
+                        self.assertEqual(set(form), {"pageId", "pageVersion", "json", "isBase64", "flag"})
+                        self.assertEqual((form["pageId"], form["flag"], form["isBase64"]), (page_id, 0, 1))
+                        candidate = json.loads(base64.b64decode(unquote(form["json"])))
+                        self.assertEqual(candidate, {
+                            **model, "pageAliasId": metadata["pageAliasId"], "compScript": submitted,
+                        })
+                        version = "native-v1" if not before else "native-v2"
+                        self.platform.native_pages[page_id] = {"bean": candidate, "version": version}
+                        exported.update(xml=submitted, versionMac="catalog-version")
+                        return {"version": version}
+                    return original_request(endpoint, params, form=form)
+
+                with patch.object(self.platform, "request", side_effect=request):
+                    for step, (script, version) in enumerate((
+                        ("#return('首次')\n", "native-v1"), ("#return('更新')\n", "native-v2"),
+                    )):
+                        submitted = script
+                        current = self.store.read(path)
+                        self.store.write(path, submitted, current["sourceHash"])
+                        payload = {"paths": [path], "confirm": True, "expectedHashes": {path: digest(submitted)}}
+                        action = "upload"
+                        if step:
+                            action = "upload-reviewed"
+                            payload["operationId"] = f"{position + 1:032x}"
+                        result = self.api(action, payload)
+                        self.assertTrue(result["complete"], result)
+                        self.assertEqual(result["results"][0]["nativeRemoteVersion"], version)
+                        self.assertEqual(self.store.baseline(path), submitted)
+                        self.assertEqual(self.store.read(path)["metadata"]["versionMac"], version)
+                self.assertEqual(actions, ["read", "read", "save", "read", "read", "save", "read"])
+
+    def test_service_component_pull_uses_native_script_and_version(self):
+        page_id = "PG-SERVICE-NATIVE-PULL"
+        metadata = {
+            "systemId": "S1", "pageId": page_id, "pageSubId": "service", "pageType": 0,
+            "pageAliasId": "fixture.native-pull", "fileName": "fixture.native-pull.gss",
+        }
+        path = f"systems/S1/pages/service/{page_id}/{metadata['fileName']}"
+        self.platform.pages.append({**metadata, "xml": "bulk catalog placeholder", "versionMac": "native-v1"})
+        native_script = "#return('native service source')\n"
+        self.platform.native_pages[page_id] = {
+            "bean": {"pageId": page_id, "pageType": 0, "compScript": native_script},
+            "version": "native-v1",
+        }
+
+        result = self.api("pull")
+
+        self.assertTrue(result["complete"], result)
+        self.assertEqual(self.store.read(path)["content"], native_script)
+        self.assertEqual(self.store.read(path)["metadata"]["versionMac"], "native-v1")
+        self.assertEqual(self.store.baseline(path), native_script)
+
+    def test_service_component_first_save_rechecks_remote_and_recovers_mismatched_readback(self):
+        page_id = "PG-SERVICE-RECOVERY"
+        path = f"systems/S1/pages/service/{page_id}/fixture.service.gss"
+        metadata = {"pageId": page_id, "systemId": "S1", "pageType": 0, "pageSubId": "service",
+                    "fileName": "fixture.service.gss"}
+        model = {"pageId": page_id, "pageType": 0}
+        self.platform.pages = [{**metadata, "xml": ""}]
+        self.platform.native_pages[page_id] = {"bean": model}
+        self.assertTrue(self.api("pull")["complete"])
+        submitted = "#return('reviewed')\n"
+        self.store.write(path, submitted, self.store.read(path)["sourceHash"])
+        original_request = self.platform.request
+        native_reads = 0
+        saves = 0
+        drift = True
+
+        def request(endpoint, params=None, *, form=None):
+            nonlocal native_reads, saves
+            if endpoint == page_source.INFO:
+                return {"page": metadata}
+            if endpoint == page_source.READ:
+                native_reads += 1
+                if drift and native_reads == 2:
+                    return {"bean": {**model, "compScript": "#return('another edit')\n"}}
+            if endpoint == page_source.SAVE:
+                saves += 1
+                self.platform.native_pages[page_id] = {
+                    "bean": {**model, "compScript": "unexpected script"}, "version": "accepted",
+                }
+                return {"version": "accepted"}
+            return original_request(endpoint, params, form=form)
+
+        with patch.object(self.platform, "request", side_effect=request):
+            rejected = self.api("upload", {"paths": [path], "confirm": True})
+            self.assertEqual(rejected["results"][0]["code"], "API_SOURCE_STALE")
+            self.assertEqual(saves, 0)
+            drift = False
+            pending = self.api("upload", {"paths": [path], "confirm": True})
+            self.assertEqual(pending["results"][0]["stage"], "UNKNOWN")
+            self.assertEqual(pending["results"][0]["code"], "API_PAGE_NATIVE_READBACK_MISMATCH")
+            self.assertEqual(self.store.baseline(path), "")
+
+            self.platform.native_pages[page_id] = {"bean": {**model, "compScript": submitted}, "version": "other"}
+            unverified = self.api("verify-upload", {"operationId": pending["operationId"]})
+            self.assertEqual(unverified["results"][0]["stage"], "UNKNOWN")
+            self.assertIn("回读版本", unverified["results"][0]["message"])
+            self.assertEqual(self.store.baseline(path), "")
+
+            later = "#return('later local edit')\n"
+            self.store.write(path, later, self.store.read(path)["sourceHash"])
+            self.platform.native_pages[page_id] = {"bean": {**model, "compScript": submitted}, "version": "accepted"}
+            verified = self.api("verify-upload", {"operationId": pending["operationId"]})
+            self.assertTrue(verified["complete"], verified)
+            self.assertEqual(verified["results"][0]["nativeRemoteVersion"], "accepted")
+        self.assertEqual(saves, 1)
+        self.assertEqual(self.store.baseline(path), submitted)
+        self.assertEqual(self.store.read(path)["content"], later)
 
     def test_page_first_project_events_across_native_and_json_controlled_edits(self):
         server = SourceHelperMcpServer(self.home, "fixture", enable_writes=True, enable_platform_tools=False)
@@ -529,6 +712,57 @@ class ApiFullPullTest(WorkspaceCase):
         final_receipt = self.store.operation(result["operationId"])
         for field in ("paths", "applied", "stage", "current", "conflicts"):
             self.assertEqual(initial_receipt[field], final_receipt[field])
+
+    def test_package_refresh_removes_absent_functions_only_inside_selected_directory(self):
+        self.api("pull")
+        first, second = self.path("first"), self.path("second")
+        package = first.rsplit("/", 1)[0]
+        sibling = first.replace("/fixture/", "/fixture2/")
+        self.store.publish([source_file(sibling, "other", "procedure", {
+            "dataSourceId": "D1", "procedureId": "P2", "funId": "first", "subPath": "fixture2",
+        })])
+        index.rebuild(self.workspace)
+        del self.platform.functions["second"]
+        self.platform.repeat_page = True
+        with self.assertRaises(ApiError) as error:
+            self.api("refresh", {"prefix": package})
+        self.assertEqual("API_PAGINATION_INVALID", error.exception.code)
+        self.assertIn(second, self.store.paths())
+        self.platform.repeat_page = False
+        result = self.api("refresh", {"prefix": package})
+        self.assertEqual([second], result["deleted"])
+        self.assertFalse((self.store.root / second).exists())
+        with patch.object(self.platform, "request", return_value=[]):
+            result = self.api("refresh", {"prefix": package})
+        self.assertEqual([first], result["deleted"])
+        self.assertEqual("other", self.store.read(sibling)["content"])
+        paths = {row["path"] for row in self.api("catalog", {"tree": True})["objects"]}
+        self.assertEqual({sibling}, paths.intersection({first, second, sibling}))
+
+    def test_datasource_refresh_removes_obsolete_inherited_companion(self):
+        fun = self.platform.functions["first"]
+        fun.update(isInhert="1", prodScript="inherited")
+        self.api("pull")
+        first = self.path("first")
+        companion = first.replace(".gss", ".inherit.gss")
+        self.assertTrue((self.store.root / companion).is_file())
+        fun["isInhert"] = "0"
+        result = self.api("refresh", {"prefix": "datasources/D1"})
+        self.assertEqual([companion], result["deleted"])
+        self.assertFalse((self.store.root / companion).exists())
+        self.assertIn(first, self.store.paths())
+
+    def test_procedure_category_refresh_preserves_locally_edited_remote_deletion(self):
+        self.api("pull")
+        first, second = self.path("first"), self.path("second")
+        (self.store.root / first).write_bytes(b"local")
+        self.platform.functions.clear()
+        result = self.api("refresh", {"prefixes": ["datasources/D1/procedures"]})
+        self.assertFalse(result["complete"])
+        self.assertEqual([second], result["deleted"])
+        self.assertEqual([first], [row["path"] for row in result["conflicts"]])
+        self.assertEqual(b"local", (self.store.root / first).read_bytes())
+        self.assertTrue(self.store.read(first)["metadata"]["remoteDeleted"])
 
     def test_incremental_index_matches_full_rebuild_after_metadata_edit_and_deletion(self):
         self.api("pull")

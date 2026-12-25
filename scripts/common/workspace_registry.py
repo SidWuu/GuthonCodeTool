@@ -139,6 +139,9 @@ def _workspace(config, key, item, legacy):
     datasource = config.get('datasource', {}).get('datasource', {}).get(datasource_name, {})
     if datasource_name and not datasource:
         raise ValueError('Unknown datasource: ' + str(datasource_name))
+    if datasource:
+        from common.database_proxy import selected, with_proxy
+        datasource = with_proxy(datasource, selected(config, key))
     mappings = ((item.get('systems') or {}).get('include') or {}).get('mappings') or {}
     if not isinstance(mappings, dict):raise ValueError('systems.include.mappings 必须为对象')
     capabilities = dict(source['providerCapabilities'])

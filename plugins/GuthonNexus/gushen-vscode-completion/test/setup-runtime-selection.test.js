@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const runtime = require('../src/tool-runtime');
 const { workspaceRoot } = require('../src/workspace-root');
 const { windowToolHome, workspaceSetupCard, hasWorkspaceConfigFiles, prepareWorkspaceSetup } = require('../src/tool-workspace');
-const { databaseSyncProgress, openDiagnosticLog } = require('../src/output-logging');
+const { databaseSyncProgress } = require('../src/output-logging');
 const source = fs.readFileSync(path.join(__dirname, '../src/extension.js'), 'utf8');
 const teamSource = 'ssh://git@example.test/team/guthon-team.git';
 
@@ -20,13 +20,12 @@ test('debug mode prompts only for the pyz and returns settings after preparation
   let shouldFail = true;
   const context = { module: { exports: {} }, normalizeExecutionMode: runtime.normalizeExecutionMode,
     vscode: {
-      ProgressLocation: { Notification: 1 },
       window: {
         showOpenDialog: async options => { dialogs.push(options); return [{ fsPath: picked }]; },
-        withProgress: (_options, callback) => callback({ report() {} }),
         showErrorMessage: message => errors.push(message),
       },
     },
+    withOperationProgress: (_vscode, _options, callback) => callback({ report() {} }),
     prepareScriptRuntime: async (file, options) => {
       assert.equal(file, picked);
       assert.equal(options.storageRoot, storage);
@@ -47,12 +46,10 @@ test('debug mode prompts only for the pyz and returns settings after preparation
   for (const dialog of dialogs) assert.equal(Object.values(dialog.filters)[0][0], 'pyz');
 });
 
-test('DATABASE source updates summarize phases and link to the original command output', async t => {
+test('DATABASE source updates stream progress directly to GuthonCodeTool without a log file', async () => {
   const start=source.indexOf('async function runToolCommand(');
   const end=source.indexOf('function configuredToolFromSettings()',start);
-  const output=[],logFiles=[],messages=[];
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus sync logs-'));
-  t.after(() => fs.rmSync(directory, {recursive:true, force:true}));
+  const output=[],messages=[];
   let release, entered;
   const running=new Promise(resolve=>{entered=resolve;});
   const pending=new Promise(resolve=>{release=resolve;});
@@ -61,20 +58,15 @@ test('DATABASE source updates summarize phases and link to the original command 
     toolOutput:()=>({show:()=>output.push('shown'),appendLine:value=>output.push(value),
         showResult:(title, lines)=>output.push(title, ...lines)}),
     operationTimer:()=>()=> 'elapsed',indexResultSummary:()=>undefined,databaseSyncProgress,
-    vscode:{ProgressLocation:{Notification:1},window:{showInformationMessage(){},showErrorMessage(){},
-      withProgress:(options,callback)=>{
+    vscode:{window:{showInformationMessage(){},showErrorMessage(){}}},
+    withOperationProgress:(_vscode,options,callback)=>{
         assert.equal(options.cancellable,false);assert.match(options.title,/DATABASE/);
         return callback({report:({message})=>messages.push(message)});
-      }}},
+    },
   };
   vm.runInNewContext(source.slice(start,end)+'\nmodule.exports=runToolCommand;',context);
   const tool = {mode:'source-development'};
-  const openLog = operation => {
-    const log = openDiagnosticLog(directory, operation, assert.fail);
-    logFiles.push(log.url);
-    return log;
-  };
-  const run = (client, diagnostic = openLog) => context.module.exports(client,diagnostic,'sync-all',[],false,'ws-db',null,undefined,tool);
+  const run = client => context.module.exports(client,'sync-all',[],false,'ws-db',null,undefined,tool);
   const result=run({request:async(_tool,_command,_args,_key,_payload,{onOutput})=>{
     onOutput('[19:48:27.500] [DATA');onOutput('BASE] 主库连接成功\n');
     entered();
@@ -90,9 +82,8 @@ test('DATABASE source updates summarize phases and link to the original command 
   await running;
   assert.deepEqual(messages,['主库连接成功']);
   assert.equal(output[0],'shown');
-  assert.doesNotMatch(output.join('\n'), /主库连接成功|源码更新完成/);
-  assert.ok(output[1].includes(`诊断文件 ${logFiles[0]}`));
-  assert.match(fs.readFileSync(new URL(logFiles[0]), 'utf8'), /主库连接成功/);
+  assert.equal(output[2],'[19:48:27.500] [DATABASE] 主库连接成功');
+  assert.doesNotMatch(output.join('\n'), /诊断文件|源码更新完成/);
   release();
   assert.equal(await result,true);
   const summary = output.join('\n');
@@ -104,7 +95,7 @@ test('DATABASE source updates summarize phases and link to the original command 
   assert.match(summary, /view · sample\.sql · 视图正文为空/);
   assert.match(summary, /总耗时 elapsed/);
   assert.doesNotMatch(summary, /exported_table_name|TABLE_LIST/);
-  assert.match(fs.readFileSync(new URL(logFiles[0]), 'utf8'), /"exported_table_name":"TABLE_LIST"/);
+  assert.equal(output.filter(line=>line.includes('[1/6]')).length,1);
 
   output.length = 0;
   const failure = await run({request:async(_tool,_command,_args,_key,_payload,{onOutput})=>{
@@ -122,20 +113,8 @@ test('DATABASE source updates summarize phases and link to the original command 
   assert.match(failedOutput, /最后进度：读取视图定义/);
   assert.match(failedOutput, /后端信息：\[Errno 13\] 无法写入视图导出目录/);
   assert.match(failedOutput, /后端信息：底层诊断尾行/);
-  assert.doesNotMatch(failedOutput, /上一步诊断|后端信息：导出视图失败，退出码 2/);
-  assert.notEqual(logFiles[0], logFiles[1]);
-  assert.match(fs.readFileSync(new URL(logFiles[1]), 'utf8'), /底层诊断尾行\n/);
-
-  output.length = 0;
-  const blockedDirectory = path.join(directory, 'not-a-directory');
-  fs.writeFileSync(blockedDirectory, '');
-  const failures = [];
-  const fallback = await run({request:async () => ({ok:true, stdout:'{"exported_view_count":175}'})},
-      operation => openDiagnosticLog(blockedDirectory, operation, error => failures.push(error)));
-  assert.equal(fallback, true);
-  assert.equal(failures.length, 1);
-  assert.match(output.join('\n'), /DATABASE 源码更新完成[\s\S]*视图 175 项/);
-  assert.doesNotMatch(output.join('\n'), /诊断文件 file:|exported_view_count/);
+  assert.match(failedOutput, /上一步诊断/);
+  assert.doesNotMatch(failedOutput, /诊断文件|后端信息：上一步诊断|后端信息：导出视图失败，退出码 2/);
 });
 
 test('setup timeouts read back the exact data directory without replaying setup', async t => {
@@ -172,7 +151,7 @@ test('setup timeouts read back the exact data directory without replaying setup'
         if (status instanceof Error) throw status;
         return status;
       } };
-      assert.equal(await context.module.exports(client, assert.fail, 'setup', [], true, '', null, undefined, tool), false);
+      assert.equal(await context.module.exports(client, 'setup', [], true, '', null, undefined, tool), false);
       assert.deepEqual(requests, ['setup', 'configuration-info']);
       assert.match(output.join('\n'), /创建本地 Git 仓库/);
       assert.match(output.find(line => line.includes('初始化超时后回读')), expected);
@@ -215,14 +194,14 @@ function fixture(t, {cancel = false, confirmed = false, readError = false, setup
   let pickerCalls = 0;const invocations=[],probes=[],messages=[],modeChoices=[],teamSourceSelections=[],savedSources=new Map(),terminals=[];
   const requests=[],reselected=[],logs=[],editorCommands=[];
   const vscode = {workspace:{isTrusted:trusted,getConfiguration:()=>config,workspaceFolders:[{uri:{scheme:'file',fsPath:opened}}]},
-    ConfigurationTarget:{Global:1,Workspace:2,WorkspaceFolder:3},Uri:{file:fsPath=>({fsPath})},ProgressLocation:{Window:10},
+    ConfigurationTarget:{Global:1,Workspace:2,WorkspaceFolder:3},Uri:{file:fsPath=>({fsPath})},
     window:{showOpenDialog:async options=>{
       pickerCalls++;
       if (reconnectFolder && options.canSelectFolders) return [{fsPath:path.join(newHome,reconnectFolder)}];
       assert.equal(options.canSelectFolders,false);
       const file = selectedMode === 'script' ? scriptPath : (direct || workspaceDirectory) ? fallback : apiTool;
       return cancel ? undefined : [{ fsPath: file }];
-    },withProgress:async(_options,operation)=>operation(),
+    },
       showQuickPick:async modes=>{modeChoices.push(modes.map(mode=>mode.value));return modes.find(mode=>mode.value===selectedMode);},
       showErrorMessage:(message,...actions)=>{
         messages.push(message);
@@ -230,6 +209,7 @@ function fixture(t, {cancel = false, confirmed = false, readError = false, setup
       },showInformationMessage:async()=> '稍后'}};
   const context = {module:{exports:{}},process:{ ...process, env:{ ...process.env, GUTHON_TEAM_MARKETPLACE_URL:undefined }},
     path,fs,vscode,...runtime,workspaceRoot,windowToolHome,workspaceSetupCard,hasWorkspaceConfigFiles,
+    withOperationProgress:async(_vscode,_options,operation)=>operation(),
     toolOutput:()=>({appendLine:line=>logs.push(line)}),
     context:{globalStorageUri:{fsPath:directory},globalState:{get:key=>savedSources.get(key),update:async(key,value)=>savedSources.set(key,value)}},
     configuredToolFromSettings:()=>reconnectFolder ? {mode:'script',toolPath:apiTool,toolEntry:scriptPath,toolHome:oldHome}
@@ -258,7 +238,7 @@ function fixture(t, {cancel = false, confirmed = false, readError = false, setup
       return {
       ok:true,workspaces:[], ...(command==='configuration-info' && namedRootSupported
         ? {workspaceRoot:path.join(newHome,'var'),initialized:true,mode:unified?'unified':'legacy'} : {})};}},
-    refreshLocalWorkspaceViews:async()=>{},refreshToolData(){},refreshApiWorkspaces:async()=>{},bridge:{isRunning:()=>false},
+    configureWorkspaceSound:async()=>{},refreshLocalWorkspaceViews:async()=>{},refreshToolData(){},refreshApiWorkspaces:async()=>{},bridge:{isRunning:()=>false},
     runTool:async(...args)=>{
       invocations.push(args);
       if (authAction && invocations.length===1) {

@@ -57,6 +57,7 @@ class ViewTree {
     // The Webview may still send a click from a tree it has not replaced yet.
     this.renderedNodes=new Map();
     this.version=0;
+    this.expansionVersion=0;
     this.disposables=[vscode.window.registerWebviewViewProvider(id,this,{webviewOptions:{retainContextWhenHidden:true}})];
     if(provider.onDidChangeTreeData) this.disposables.push(provider.onDidChangeTreeData(()=>this.refresh()));
   }
@@ -65,7 +66,7 @@ class ViewTree {
     return current?[current.element]:[];
   }
   get message() {return this.notice;}
-  set message(value) {this.notice=value;this.refresh();}
+  set message(value) {if(this.notice!==value){this.notice=value;this.refresh();}}
   get title() {return this.label;}
   set title(value) {
     this.label=value;
@@ -101,42 +102,62 @@ class ViewTree {
     view.webview.html=treeHtml(this.extensionPath);
   }
   refresh() {
-    void this.render().catch(error=>this.vscode.window.showErrorMessage(error.message));
+    if(this.refreshQueued)return;
+    this.refreshQueued=true;
+    queueMicrotask(()=>{
+      this.refreshQueued=false;
+      void this.render().catch(error=>this.vscode.window.showErrorMessage(error.message));
+    });
   }
+    entries(elements, parentId, depth) {
+        const siblings = new Map();
+        return elements.map(element => {
+            const item = this.provider.getTreeItem(element);
+            const key = identity(element,item);
+            const copies = siblings.get(key) || [];
+            const id = parentId+'/'+key+':'+copies.length;
+            if(copies.length===1)copies[0].ambiguous=true;
+            const row = {id,parentId,depth,label:labels(item.label),code:item.guthonCode,
+                description:typeof item.description==='string'?item.description:'',
+                tooltip:typeof item.tooltip==='string'?item.tooltip:labels(item.label),
+                icon:item.iconPath?.id,color:item.iconPath?.color?.id,capable:!!item.collapsibleState,
+                open:false,action:!!item.command,status:element.kind==='empty' || element.kind==='loading'};
+            const node = {element,item,key,parentId,row,children:[],ambiguous:copies.length>0};
+            copies.push(node);
+            siblings.set(key,copies);
+            return node;
+        });
+    }
   async render(reveal=[],focus=false) {
     if(!this.ready || !this.view)return false;
     const generation=++this.version,view=this.view;
+    const expansionVersion=this.expansionVersion, expanded=new Set(this.expanded);
     const nodes=new Map(), rows=[];
     let revealed;
-    const visit=async(parent, parentId, depth, route)=>{
-      const elements=await this.provider.getChildren(parent);
-      if(generation!==this.version)return;
-      const copies=new Map();
+    const visit=async(parent, depth, route)=>{
+      const elements=await this.provider.getChildren(parent?.element);
+      if(generation!==this.version || expansionVersion!==this.expansionVersion)return;
+      const entries=this.entries(elements,parent?.row.id || '',depth);
+      if(parent)parent.children=entries;
       const target=route.length?identity(route[0],this.provider.getTreeItem(route[0])):undefined;
-      for(const element of elements) {
-        const item=this.provider.getTreeItem(element);
-        const key=identity(element,item), duplicate=copies.get(key)||0;
-        copies.set(key,duplicate+1);
-        const id=parentId+'/'+key+':'+duplicate;
-        if(duplicate===1)nodes.get(parentId+'/'+key+':0').ambiguous=true;
-        const capable=!!item.collapsibleState;
-        const follows=target===key;
-        if(follows && route.length>1)this.expanded.add(id);
+      for(const node of entries) {
+        const {row}=node,{id}=row;
+        const follows=target===node.key;
+        if(follows && route.length>1)expanded.add(id);
         if(follows && route.length===1)revealed=id;
-        const open=capable && this.expanded.has(id);
-        nodes.set(id,{element,item,parentId,ambiguous:duplicate>0});
-        rows.push({id,parentId,depth,label:labels(item.label),code:item.guthonCode,description:typeof item.description==='string'?item.description:'',
-          tooltip:typeof item.tooltip==='string'?item.tooltip:labels(item.label), icon:item.iconPath?.id,
-          color:item.iconPath?.color?.id,capable,open,action:!!item.command,
-          status:element.kind==='empty' || element.kind==='loading'});
-        if(open)await visit(element,id,depth+1,follows?route.slice(1):[]);
-        if(generation!==this.version)return;
+        row.open=row.capable && expanded.has(id);
+        nodes.set(id,node);
+        rows.push(row);
+        if(row.open)await visit(node,depth+1,follows?route.slice(1):[]);
+        if(generation!==this.version || expansionVersion!==this.expansionVersion)return;
       }
     };
     let error;
-    try {await visit(undefined,'',0,reveal);}
+    try {await visit(undefined,0,reveal);}
     catch(reason) {error=reason.message;nodes.clear();rows.length=0;}
     if(generation!==this.version || view!==this.view)return false;
+    if(expansionVersion!==this.expansionVersion)return this.render(reveal,focus);
+    this.expanded=expanded;
     this.nodes=nodes;
     this.publishedGeneration=generation;
     this.renderedNodes.set(generation,nodes);
@@ -147,6 +168,50 @@ class ViewTree {
     if(delivered===false)this.renderedNodes.delete(generation);
     return !!revealed;
   }
+    async setBranch(node, open) {
+        const {id,depth} = node.row;
+        if(!node.row.capable || node.row.open===open)return;
+        this.expansionVersion++;
+        node.row.open=open;
+        const generation=this.publishedGeneration, view=this.view;
+        const publish=async (loading, rows=[]) => view.webview.postMessage({
+            type:'branch',generation,id,open:node.row.open,loading,rows,selected:this.selected,
+        });
+        if(!open) {
+            this.expanded.delete(id);
+            node.loading=undefined;
+            const removed=[...node.children];
+            node.children=[];
+            for(const child of removed) {
+                this.nodes.delete(child.row.id);
+                for(const descendant of child.children)removed.push(descendant);
+            }
+            if(!this.nodes.has(this.selected))this.selected=id;
+            await publish(false);
+            return;
+        }
+        this.expanded.add(id);
+        const token=Symbol();
+        node.loading=token;
+        const current=()=>this.view===view && this.nodes.get(id)===node && node.loading===token;
+        await publish(true);
+        if(!current())return;
+        try {
+            const elements=await this.provider.getChildren(node.element);
+            if(!current())return;
+            node.children=this.entries(elements,id,depth+1);
+        } catch(error) {
+            if(!current())return;
+            await this.setBranch(node,false);
+            throw error;
+        }
+        node.loading=undefined;
+        for(const child of node.children)this.nodes.set(child.row.id,child);
+        const reopen=node.children.filter(child=>this.expanded.has(child.row.id));
+        await publish(false,node.children.map(child=>child.row));
+        await Promise.all(reopen.filter(child=>this.nodes.get(child.row.id)===child)
+            .map(child=>this.setBranch(child,true)));
+    }
   async receive(message) {
     if(message?.type==='ready'){
       this.ready=true;
@@ -173,8 +238,7 @@ class ViewTree {
     if(node) {
       this.selected=id;
       if(type==='toggle' && node.item.collapsibleState) {
-        if(this.expanded.has(id))this.expanded.delete(id);else this.expanded.add(id);
-        await this.render();
+        await this.setBranch(node,!node.row.open);
       } else if(type==='open' && node.item.command) {
         await this.vscode.commands.executeCommand(node.item.command.command,...(node.item.command.arguments || []));
       } else if(type==='menu'){
@@ -199,11 +263,12 @@ class ViewTree {
   async setExpanded(value) {
     const node=this.nodes.get(this.selected);
     if(!node)return false;
-    if(value && node.item.collapsibleState)this.expanded.add(this.selected);
-    else if(!value && !this.expanded.delete(this.selected) && node.parentId){
-      this.expanded.delete(node.parentId);this.selected=node.parentId;
+    if(!value && !node.row.open && node.parentId){
+      this.selected=node.parentId;
+      await this.setBranch(this.nodes.get(node.parentId),false);
+    } else {
+      await this.setBranch(node,value);
     }
-    await this.render();
     return true;
   }
   async collapseAll() {this.expanded.clear();await this.render();}

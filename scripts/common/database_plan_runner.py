@@ -66,7 +66,7 @@ def run_plan(plan, config, output_dir, *, max_rows=100, platform_evidence=None):
         current_step = None
         started = stamp()
         try:
-            connection = readonly.connection_for_target(config, target)
+            connection = readonly.connection_for_target(config, target, workspace_key=plan["workspaceKey"])
             with readonly.readonly_session(connection) as cursor:
                 identity = readonly._probe_cursor(cursor, connection, target)
                 verification.update(status='PASS', identity=identity)

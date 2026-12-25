@@ -100,11 +100,11 @@ test('all three headers use native title actions with global and project submenu
   assert(!Object.hasOwn(contributes.configurationDefaults || {},'workbench.view.alwaysShowHeaderActions'));
   const commandsIn = menu => contributes.menus['gushenCompletion.'+menu].map(item=>item.command.replace('gushenCompletion.',''));
   assert.deepEqual(commandsIn('projectSettings'),['projectMenuSourceConnection','projectMenuSvnLoginCache',
-    'projectMenuSourceScope','projectMenuConfigureDatabaseDiagnosis','projectMenuReferenceSettings','configureProject',
+    'projectMenuSourceScope','selectDatabaseProxy','projectMenuConfigureDatabaseDiagnosis','projectMenuReferenceSettings','configureProject',
     'changeWorkspaceSourceMode','projectMenuLogout']);
   assert.deepEqual(commandsIn('projectSourceTools'),['projectMenuCheckSystemMenu','projectMenuSyncModuleParameters','projectMenuSyncPlatformReferences',
     'projectMenuSvnScope','projectMenuSvnRemote']);
-  assert.deepEqual(commandsIn('toolSettings'),['selectExecutionMode','setupTool','openToolHome','syncTeamRules']);
+  assert.deepEqual(commandsIn('toolSettings'),['selectExecutionMode','setupTool','openToolHome','syncTeamRules','manageDatabaseProxies']);
   assert.deepEqual(commandsIn('updateOptions'),['checkToolUpdate','checkOfficialUpdate','selectUpdateSource','rollbackOfficialUpdate','rollbackToolUpdate']);
   const commands=new Map(contributes.commands.map(x=>[x.command,x]));
   assert.equal(commands.get('gushenCompletion.projectMenuCheckSystemMenu').shortTitle,'检查系统菜单结构');

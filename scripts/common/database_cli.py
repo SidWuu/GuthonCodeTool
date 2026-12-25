@@ -47,7 +47,7 @@ def configure(path, workspace, payload):
         stage = "connect"
         try:
             target, _ = artifacts.resolve_diagnosis_target(updated, workspace["workspaceKey"], target_id=payload["targetId"])
-            evidence = readonly.probe(readonly.connection_for_target(updated, target), target)
+            evidence = readonly.probe(readonly.connection_for_target(updated, target, workspace_key=workspace["workspaceKey"]), target)
             stage = "save"
             save_config(path, updated)
         except Exception as error:
@@ -152,7 +152,7 @@ def run(command, parsed, hub, tool_config, workspace=None):
     try:
         if command=='diagnosis-template' and getattr(parsed,'case_out',''):
             from common.source_diagnosis import validate_datasource
-            name,datasource=hub.resolve_datasource(tool_config,parsed.datasource)
+            name,datasource=hub.resolve_datasource(tool_config,parsed.datasource,workspace=resolved)
             validate_datasource(name,datasource)
             if datasource.get('object') and datasource['object']!=resolved['workspaceKey']:
                 raise readonly.DatabaseReadonlyError('ENVIRONMENT_MISMATCH','案例数据源不属于当前显式工作区')
@@ -276,7 +276,7 @@ def run(command, parsed, hub, tool_config, workspace=None):
                         result["nextAction"] = "此目标仅绑定 DBX；内置命令需要通过 configure 添加 connectionRef，或使用已连接的 DBX。"
                 else:
                     stage = "connect"
-                    connection = readonly.connection_for_target(database_config, target)
+                    connection = readonly.connection_for_target(database_config, target, workspace_key=resolved["workspaceKey"])
                     if command in {"database-probe", "database-connect-test"}:
                         output = readonly.probe(connection, target)
                         operations.invalidate_describe_cache(resolved['root'], target['id'])

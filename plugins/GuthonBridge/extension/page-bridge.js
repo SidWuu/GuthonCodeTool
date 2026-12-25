@@ -299,6 +299,18 @@
     return Array.from(document.querySelectorAll("*")).map(getVueInstance).find((vm) => vm?.$router)?.$router;
   }
 
+    async function loadProcedureTree(developVm) {
+        let timer;
+        try {
+            await new Promise((resolve, reject) => {
+                timer = setTimeout(() => reject(new Error("过程树加载超时")), 8000);
+                developVm.loadProcTree(resolve);
+            });
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
   async function openProcedureInVm(developVm, target) {
     const tabId = `${target.procedureId}@${target.funId}`;
     developVm.dataSourceId = target.dataSourceId;
@@ -315,13 +327,7 @@
       throw new Error(`打开过程函数失败: ${target.procedureName}.${target.funId}`);
     }
     if (!treeNode) {
-      await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("过程树加载超时")), 8000);
-        developVm.loadProcTree(() => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
+      await loadProcedureTree(developVm);
       treeNode = developVm.getScriptTreeNode?.(target.procedureId, target.funId);
     }
     if (!treeNode) {
@@ -949,8 +955,76 @@
     }
   }
 
+    const procedureLocatorSelector = ".guthon-bridge-procedure-locate";
+    let procedureLocationBusy = false;
+
+    function installLegacyProcedureLocators() {
+        const root = document.querySelector(".procedure-develop");
+        const owner = getVueInstance(root);
+        const developVm = [owner, owner?._vnode?.componentInstance]
+            .find(vm => typeof vm?.getScriptTreeNode === "function" && vm.$refs?.tree?.nodeKey === "id");
+        // Newer releases provide their own locator. The 1.5 tree uses Element's node APIs.
+        if (!developVm || typeof developVm.toLocation === "function") return;
+
+        for (const head of root.querySelectorAll(":scope > .script-box .procedure-script-editor > .function.head")) {
+            const editor = head.parentElement;
+            const pane = editor.closest('[role="tabpanel"]');
+            if (!pane?.id || editor.querySelector(`.location-bnt, ${procedureLocatorSelector}`)) continue;
+
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "el-button el-button--default el-button--mini is-plain guthon-bridge-procedure-locate";
+            button.title = "定位当前过程函数";
+            button.setAttribute("aria-label", button.title);
+            const icon = document.createElement("i");
+            icon.className = "iconfont icon-weizhi1";
+            icon.setAttribute("aria-hidden", "true");
+            button.appendChild(icon);
+            button.addEventListener("click", async () => {
+                if (procedureLocationBusy || !isVisible(editor)) return;
+                const tab = developVm.openTabs.find(item => item.id === developVm.curTabPageName);
+                if (!tab || pane.id !== `pane-${tab.id}`) return;
+
+                const { id, dataSourceId, funId } = tab;
+                const procedureId = tab.data?.procedureId;
+                if (!procedureId || !funId || !dataSourceId) {
+                    developVm.$gUtil.error("当前页签缺少过程函数或数据源身份");
+                    return;
+                }
+                procedureLocationBusy = true;
+                button.disabled = true;
+                try {
+                    if (developVm.dataSourceId !== dataSourceId) {
+                        developVm.dataSourceId = dataSourceId;
+                        await loadProcedureTree(developVm);
+                    }
+                    if (developVm.curTabPageName !== id || developVm.dataSourceId !== dataSourceId || !isVisible(editor)) return;
+
+                    const tree = developVm.$refs.tree;
+                    const target = developVm.getScriptTreeNode(procedureId, funId);
+                    const node = target?.id === id && tree.getNode(id);
+                    if (!node || node.data !== target) throw new Error("过程树中未找到当前函数，请刷新目录树后重试");
+
+                    if (node.parent.level > 0) node.parent.expand(undefined, true);
+                    tree.setCurrentKey(id);
+                    await developVm.$nextTick();
+                    if (button.isConnected && developVm.curTabPageName === id && developVm.dataSourceId === dataSourceId) {
+                        tree.$el.querySelector(".el-tree-node.is-current")?.scrollIntoView({ block: "center", inline: "nearest" });
+                    }
+                } catch (error) {
+                    if (button.isConnected && developVm.curTabPageName === id) developVm.$gUtil.error(error.message);
+                } finally {
+                    button.disabled = false;
+                    procedureLocationBusy = false;
+                }
+            });
+            head.prepend(button);
+        }
+    }
+
   function installProcedureNavigation() {
     installCheckoutProcedureLinks();
+    installLegacyProcedureLocators();
     Array.from(document.querySelectorAll(".script-editor")).forEach((element) => {
       const vm = getVueInstance(element);
       [vm?.editor || vm?.$refs?.editor?.editor, vm?.viewer].filter(Boolean).forEach((editor) => {
@@ -2597,6 +2671,7 @@
     checkoutColumns.clear();
     for (const message of checkoutMessages.values()) message.remove();
     checkoutMessages.clear();
+    document.querySelectorAll(procedureLocatorSelector).forEach(button => button.remove());
     highlightProcedureTitle(null);
     navigationDisposables.forEach((disposable) => disposable?.dispose?.());
     if (window.GuthonProcedureNavigation === navigationApi) {

@@ -1107,6 +1107,19 @@ ORDER BY {_field('p', cfg['update_time_field'])}, {_field('p', cfg['id_field'])}
 """
 
 
+def procedure_inventory_sql(table_cfg):
+    # Existence is independent of update time, checkout state and compile errors.
+    cfg = _source_table_cfg(table_cfg, PROCEDURE_SOURCE_TYPE)
+    return f"""
+SELECT {_field('s', cfg['id_field'])} AS source_id,
+       {_field('s', cfg['fun_id_field'])} AS fun_id
+FROM {_name(cfg['procedure_table_name'])} p
+JOIN {_name(cfg['source_table_name'])} s ON {_field('p', cfg['join_field'])} = {_field('s', cfg['join_field'])}
+WHERE 1=1
+  {{data_source_filter}}
+"""
+
+
 def proc_sql(table_cfg: dict, rules: dict | None = None):
     cfg = _source_table_cfg(table_cfg, PROCEDURE_SOURCE_TYPE)
     return f"""
@@ -2109,12 +2122,16 @@ def resolve_datasource(cfg, name=None, workspace=None):
     datasource = (cfg["datasource"].get("datasource") or {}).get(name)
     if not datasource:
         raise SystemExit(f"Unknown datasource: {name}")
-    return name, datasource
+    from common.database_proxy import selected, with_proxy
+    if workspace is None and cfg["datasource"].get("proxyByWorkspace"):
+        workspace = resolve_workspace(cfg)
+    return name, with_proxy(datasource, selected(cfg, workspace["workspaceKey"]) if workspace else None)
 
 
 def _sync_layer(conn, cfg, layer_cfg, layer, scope_id, project_id, sync_from, stats, workspace, force=False, on_progress=None):
     ds_name = layer_cfg["datasource"]
-    ds = cfg["datasource"]["datasource"][ds_name]
+    from common.database_proxy import selected, with_proxy
+    ds = with_proxy(cfg["datasource"]["datasource"][ds_name], selected(cfg, workspace["workspaceKey"]))
     table_cfg = cfg["source_tables"]
     rules = cfg["sync"].get("rules") or {}
     include = layer_cfg.get("include") or {}
@@ -2163,7 +2180,11 @@ def _sync_layer(conn, cfg, layer_cfg, layer, scope_id, project_id, sync_from, st
                 if on_progress is not None:
                     on_progress("读取远端 PAGE 清单")
                 cur.execute(inventory_query, inventory_params)
-                current_page_ids = {row["source_id"] for row in cur.fetchall() if _included(layer_cfg, row)}
+                current_pages = {(_str(row["source_id"]), "") for row in cur.fetchall() if _included(layer_cfg, row)}
+                if on_progress is not None:
+                    on_progress("读取远端过程函数清单")
+                cur.execute(*_scoped_sql(procedure_inventory_sql(table_cfg), system_scope, "data_source", table_cfg))
+                current_procedures = {(_str(row["source_id"]), _str(row["fun_id"])) for row in cur.fetchall()}
 
         if on_progress is not None:
             on_progress("主库读取完成，连接已关闭 · 开始本地写盘和建立索引")
@@ -2179,6 +2200,9 @@ def _sync_layer(conn, cfg, layer_cfg, layer, scope_id, project_id, sync_from, st
         for name in system_scope.get("system_name_by_data_source_id", {}).values():
             _require_physical_procedure_directory(readonly / path_part(name) / "procedure")
         write_scope = {**system_scope, "system_link_names_by_data_source_id": {}}
+        for category, inventory in ((PAGE_SOURCE_TYPE, current_pages), (PROCEDURE_SOURCE_TYPE, current_procedures)):
+            removed = _reconcile_inventory(conn, (layer, scope_id, project_id, category), inventory, workspace)
+            stats["deleted"] = stats.get("deleted", 0) + removed
         for category, rows in batches:
             changed = stats["changed"]
             for processed, row in enumerate(rows, 1):
@@ -2192,9 +2216,6 @@ def _sync_layer(conn, cfg, layer_cfg, layer, scope_id, project_id, sync_from, st
                     on_progress(f"{category}本地处理 · {processed}/{len(rows)}，更新 {stats['changed']-changed} 项")
             if on_progress is not None:
                 on_progress(f"{category}本地处理完成 · {len(rows)} 项，更新 {stats['changed']-changed} 项")
-        stats["deleted"] = stats.get("deleted", 0) + reconcile_deleted_pages(conn, layer, scope_id, project_id, current_page_ids, workspace)
-        if scope_changed:
-            stats["deleted"] += _prune_procedures(conn, workspace, system_scope["data_source_ids"])
         for link, target in aliases.items():
             if target.is_dir():
                 _ensure_procedure_alias(link, target)
@@ -2416,25 +2437,25 @@ def remove_source_path(path: Path, workspace=None):
         parent = parent.parent
 
 
-def reconcile_deleted_pages(conn, layer, scope_id, project_id, current_page_ids, workspace=None):
+def _reconcile_inventory(conn, scope, inventory, workspace):
     rows = conn.execute(
-        """
-        SELECT source_id, local_path FROM gusen_source_record
-        WHERE source_layer=? AND scope_id=? AND project_id=? AND source_table=?
-        """,
-        (layer, scope_id, project_id, PAGE_SOURCE_TYPE),
+        """SELECT source_id, fun_id, local_path FROM gusen_source_record
+           WHERE source_layer=? AND scope_id=? AND project_id=? AND source_table=?""", scope,
     ).fetchall()
-    stale = [row for row in rows if row["source_id"] not in current_page_ids]
-    for row in stale:
-        identity = (layer, scope_id, project_id, PAGE_SOURCE_TYPE, row["source_id"], "")
+    removed = 0
+    for row in rows:
+        key = (row["source_id"], row["fun_id"])
+        if key in inventory:
+            continue
         target = ROOT / row["local_path"] if row["local_path"] else None
-        _remove_indexed_database_source(conn, identity, target, workspace)
-    return len(stale)
+        if _remove_indexed_database_source(conn, (*scope, *key), target, workspace):
+            removed += 1
+    return removed
 
 
 def _remove_indexed_database_source(conn, identity, target, workspace):
     if target is not None and workspace and workspace.get("databaseCheckout"):
-        from common.database_checkout import read
+        from common import database_checkout
         from common.database_source_publish import same_workcopy_source
 
         row = conn.execute(
@@ -2442,10 +2463,16 @@ def _remove_indexed_database_source(conn, identity, target, workspace):
                AND source_table=? AND source_id=? AND fun_id=?""", identity,
         ).fetchone()
         file = target / ("raw.json" if identity[3] == PAGE_SOURCE_TYPE else "source.vm")
-        baseline = read(workspace, row)
-        if file.is_file() and (baseline is None or not same_workcopy_source(row, file.read_bytes(), baseline.content)):
+        baseline = database_checkout.read(workspace, row)
+        extra_files = identity[3] == PROCEDURE_SOURCE_TYPE and target.is_dir() and any(
+            child.name not in {"source.vm", "meta.json"} or child.is_symlink() or not child.is_file()
+            for child in target.iterdir()
+        )
+        if extra_files or (file.is_file() and (baseline is None or not same_workcopy_source(row, file.read_bytes(), baseline.content))):
             conn.execute("UPDATE gusen_source_record SET status='OUT_OF_SCOPE' WHERE record_id=?", (row["record_id"],))
-            return
+            return False
+        if baseline is not None:
+            prepare_path(database_checkout._path(workspace, row), regular_file=True)
     if target is not None:
         remove_source_path(target, workspace)
     _delete_call_index(conn, identity)
@@ -2453,29 +2480,7 @@ def _remove_indexed_database_source(conn, identity, target, workspace):
         """DELETE FROM gusen_source_record WHERE source_layer=? AND scope_id=? AND project_id=?
            AND source_table=? AND source_id=? AND fun_id=?""", identity,
     )
-
-
-def _prune_procedures(conn, workspace, data_source_ids):
-    allowed = set(data_source_ids)
-    scope = (workspace["layer"], workspace["scopeId"], workspace["projectId"], PROCEDURE_SOURCE_TYPE)
-    rows = conn.execute(
-        """SELECT source_id, fun_id, local_path, data_source_id FROM gusen_source_record
-           WHERE source_layer=? AND scope_id=? AND project_id=? AND source_table=?""", scope,
-    ).fetchall()
-    removed = 0
-    root = workspace["readonlyDir"].resolve()
-    for row in rows:
-        target = ROOT / row["local_path"] if row["local_path"] else None
-        identifier = row["data_source_id"]
-        if not identifier and target and target.is_dir():
-            metadata = target / "meta.json"
-            if metadata.resolve().is_relative_to(root) and metadata.is_file():
-                identifier = _str(json.loads(metadata.read_text(encoding="utf-8")).get("data_source_id"))
-        if not identifier or identifier in allowed:
-            continue
-        _remove_indexed_database_source(conn, (*scope, row["source_id"], row["fun_id"]), target, workspace)
-        removed += 1
-    return removed
+    return True
 
 
 def readonly_layer_root(layer, scope_id, project_id, layer_cfg, workspace=None):
@@ -3169,7 +3174,7 @@ def pull_source_to_work_copy(payload: dict):
     with index_connection(workspace, action="workcopy-pull", readonly=False) as conn:
         sql, params = single_source_sql(cfg["source_tables"], payload["sourceType"], payload, rules)
         ds_name = layer_cfg["datasource"]
-        ds = cfg["datasource"]["datasource"][ds_name]
+        _, ds = resolve_datasource(cfg, ds_name, workspace)
         with db_connect(ds) as remote:
             system_scope = resolve_system_scope(remote, cfg, ds_name, workspace)
             model_paths = load_model_paths(remote, cfg["source_tables"]) if payload["sourceType"] == PAGE_SOURCE_TYPE else {}

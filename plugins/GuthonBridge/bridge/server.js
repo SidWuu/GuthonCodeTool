@@ -589,7 +589,7 @@ const server = http.createServer(async (req, res) => {
       const result = await enqueue(async () => {
         if (req.url === '/databaseProcedureOperations') {
           await assertDatabaseWorkspace(workspaceKey);
-          return {operations:databasePublication.list(workspaceKey).map(publicationStatus)};
+          return {operations:databasePublication.list(workspaceKey, payload.pendingOnly === true).map(publicationStatus)};
         }
         if (req.url === '/databaseProcedureDifferences') return databasePublication.differences(workspaceKey, operationId, payload.includeBefore === true);
         if (req.url === '/databaseProcedurePublish') assertDatabaseUploadEnabled((await assertDatabaseWorkspace(workspaceKey)).workspace);
@@ -796,7 +796,7 @@ server.on("error", (error) => {
   process.exit(1);
 });
 
-async function assertDatabaseWorkspace(workspaceKey, context, expectedBinding) {
+async function assertDatabaseWorkspace(workspaceKey, context, expectedBinding, pendingOperation) {
     const route = await resolveRequestWorkspace(context || {workspaceKey});
     if (!route.ok && context?.dataSourceId) {
       throw new Error(`无法在当前项目的同步范围内核对数据源 ${context.dataSourceId}。请核对谷神地址和同步范围。`);
@@ -807,6 +807,11 @@ async function assertDatabaseWorkspace(workspaceKey, context, expectedBinding) {
       throw new Error('目标项目已切换同步方式或失去 DATABASE 源码权限');
     }
     if (expectedBinding && route.workspace.workspaceBinding?.digest !== expectedBinding.digest) {
+      if (pendingOperation) {
+        const result = await runToolCommand('workspace-source-settings', [], '核对原上传记录',
+          {action:'publication-recovery', operationId:pendingOperation, binding:expectedBinding}, workspaceKey);
+        if (result.ok && result.workspaceKey === workspaceKey) return route;
+      }
       throw new Error('项目来源或数据源配置已变化，请按原发布操作的绑定核对');
     }
     return route;

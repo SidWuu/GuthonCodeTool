@@ -9,12 +9,13 @@ from common.runtime_paths import tool_home, workspace_root
 
 
 SOURCE_UPLOAD_ACTIONS = ("upload-reviewed", "verify-upload")
-NEXUS_ACTIONS = ("session", *SOURCE_UPLOAD_ACTIONS)
+NEXUS_ACTIONS = ("session", "platform-request", *SOURCE_UPLOAD_ACTIONS)
 _UPLOAD_TIMEOUTS = {
     action: metadata["timeoutMs"] / 1000
     for action, metadata in json.loads(files("common").joinpath("command_metadata.json").read_text(encoding="utf-8"))["apiActions"].items()
     if action in SOURCE_UPLOAD_ACTIONS
 }
+_UPLOAD_TIMEOUTS["platform-request"] = 120
 
 
 def execute_nexus_action(workspace, action, payload):

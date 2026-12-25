@@ -173,6 +173,18 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
     }
   }
 
+  function mirrorFailure(error) {
+    const message = String(error?.message || '').replace(/^\[COMMAND_FAILED\]\s*/, '');
+    if (/connection refused|ECONNREFUSED/i.test(message)) return '源库连接被拒绝，请检查数据库服务或端口转发';
+    if (/access denied|authentication failed/i.test(message)) return '源库登录失败，请核对源码连接的账号和权限';
+    if (/timeout|timed out/i.test(message)) return '源库连接或回拉超时，请检查网络和数据库服务';
+    // Expose controlled validation messages, never raw driver output, SQL or source text.
+    if (/^(SOCKS5 |源库连接|源码回拉|发布以后|发布回读|已核验的源码|数据库回读|不能以继承|checkout 回读|DATABASE 同步目标|同步时本地源码)[^\r\n]{1,180}$/u.test(message)) return message;
+    if (/EACCES|EPERM|permission denied/i.test(message)) return '无法读写本地源码或回执，请检查文件权限';
+    if (/ENOSPC|no space left/i.test(message)) return '本地磁盘空间不足';
+    return '无法完成源库核验与本地更新，请检查源码连接和本地索引';
+  }
+
   async function reconcile(file, record, closeUnchanged = false, candidateContent = record.submittedContent) {
     try {
       if (record.state === 'PLATFORM_UNKNOWN') {
@@ -245,7 +257,11 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
         ...(mirror.workcopyState ? {workcopyState:mirror.workcopyState} : {}) });
     } catch (error) {
       if (closeUnchanged) throw error;
-      return statusWithReceipt(file);
+      const current = statusWithReceipt(file);
+      if (current.state === 'MIRROR_PENDING') {
+        return {...current, reason:'MIRROR_FAILED', mirrorMessage:mirrorFailure(error)};
+      }
+      return current;
     }
     return read(file);
   }
@@ -373,9 +389,9 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
     differences(workspaceKey, operationId, includeBefore = false) {
       const file = location(workspaceKey, operationId);
       const record = read(file);
-      if (record.workspaceKey !== workspaceKey || record.operationId !== operationId || !record.target.pageId
-          || !['VERIFIED','SAVED_WITH_DIFFERENCES'].includes(record.state)
-          || (!record.platformDiffers && !record.hasBeforeContent) || typeof record.submittedContent !== 'string') {
+      if (record.workspaceKey !== workspaceKey || record.operationId !== operationId || (record.state !== 'MIRROR_PENDING' && (!record.target.pageId
+              || !['VERIFIED','SAVED_WITH_DIFFERENCES'].includes(record.state)
+              || (!record.platformDiffers && !record.hasBeforeContent))) || typeof record.submittedContent !== 'string') {
         throw new Error('此上传记录没有可比较的提交正文和回读证据');
       }
       const proof = JSON.parse(fs.readFileSync(`${file}.evidence`, 'utf8'));
@@ -385,6 +401,10 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
           || readbackHash(record, proof.content) !== (proof.contentHash ?? record.candidateHash)
           || ((proof.contentHash || acceptedVersion) && acceptedVersion !== proof.version)) {
         throw new Error('发布回读证据不一致');
+      }
+      if (record.state === 'MIRROR_PENDING') {
+        if (includeBefore) throw new Error('待核验记录仅支持比较上传候选和平台回读');
+        return {submittedContent:record.submittedContent, actualContent:proof.content, target:record.target};
       }
       let submitted = null;
       if (record.hasBeforeContent) {
@@ -402,12 +422,15 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
         ...(record.sourceIdentity ? {sourceIdentity:record.sourceIdentity} : {}),
         pageDifferences:summarizeComparison(readback), pageComparison:{submitted,readback}};
     },
-    list(workspaceKey) {
+    list(workspaceKey, pendingOnly = false) {
       if (!isWorkspaceKey(workspaceKey)) throw new Error('必须指定有效 workspaceKey');
-      return fs.readdirSync(directory).filter(name => /^[a-f0-9]{64}\.json$/.test(name))
+      const names = new Set(fs.readdirSync(directory));
+      return [...names].filter(name => /^[a-f0-9]{64}\.json$/.test(name)
+          && (!pendingOnly || (!names.has(name + '.verified') && !names.has(name + '.rejected'))))
         .flatMap(name => {
           const file = path.join(directory, name);
           const record = read(file);
+          if (pendingOnly && !['PLATFORM_UNKNOWN','MIRROR_PENDING'].includes(record.state)) return [];
           return record.workspaceKey === workspaceKey ? [statusWithReceipt(file, record)] : [];
         });
     },

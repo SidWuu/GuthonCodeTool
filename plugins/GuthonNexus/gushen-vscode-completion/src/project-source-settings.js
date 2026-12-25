@@ -43,6 +43,13 @@ async function configureSourceConnection({vscode, workspace, load, save, refresh
       validateInput:text=>{try {parseSourceDatabaseUrl(text);} catch(error) {return error.message;}}});
     if(address===undefined)return;
     connection=parseSourceDatabaseUrl(address);
+    const previous=current.connection;
+    if(previous.host && (connection.host!==previous.host || connection.port!==previous.port)) {
+      const confirmed=await window.showWarningMessage('请确认新地址仍指向原谷神主库',
+        {modal:true,detail:formatSourceDatabaseUrl(previous)+' → '+formatSourceDatabaseUrl(connection)
+          +'\n将沿用当前项目的源码和同步基线。请勿连接同名的其他环境。'},'确认是原库');
+      if(confirmed!=='确认是原库')return;
+    }
   } else {
     const repositoryUrl=await window.showInputBox({title:'SVN 仓库地址',value:current.repositoryUrl,ignoreFocusOut:true,
       prompt:'填写此项目获准签出的仓库 URL',validateInput:text=>validateRepositoryUrl(text,current.scopeConfigured)});

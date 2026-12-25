@@ -1,4 +1,5 @@
 const { timedOutput, operationTimer, indexResultSummary, databaseSyncProgress, openDiagnosticLog } = require('./output-logging');
+const { withOperationProgress } = require('./operation-progress');
 const fs = require('node:fs');
 const path = require('node:path');
 const vscode = require('vscode');
@@ -18,7 +19,7 @@ const {
 const { editableSourceSelector } = require('./selector');
 const { enrichCompletionData, mergeApiCompletionItems } = require('./api-completion');
 const { workspaceRoot } = require('./workspace-root');
-const { prepareWorkspaceSetup, promptWorkspaceCreation, WindowWorkspaceSelection, windowToolHome, workspaceSetupCard, hasWorkspaceConfigFiles, pickWorkspaceSourceMode } = require('./tool-workspace');
+const { prepareWorkspaceSetup, promptWorkspaceCreation, WindowWorkspaceSelection, windowToolHome, muteWorkspaceSounds, workspaceSetupCard, hasWorkspaceConfigFiles, pickWorkspaceSourceMode } = require('./tool-workspace');
 const { promptDatabaseDiagnosis } = require('./database-config');
 const { ToolJsonClient } = require('./tool-json-client');
 const { createBridgeProcess, resolveBridgeScript } = require('./bridge-process');
@@ -281,8 +282,8 @@ async function configuredRuntime(config, mode, options = {}) {
     }
     try {
       options.onSetupOutput?.(`核对调试脚本 · ${scriptPath}`);
-      const { runtime } = await vscode.window.withProgress({
-        location: vscode.ProgressLocation.Notification, title: '准备 GuthonCodeTool 调试环境',
+      const { runtime } = await withOperationProgress(vscode, {
+        title: '准备 GuthonCodeTool 调试环境',
       }, progress => prepareScriptRuntime(scriptPath, {
         storageRoot: options.scriptStorageRoot, pythonPath, onProgress: message => progress.report({ message }),
       }));
@@ -356,7 +357,7 @@ async function initializationRuntime(config, directory, scriptStorageRoot, reuse
   const { runtime } = selection;
   if (runtime.mode === 'packaged') {
     try {
-      await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: '正在检查 GuthonCodeTool' },
+      await withOperationProgress(vscode, { title: '正在检查 GuthonCodeTool' },
         () => verifyExecutable(runtime.toolPath));
     } catch (error) {
       await vscode.window.showErrorMessage(`发行应用无法启动：${runtime.toolPath}。原因：${error.message}`);
@@ -447,7 +448,6 @@ async function syncWorkspaceTeamRules(tool, { runTool, state, extraArgs = [], co
 
 async function runToolCommand(
   processClient,
-  openToolDiagnostic,
   command,
   extraArgs = [],
   askForConfirmation = true,
@@ -480,12 +480,10 @@ async function runToolCommand(
   }[tool.mode] || tool.mode;
   const execute = async (token, progress) => {
     const elapsed = operationTimer();
-    const details = databaseSync ? openToolDiagnostic('database-sync') : null;
-    const syncProgress = databaseSync ? databaseSyncProgress(output, details, progress) : null;
+    const syncProgress = databaseSync ? databaseSyncProgress(output, progress) : null;
     if (databaseSync) output.show(true);
     const start = `运行：${command}${workspaceKey ? ` · ${workspaceKey}` : ''}（${modeLabel}）`;
-    output.appendLine(details ? `${start} · 诊断文件 ${details.url}` : start);
-    details?.appendLine(start);
+    output.appendLine(start);
     try {
       const result = await processClient.request(tool, command, extraArgs, workspaceKey, stdinPayload, {
         onOutput: syncProgress?.append || (value => output.append(value)),
@@ -496,7 +494,6 @@ async function runToolCommand(
       }
       if (syncProgress) {
         syncProgress.flush();
-        details?.appendLine(result?.stdout?.trimEnd() || JSON.stringify(result, null, 2));
         output.showResult('DATABASE 源码更新完成', [
           workspaceKey && `工作区：${workspaceKey}`,
           ...syncProgress.summary(result),
@@ -519,7 +516,6 @@ async function runToolCommand(
       const failure = `${label}${error.code === 'OPERATION_CANCELLED' ? '已取消' : '失败'}${target}（${modeLabel}）：${errorCode}${error.message}`;
       if (syncProgress) {
         const {phase, activity, diagnostics} = syncProgress.failure(error.message);
-        details?.appendLine(failure);
         output.appendLine([failure, phase, activity && `最后进度：${activity}`, `总耗时 ${elapsed()}`].filter(Boolean).join(' · '));
         for (const line of diagnostics) output.appendLine(`后端信息：${line}`);
       } else {
@@ -544,11 +540,11 @@ async function runToolCommand(
       else vscode.window.showErrorMessage(`${label}失败${target}（${modeLabel}）：${error.message}${readback ? ` · ${readback}` : ''}。详情见“输出 → GuthonCodeTool”`);
       return false;
     } finally {
-      (databaseSync ? details : output)?.appendLine(`本次命令完整耗时：${elapsed()}`);
+      if (!databaseSync) output.appendLine(`本次命令完整耗时：${elapsed()}`);
     }
   };
   const progressExecute = () => command === 'reindex' || teamSync || databaseSync
-    ? vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:`${label}${workspaceKey ? ' · '+workspaceKey : ''}`,cancellable:command === 'reindex'}, (progress, token) => execute(token, progress))
+    ? withOperationProgress(vscode, {title:`${label}${workspaceKey ? ' · '+workspaceKey : ''}`,cancellable:command === 'reindex'}, (progress, token) => execute(token, progress))
     : execute();
   const pending = toolQueue.then(progressExecute, progressExecute);
   toolQueue = pending.catch(() => false);
@@ -577,10 +573,13 @@ function configuredToolFromSettings() {
 function activate(context) {
   const nexusBuild = require('./extension-build').registerExtensionBuild(vscode,context);
   const processClient = new ToolProcessClient();
+    const configureWorkspaceSound = () => muteWorkspaceSounds(vscode, localWorkspaceFolders()).catch(error => {
+        toolOutput().appendLine(`无法关闭当前工作空间的 IDE 提示音 · ${error.message}`);
+    });
   const openToolDiagnostic = operation => openDiagnosticLog(context.logUri?.fsPath, operation, error => {
     toolOutput().appendLine(`无法写入本次 DATABASE 诊断文件 · ${error}`);
   });
-  const runTool = (...args) => runToolCommand(processClient, openToolDiagnostic, ...args);
+  const runTool = (...args) => runToolCommand(processClient, ...args);
   const initialConfig = vscode.workspace.getConfiguration('gushenCompletion');
   if (initialConfig.get('executionMode', 'packaged') === 'development') {
     void initialConfig.update('executionMode', 'source-development', vscode.ConfigurationTarget.Global);
@@ -632,6 +631,7 @@ function activate(context) {
   let legacyProjects;
   const loadLegacyProjects = () => legacyProjects ||= require('./legacy-project').registerLegacyProjects({
     vscode, context, getTool: configuredToolFromSettings, processClient, sourceTree: apiServices.sourceTree,
+    databaseStatusProcessClient: new ToolProcessClient(),
     getWorkspaces: allWorkspaces, getSelected: () => selection.current(), runTool, getOutput: toolOutput,
     openToolDiagnostic,
     databaseBridgeRequest: (home, route, payload) => bridge.request(home, route, payload),
@@ -726,7 +726,10 @@ function activate(context) {
     }
     await Promise.all([saved,refreshApiWorkspaces()]);
   };
-  const foldersChanged = vscode.workspace.onDidChangeWorkspaceFolders?.(() => { void refreshApiWorkspaces(); });
+  const foldersChanged = vscode.workspace.onDidChangeWorkspaceFolders?.(() => {
+    void configureWorkspaceSound();
+    void refreshApiWorkspaces();
+  });
   if (foldersChanged) context.subscriptions.push(foldersChanged);
   // 排序方式变化时重建源码树，避免继续使用按旧顺序缓存的目录。
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration?.((event) => {
@@ -842,6 +845,11 @@ function activate(context) {
       try { return await loadLegacyProjects().openWorkcopy(item); }
       catch (error) { return vscode.window.showErrorMessage(error.message); }
     }),
+    vscode.commands.registerCommand('gushenCompletion.handleExcludedDatabaseSource', async item => {
+        if (item?.kind !== 'legacy-database-object') return databaseScmAction('diff')(item);
+        try { return await loadLegacyProjects().openWorkcopy(item, true); }
+        catch (error) { return vscode.window.showErrorMessage(error.message); }
+    }),
     vscode.commands.registerCommand('gushenCompletion.showDatabaseWorkcopyDiff', async item => {
       try { return await loadLegacyProjects().openWorkcopy(item,true); }
       catch (error) { return vscode.window.showErrorMessage(error.message); }
@@ -856,6 +864,7 @@ function activate(context) {
         return await loadLegacyProjects().resolveDatabaseMerge(workspace, item.record);
       } catch (error) { return vscode.window.showErrorMessage(error.message); }
     }),
+    vscode.commands.registerCommand('gushenCompletion.verifyDatabaseScm', databaseScmAction('verify')),
     vscode.commands.registerCommand('gushenCompletion.refreshDatabaseScm', databaseScmAction('refresh')),
     vscode.commands.registerCommand('gushenCompletion.showDatabaseScmDiff', databaseScmAction('diff')),
     vscode.commands.registerCommand('gushenCompletion.openDatabaseChangeInNexus', databaseScmAction('open')),
@@ -920,6 +929,30 @@ function activate(context) {
     vscode.commands.registerCommand('gushenCompletion.projectMenuSourceScope',sourceMenuAction('scope','selectApiSystems')),
     vscode.commands.registerCommand('gushenCompletion.updateOverviewProjectSource',sourceMenuAction('pull','pullApiSource',true)),
     vscode.commands.registerCommand('gushenCompletion.uploadOverviewProjectSource',sourceMenuAction('upload','uploadApiSource',true)),
+    ...['manageDatabaseProxies','selectDatabaseProxy'].map(command =>
+      vscode.commands.registerCommand('gushenCompletion.' + command, async () => {
+        try {
+          const tool = configuredToolFromSettings();
+          if (!tool) throw new Error('请先设置本地数据目录');
+          const project = command === 'selectDatabaseProxy';
+          const workspace = project ? await selection.current() : undefined;
+          if (project && !workspace) throw new Error('请先选择当前项目');
+          const client = new ToolJsonClient({getTool:() => tool, processClient});
+          const {configureDatabaseProxy} = require('./database-proxy');
+          await configureDatabaseProxy(vscode.window, workspace, async payload => {
+            if (tool.toolHome !== configuredToolFromSettings()?.toolHome ||
+                (project && (await selection.current())?.workspaceKey !== workspace.workspaceKey)) {
+              throw new Error('当前项目或数据目录已切换，请重新打开数据库代理设置');
+            }
+            const saved = await client.run(workspace?.workspaceKey || '', 'workspace-source-settings', [], payload);
+            if (['proxy-select','proxy-delete','proxy-save'].includes(payload.action)) {
+              refreshToolData();
+              await refreshApiWorkspaces();
+            }
+            return saved;
+          });
+        } catch (error) { return vscode.window.showErrorMessage('数据库代理设置失败 · ' + error.message); }
+      })),
     vscode.commands.registerCommand('gushenCompletion.configureSourceUpload', async () => {
       try {
         const tool = configuredToolFromSettings();
@@ -1245,6 +1278,7 @@ function activate(context) {
         writeRuntimeDescriptor(tool);
         const homeScope = runtimeConfigurationTarget(config, 'toolHome', vscode.ConfigurationTarget);
         await config.update('toolHome', tool.toolHome, homeScope === vscode.ConfigurationTarget.WorkspaceFolder ? homeScope : scope ?? homeScope);
+        await configureWorkspaceSound();
       } catch (error) {
         reportSetup(`Nexus 保存工作空间配置失败：${error.message}`);
         return vscode.window.showErrorMessage(`Nexus 保存工作空间配置失败：${error.message}`);
@@ -1513,6 +1547,7 @@ function activate(context) {
     await bridge.waitForReady(tool.toolHome);
   };
   const initializeInstalledEnvironment = async () => {
+    await configureWorkspaceSound();
     try { await startEnvironmentBridge(); }
     catch (error) { void vscode.window.showErrorMessage(`Guthon Bridge 自动启动失败：${error.message}`); }
     await onboarding.openIfNeeded();

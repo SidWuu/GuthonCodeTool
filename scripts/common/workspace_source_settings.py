@@ -56,7 +56,7 @@ def _summary(document, workspace):
         result = {"connection": connection, "passwordConfigured": any(source.get(name) for name in CREDENTIAL_FIELDS),
                   "systemAliases": list(workspace["systemMappings"]),
                   "sourceTablesConfigured": all(name in document["sourceTables"] for name in ("page", "procedure"))}
-        binding = [connection, workspace["datasourceName"], source.get("credentialRef"), workspace["systemMappings"]]
+        binding = [source.get("_socks5"), connection, workspace["datasourceName"], source.get("credentialRef"), workspace["systemMappings"]]
     elif mode == "svn":
         svn = workspace["svn"]
         repository = svn["repositoryUrl"] if svn["checkoutLayout"] == "legacy-sparse" else svn["scopeRootUrl"]
@@ -75,6 +75,15 @@ def _summary(document, workspace):
 def run(home, key, payload, hub):
     key = validate_workspace_key(key)
     action = payload.get("action") if isinstance(payload, dict) else None
+    if isinstance(action, str) and action.startswith("proxy-"):
+        from common.database_proxy import configure
+        return configure(home, key, payload)
+    if action == "publication-recovery":
+        from common.database_source_publish import check_recovery
+        config = config_store.runtime_config(home)
+        workspace = hub.resolve_workspace(config, key)
+        check_recovery(config, workspace, payload["operationId"], payload["binding"])
+        return {"ok": True, "workspaceKey": key}
     if action in ("upload-show", "upload-save"):
         from common.workspace_source_upload import configure
 
@@ -119,6 +128,7 @@ def run(home, key, payload, hub):
         require_login = payload["action"] == "login"
         if require_login and (not isinstance(settings.get("password"), str) or not settings["password"]):
             raise ValueError("请输入登录密码")
+        address_verified = False
         secret_ref = None
         secret_service = database_readonly.CREDENTIAL_SERVICE
 
@@ -184,7 +194,10 @@ def run(home, key, payload, hub):
                 if workspace["indexPath"].is_file() or any(
                     any(p.is_file() for p in root["path"].rglob("*")) for root in workspace["sourceRoots"]
                 ):
-                    raise CommandError("DATABASE_SOURCE_ALREADY_BOUND", "项目已有源码、工作副本或索引，请保留原主库地址")
+                    if require_login or any(connection[k] != previous[k] for k in ("type", "database", "username")):
+                        raise CommandError("DATABASE_SOURCE_ALREADY_BOUND", "已有源码的项目请通过“项目设置 → 配置源码连接”仅修改原库主机或端口")
+                    workspace_source_scope.verify_database_address(workspace, connection, password)
+                    address_verified = True
             # A different physical source may not reuse the previous system cache.
             digest = hashlib.sha256(json.dumps(connection, sort_keys=True).encode()).hexdigest()[:16]
             datasource_id = f"{key}.source.{digest}"
@@ -204,6 +217,9 @@ def run(home, key, payload, hub):
 
         resolved = hub.resolve_workspace(config_store.resolve_document(home, document), key)
         result = _summary(document, resolved)
+        if address_verified:
+            from common.database_source_publish import register_recovery
+            register_recovery(document, workspace, resolved)
         if secret_ref:
             if current["sourceMode"] == "svn":
                 from providers.svn.nexus.bootstrap import cache_authentication
@@ -211,11 +227,14 @@ def run(home, key, payload, hub):
                 cache_authentication(resolved, password)
             elif require_login:
                 from common.legacy_source import read_database_systems
+                from common.database_proxy import ProxyError
 
                 probe = {name: value for name, value in resolved["datasource"].items() if name not in CREDENTIAL_FIELDS}
                 probe["password"] = password
                 try:
                     systems = read_database_systems({**resolved, "datasource": probe}, first_only=True)
+                except ProxyError:
+                    raise
                 except (Exception, SystemExit) as error:
                     raise CommandError("DATABASE_SOURCE_LOGIN_FAILED", "无法用此连接读取谷神主库子系统，请核对地址、只读账号和权限") from error
                 if not systems:

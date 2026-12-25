@@ -168,10 +168,12 @@ class SvnCatalogTreeProvider {
     this.objectElements = new Map();
     this.sourcePathElements = new Map();
     this.changeStates = new Map();
+    this.branchStates = new WeakMap();
     this.decorationElements = new Map();
   }
 
   setStatus(workspaceKey, status) {
+    this.branchStates = new WeakMap();
     this.changeStates.set(
       workspaceKey,
       new Map((status?.changes || []).map((change) => [change.path, change]))
@@ -257,16 +259,20 @@ class SvnCatalogTreeProvider {
       const state = element.fragment?.status;
       return state && state !== 'OK' ? state : '';
     }
+    const changes = this.changeStates.get(element.workspaceKey);
+    if (!changes?.size) return '';
     const sourcePath = element.object?.sourcePath;
     if (sourcePath) {
-      const change=this.changeStates.get(element.workspaceKey)?.get(sourcePath);
+      const change=changes.get(sourcePath);
       return change ? change.state || 'EXTERNAL_MODIFIED' : '';
     }
+    const cached = this.branchStates.get(element);
+    if (cached !== undefined) return cached;
     const children = element.children || [];
     const states = children.map((child) => this._elementState(child)).filter(Boolean);
-    if (states.includes('CONFLICT')) return 'CONFLICT';
-    if (states.includes('UNTRACKED')) return 'UNTRACKED';
-    return states[0] || '';
+    const state = states.includes('CONFLICT') ? 'CONFLICT' : states.includes('UNTRACKED') ? 'UNTRACKED' : states[0] || '';
+    this.branchStates.set(element,state);
+    return state;
   }
 
   _treeUri(element) {

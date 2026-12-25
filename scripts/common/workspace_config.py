@@ -231,6 +231,8 @@ def delete_workspace_config(home, payload, gusen_hub):
         if root.exists():
             raise SystemExit("请先将已确认的工作区目录移入废纸篓，再删除配置")
         document["workspaces"].pop(key)
+        for section in ("proxyByWorkspace", "publicationRecovery"):
+            document["datasource"].get(section, {}).pop(key, None)
         document["apiWorkspaces"].pop(key, None)
         config_store.write(home, document)
     return {"ok": True, "workspaceKey": key, "removed": True}

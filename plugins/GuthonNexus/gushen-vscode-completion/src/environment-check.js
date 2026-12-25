@@ -1,4 +1,5 @@
 const {isWorkspaceKey} = require('./workspace-identity');
+const { withOperationProgress } = require('./operation-progress');
 
 const labels = {python: 'Python 运行环境', config: '工作区配置', 'database-config': '数据库能力配置',
   'database-readonly': '本地数据库依赖', 'vscode-data': '补全与帮助资源'};
@@ -45,8 +46,8 @@ function environmentReportMarkdown(report, workspaceKey = '') {
 
 async function showEnvironmentCheck({vscode, client, workspaceKey = '', isCurrent = () => true}) {
   if (workspaceKey && !isWorkspaceKey(workspaceKey)) throw new Error('环境检查需要有效 workspaceKey');
-  const rawReport = await vscode.window.withProgress({location: vscode.ProgressLocation.Window,
-    title: '检查本地环境', cancellable: false}, () => client.run(workspaceKey, 'doctor', ['--report']));
+  const rawReport = await withOperationProgress(vscode, {title: '检查本地环境'},
+    () => client.run(workspaceKey, 'doctor', ['--report']));
   const report = checkedReport(rawReport, workspaceKey);
   if (!isCurrent()) throw new Error('运行入口或数据目录已变化，请重新执行环境检查');
   const rank = {FAIL: 0, WARN: 1, PASS: 2, SKIP: 3};

@@ -443,10 +443,10 @@ class ApiSourceUI {
         const current=roots.find(root=>root.key===item.key);
         return current ? this.unfilteredChildren(current) : [];
       };
-      const objects=[];let offset=0,generation,partial=0,project;
+      const objects=[];let offset=0,generation,partial=0,project,limit=100;
       for(;;) {
         let result;
-        try {result=await this.run(item.key,'catalog',{limit:100,offset});}
+        try {result=await this.run(item.key,'catalog',{limit,offset,tree:true});}
         catch(error) {const current=replacement();if(current!==undefined)return current;if(['API_INDEX_REQUIRED','API_INDEX_SCOPE_STALE'].includes(error.code)) return [{kind:'message',label:error.message,key:item.key,parent:item,command:'gushenCompletion.reindexCalls'}];throw error;}
         const current=replacement();if(current!==undefined)return current;
         if(generation && result.indexGeneration && generation!==result.indexGeneration) throw new Error('目录读取期间索引已变化，请刷新');
@@ -455,6 +455,7 @@ class ApiSourceUI {
         if(result.nextOffset == null) break;
         if(!Number.isInteger(result.nextOffset) || result.nextOffset<=offset) throw new Error('目录分页无效');
         offset=result.nextOffset;
+        if(Number.isInteger(result.treePageSize) && result.treePageSize>100)limit=Math.min(500,result.treePageSize);
       }
       const current=replacement();if(current!==undefined)return current;
       if(project) this.scmProjects.set(item.key,{generation,project});

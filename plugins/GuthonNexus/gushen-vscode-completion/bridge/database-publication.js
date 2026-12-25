@@ -142,6 +142,15 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
         await confirmCandidate(workspaceKey, approval);
         await authorizeTarget(workspaceKey, target, identity.workspaceBinding);
       });
+      // Another window may have saved this object since the review was opened.
+      const pending = journal.list(workspaceKey, true).find(item => item.operationId !== operationId
+        && item.target.sourceId === target.sourceId && (target.pageId
+          ? item.target.pageId === target.pageId
+          : item.target.funId === target.funId && item.target.dataSourceId === target.dataSourceId));
+      if (pending && !journal.find(workspaceKey, operationId)) {
+        return {workspaceKey, target, operationId, state:'NOT_WRITTEN', reason:'VERSION_RESERVED',
+          originalOperationId:pending.operationId};
+      }
       let {baseContent, content} = candidate;
       if (mergeReviewId !== undefined) {
         if (!candidate.compareMirror || typeof mergeReviewId !== 'string' || !/^[a-f0-9]{64}$/.test(mergeReviewId)) {
@@ -167,21 +176,23 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
           sourceIdentity:{recordId:input.recordId, sourceId:input.sourceId, sourcePath:input.sourcePath}} : {}),
         reviewedWorkcopyHash:candidate.compareMirror ? candidate.sourceHash : undefined});
     },
-    list(workspaceKey) {
-      return journalFor().list(workspaceKey);
+    list(workspaceKey, pendingOnly) {
+      return journalFor().list(workspaceKey, pendingOnly);
     },
     async differences(workspaceKey, operationId, includeBefore) {
       const journal = journalFor();
       const record = journal.status(workspaceKey, operationId);
       if (!record.databaseIdentity?.workspaceBinding) throw new Error('原上传记录缺少项目来源绑定');
-      await assertDatabaseWorkspace(workspaceKey, undefined, record.databaseIdentity.workspaceBinding);
+      await assertDatabaseWorkspace(workspaceKey, undefined, record.databaseIdentity.workspaceBinding,
+        record.state === 'MIRROR_PENDING' ? operationId : undefined);
       return journal.differences(workspaceKey, operationId, includeBefore);
     },
     async verify(workspaceKey, contextId, operationId, closeUnchanged = false) {
       const journal = journalFor();
       const record = journal.status(workspaceKey, operationId);
       if (record.state !== 'PLATFORM_UNKNOWN') {
-        await assertDatabaseWorkspace(workspaceKey, undefined, record.databaseIdentity.workspaceBinding);
+        await assertDatabaseWorkspace(workspaceKey, undefined, record.databaseIdentity.workspaceBinding,
+          record.state === 'MIRROR_PENDING' ? operationId : undefined);
         return journal.verify(workspaceKey, operationId, closeUnchanged);
       }
       const context = await resolveContext(workspaceKey, contextId, record.databaseIdentity.workspaceBinding, true);
@@ -198,12 +209,14 @@ function publicationStatus(record) {
   const {workspaceKey, operationId, state, reason, originalOperationId, platformVersion, platformCode, platformMessage,
     target, workcopyState, platformDiffers, pageDifferences} = record;
   return {workspaceKey, operationId, state, reason, originalOperationId, platformVersion, platformCode, workcopyState, platformDiffers,
+    ...(record.sourceIdentity?.sourcePath ? {sourcePath:record.sourceIdentity.sourcePath} : {}),
+    ...(record.mirrorMessage ? {mirrorMessage:record.mirrorMessage} : {}),
     ...(platformMessage ? {platformMessage} : {}),
     ...(record.reviewedVersion ? {saveBaseVersion:record.expectedVersion} : {}),
     ...(pageDifferences ? {pageDifferences} : {}),
-    ...((state === 'SAVED_WITH_DIFFERENCES' || state === 'VERIFIED' && record.hasBeforeContent)
+    ...((state === 'MIRROR_PENDING' || state === 'SAVED_WITH_DIFFERENCES' || state === 'VERIFIED' && record.hasBeforeContent)
         && typeof record.submittedContent === 'string' ? {canCompareReadback:true} : {}),
-    target: {origin:target.origin, systemId:target.systemId, dataSourceId:target.dataSourceId,
+    target: {sourceId:target.sourceId, origin:target.origin, systemId:target.systemId, dataSourceId:target.dataSourceId,
       procedureId:target.procedureId, procedureAlias:target.procedureAlias, funId:target.funId,
       pageId:target.pageId, pageAlias:target.pageAlias, pageType:target.pageType}};
 }

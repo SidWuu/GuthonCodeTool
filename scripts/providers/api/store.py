@@ -796,9 +796,12 @@ class ApiStore:
                     emit_progress(f"本地源码更新 · 已处理 {file_count}/{file_count} 个文件")
                 if authoritative:
                     incoming = set(paths)
+                    prefixes = tuple(prefix + "/" for prefix in scope["prefixes"]) if scope and "prefixes" in scope else None
                     for path, text, rawmeta, ro in conn.execute(
                         "SELECT path,content,metadata,readonly FROM source"
                     ).fetchall():
+                        if prefixes is not None and not path.startswith(prefixes):
+                            continue
                         meta = json.loads(rawmeta)
                         if authoritative_source_types is not None and meta.get("sourceType") not in authoritative_source_types:
                             continue

@@ -38,6 +38,34 @@ test('DATABASE checkout opens existing source without creating a workcopy', asyn
   assert.deepEqual(calls,[[workspace,item]]);
 });
 
+test('DATABASE checkout loads the requested directory while local change status is pending',async()=>{
+    const workspace={workspaceKey:'projects.fixture',sourceMode:'database',root:'/fixture',databaseCheckout:true,index:{ready:true}};
+    const record={sourceType:'page',sourceId:'PG',recordId:1,groups:['scope'],sourcePath:'scope/page/PG/raw.json'};
+    let finishStatus,statusEvents=0;
+    const requests=[];
+    const pendingStatus=new Promise(resolve=>{finishStatus=resolve;});
+    const tree=createDatabaseSourceTree({vscode,getTool:()=>({toolHome:'/fixture'}),readStatus:()=>pendingStatus,
+        onStatusChanged:()=>statusEvents++,async run(_workspace,command,args){
+            assert.equal(command,'legacy-source');
+            assert.equal(args[0],'catalog');
+            if(args.length===1){requests.push('root');return {categories:['page'],exportIndexReady:true,branchCatalog:true};}
+            const folders=JSON.parse(args[args.indexOf('--folders')+1]);
+            requests.push(folders);
+            return folders.length ? {folders:[],items:[record]} : {folders:[{group:'scope',scopeCode:'S'}],items:[]};
+        }});
+    const [pages]=await tree.children(workspace);
+    const [group]=await tree.children(workspace,pages);
+    assert.equal(group.modified,false);
+    assert.equal((await tree.children(workspace,group))[0].record,record);
+    finishStatus([{...record,needsMerge:true}]);
+    await tree.loadChanges(workspace);
+    const [updated]=await tree.children(workspace,pages);
+    assert.equal(updated.conflict,true);
+    assert.equal((await tree.children(workspace,updated))[0].conflict,true);
+    assert.deepEqual(requests,['root',[],['scope']]);
+    assert.equal(statusEvents,1);
+});
+
 test('DATABASE PAGE fragments reuse the same checkout version and refresh only changed pages',async t=>{
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'nexus-db-fragments-'));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));

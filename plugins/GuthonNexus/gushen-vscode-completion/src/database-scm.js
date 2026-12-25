@@ -11,6 +11,7 @@ function changeLabel(record) {
 }
 
 function changeState(record) {
+    if (record.outOfScope) return '已移出同步范围';
     if (record.needsMerge) return '本地和谷神均有改动';
     if (record.needsReview) return '历史基线未知，待核对';
     return '本地修改';
@@ -64,7 +65,7 @@ class DatabaseScm {
         const { vscode } = this;
         const changes = new Map(records.map(record => [record.sourcePath, record]));
         for (const [sourcePath, staged] of scope.staged) {
-            if (!sameSource(staged, changes.get(sourcePath))) scope.staged.delete(sourcePath);
+            if (changes.get(sourcePath)?.outOfScope || !sameSource(staged, changes.get(sourcePath))) scope.staged.delete(sourcePath);
         }
         const signature = JSON.stringify([records, [...scope.staged]]);
         if (signature === scope.signature) return;
@@ -82,8 +83,8 @@ class DatabaseScm {
             });
             const decorations = { tooltip: [changeState(record), record.sourcePath,
                 outdated ? '源码已变化，请重新暂存' : ''].filter(Boolean).join(' · ') };
-            if (vscode.ThemeIcon) decorations.iconPath = new vscode.ThemeIcon(record.needsMerge || outdated ? 'warning' : 'diff-modified');
-            const contextValue = `guthonDatabase.change${record.needsMerge || record.needsReview ? '.merge' : ''}`
+            if (vscode.ThemeIcon) decorations.iconPath = new vscode.ThemeIcon(record.outOfScope || record.needsMerge || outdated ? 'warning' : 'diff-modified');
+            const contextValue = record.outOfScope ? 'guthonDatabase.excluded' : `guthonDatabase.change${record.needsMerge || record.needsReview ? '.merge' : ''}`
                 + (record.sourceHash ? '.stageable' : '') + (outdated ? '.outdated' : '');
             (staged ? stagedRows : rows).push({ resourceUri, decorations, contextValue, command: {
                 command: DIFF_COMMAND, title: '查看 DATABASE 差异', arguments: [resourceUri],

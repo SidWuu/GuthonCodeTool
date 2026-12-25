@@ -15,7 +15,7 @@ function host(t, f, loadedVersion = '2.4.0', profile = loadedVersion, options = 
   const values = { toolHome: home, executionMode: 'packaged', developmentRoot: development, updateSource: 'github', autoCheckUpdates: false };
   const commands = [], busy = [], messages = [];
   let requests = 0;
-  const vscode = { version: '1.105.0', ConfigurationTarget: { Global: 1 }, ProgressLocation: { Notification: 1 }, StatusBarAlignment: { Right: 1 },
+  const vscode = { version: '1.105.0', ConfigurationTarget: { Global: 1 }, StatusBarAlignment: { Right: 1, Left: 2 },
     Uri: { file: file => ({ fsPath: file }) }, env: { clipboard: { writeText: async () => {} } },
     workspace: { getConfiguration: () => ({ get: (key, fallback) => values[key] ?? fallback, update: async (key, value) => { values[key] = value; } }) },
     commands: { getCommands: async () => ['workbench.extensions.installExtension'], executeCommand: async (command, uri) => {
@@ -28,8 +28,11 @@ function host(t, f, loadedVersion = '2.4.0', profile = loadedVersion, options = 
       }
     } },
     window: { createStatusBarItem: () => ({ show() {}, dispose() {} }),
-      withProgress: async (_options, action) => action({ report() {} }),
-      showInformationMessage: async message => { messages.push(message); return message.includes('确认更新') ? '下载并更新' : '稍后'; },
+      showInformationMessage: async (message, ...actions) => {
+          messages.push(message);
+          if (options.showInformationMessage) return options.showInformationMessage(message, ...actions);
+          return message.includes('确认更新') ? '下载并更新' : '稍后';
+      },
       showQuickPick: async list => list[0],
       showWarningMessage: async () => '继续使用核心功能',
       showErrorMessage: async message => { throw new Error(message); },
@@ -38,10 +41,11 @@ function host(t, f, loadedVersion = '2.4.0', profile = loadedVersion, options = 
   const tree = {};
   const center = createUpdateCenter({ vscode, context: { extensionPath: f.root, globalStorageUri: { fsPath: storage } },
     bridge, processClient: { stop: async () => {} },
-    getTool: () => ({ mode: 'packaged', toolPath: backend, toolHome: home }),
+    getTool: () => ({ mode: values.executionMode, toolPath: backend, toolHome: home }),
     processRunner: async () => ({ stdout: '{"version":"0.4.0"}' }),
     loadedVersion, loadedBuildId: options.loadedBuildId, isBusy: () => false, setBusy: value => busy.push(value), refresh() {}, treeView: tree,
     fetchRelease: async () => { requests++; return f.release; }, verify: async () => f.signed(),
+    readLocal: options.readLocal,
   });
   t.after(() => center.dispose());
   return { center, tree, commands, busy, messages, values, storage, home, requests: () => requests };
@@ -54,6 +58,59 @@ test('daily cached signed metadata is shared while each editor computes its actu
   const newer = host(t, f, '2.5.0');
   await newer.center.check(); assert.equal(newer.requests(), 0); assert.equal(newer.tree.badge, undefined);
   assert.equal(newer.center.snapshot.rows.find(item => item.id === 'nexus').current, '2.5.0');
+});
+test('development mode can check again while the first local result is still open', async t => {
+    const f = fixture(t);
+    const firstNoticeShown = Promise.withResolvers();
+    const dismissFirstNotice = Promise.withResolvers();
+    let localReads = 0;
+    let notices = 0;
+    const h = host(t, f, '2.5.0', 'development', {
+        readLocal: sourceRoot => {
+            localReads++;
+            return { origin: 'local', sourceRoot, catalog: { ...f.catalog, local: true },
+                release: { version: f.release.version, source: 'local' } };
+        },
+        showInformationMessage: message => {
+            if (++notices === 1) {
+                firstNoticeShown.resolve(message);
+                return dismissFirstNotice.promise;
+            }
+        },
+    });
+    h.values.executionMode = 'source-development';
+    const updates = updateRoot(h.home);
+    const chrome = path.join(updates, 'chrome', 'extension');
+    fs.mkdirSync(chrome, { recursive: true });
+    fs.writeFileSync(path.join(chrome, 'manifest.json'), JSON.stringify({ version: f.catalog.components.bridge.version }));
+    fs.writeFileSync(path.join(chrome, 'managed-install.json'), JSON.stringify({
+        schemaVersion: 1, installId: '7015f486-6de8-45d6-a97f-10d621ab7142', version: f.catalog.components.bridge.version,
+    }));
+
+    const first = h.center.open();
+    try {
+        const firstMessage = await Promise.race([
+            firstNoticeShown.promise,
+            first.then(() => assert.fail('First check finished without showing a result')),
+        ]);
+        const readsAfterFirst = localReads;
+        const lockPaths = [updates, h.storage].map(directory => path.join(directory, '.application-update.lock'));
+        const locksWhileNoticeOpen = lockPaths.map(file => fs.existsSync(file));
+        await h.center.open();
+
+        assert.deepEqual(locksWhileNoticeOpen, [false, false]);
+        assert.match(firstMessage, /开发模式.*暂无可用更新.*本地源码/);
+        assert.ok(firstMessage.includes(h.values.developmentRoot));
+        assert.deepEqual(h.messages, [firstMessage, firstMessage]);
+        assert.ok(localReads > readsAfterFirst);
+        assert.equal(h.requests(), 0);
+        assert.equal(h.center.snapshot.source, 'local');
+        assert.deepEqual(h.commands, []);
+        assert.deepEqual(h.busy, []);
+    } finally {
+        dismissFirstNotice.resolve();
+        await first;
+    }
 });
 test('release modes treat a signed release without catalog as information and never install', async t => {
   const f = fixture(t); f.legacy(); const h = host(t, f);

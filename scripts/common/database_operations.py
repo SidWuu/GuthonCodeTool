@@ -190,7 +190,7 @@ def compare_counts(config, workspace_key, *, tables: list[str], target_ids: list
     for target in targets:
         if not target.get('connectionRef'):
             raise readonly.DatabaseReadonlyError('CONNECTOR_UNAVAILABLE', 'DBX 目标请使用 handoff 分别执行，COUNT 对比需要内置连接')
-        connection = readonly.connection_for_target(config, target)
+        connection = readonly.connection_for_target(config, target, workspace_key=workspace_key)
         counts = {}
         with readonly.readonly_session(connection) as cursor:
             identity = readonly._probe_cursor(cursor, connection, target)

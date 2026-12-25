@@ -7,6 +7,7 @@ const { updateRoot, readJson, saveJson, managedChrome, updatePlan, hostSettings,
   prepareUpdate, applyUpdate, interruptedUpdate, withUpdateLock } = require('./component-update');
 const { localRelease, prepareLocalUpdate } = require('./local-update');
 const { chromeFiles, packageFingerprint } = require('./extension-package');
+const { withOperationProgress } = require('./operation-progress');
 
 function localDay(date = new Date()) {
   return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-');
@@ -217,11 +218,10 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
           if (!available.includes('workbench.extensions.installExtension')) throw new Error('编辑器不支持自动安装 VSIX，请先手动升级 Nexus');
         }
         if (!selected.length) {
-          const message = nexusReloadPending ? '更新已安装，等待重新加载窗口' : '三项组件已是当前发行版本';
-          const choice = await vscode.window.showInformationMessage(message, '重新加载窗口', 'Chrome 管理指引');
-          if (choice === '重新加载窗口') await vscode.commands.executeCommand('workbench.action.reloadWindow');
-          if (choice === 'Chrome 管理指引') await browserGuide(actual.chrome.directory);
-          return;
+            let message = local ? '开发模式检查完成，暂无可用更新' : '三项组件已是当前发行版本';
+            if (nexusReloadPending) message = '更新已安装，等待重新加载窗口';
+            if (local) message += ` · 本地源码 ${local.sourceRoot}`;
+            return { checkNotice: { message, chromeDirectory: actual.chrome.directory } };
         }
         const detail = plan.map(item => item.label + '：' + (item.current || '未确认/未托管') + ' → ' + item.target
           + (item.update || item.bootstrap ? '（更新）' : '（保留）')).join('\n');
@@ -243,7 +243,7 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
             importedHosts = hostSettings(fs.readFileSync(picked[0].fsPath, 'utf8'));
           }
         }
-        prepared = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: '准备 Guthon 组件更新', cancellable: false },
+        prepared = await withOperationProgress(vscode, { title: '准备 Guthon 组件更新' },
           progress => local ? prepareLocal(local, plan, directory, { pythonPath: actual.tool?.toolPath, importedHosts,
             onProgress: message => progress.report({ message }) }) : prepareUpdate(verified, plan, directory, { mode: mode(), pythonPath: actual.tool?.toolPath,
             scriptStorageRoot: context.globalStorageUri.fsPath,
@@ -292,7 +292,7 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
         });
         return result;
       }));
-      if (!result) return;
+      if (!result || result.checkNotice) return result;
       if (result.phase === 'READY_NEXUS') {
         const file = prepared.files[ASSETS.nexus], expected = prepared.verified.catalog.assets[ASSETS.nexus].sha256;
         if (await sha256Stream(file) !== expected) throw new Error('Nexus 安装前缓存哈希不一致');
@@ -340,9 +340,14 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
   async function open() {
     if (vscode.env.remoteName) return vscode.window.showWarningMessage('请在本地 Windows 或 Apple Silicon 编辑器窗口更新三组件');
     try {
-      await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: '检查 Guthon 三组件更新', cancellable: false }, () => check(true));
+      await withOperationProgress(vscode, { title: '检查 Guthon 三组件更新' }, () => check(true));
       if (snapshot.unavailable) return vscode.window.showInformationMessage(snapshot.info);
-      return await update();
+      const result = await update();
+      if (!result?.checkNotice) return result;
+      const { message, chromeDirectory } = result.checkNotice;
+      const choice = await vscode.window.showInformationMessage(message, '重新加载窗口', 'Chrome 管理指引');
+      if (choice === '重新加载窗口') await vscode.commands.executeCommand('workbench.action.reloadWindow');
+      if (choice === 'Chrome 管理指引') await browserGuide(chromeDirectory);
     } catch (error) { return showUpdateError('检查更新失败：', error); }
   }
   const timer = setTimeout(() => { if (!disposed && config().get('autoCheckUpdates', true)) void check(); }, 3000);

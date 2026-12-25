@@ -175,7 +175,7 @@ test('subsystem selection reads lightweight project settings',async t=>{
   const summaries=[],calls=[],handlers=new Map();
   mockStateClient(t,undefined,async(_tool,_command,args,_key,input)=>{assert.equal(args[0],'status');summaries.push(input);return {ok:true,checkoutPath:'/checkout',settings:{allSystems:false,systemIds:['A'],dataSourceIds:[]}};},
     async(_tool,_command,args)=>args[0]==='systems'?{ok:true,systems:[{systemId:'A',systemName:'系统',dataSourceId:'D'}]}:args[0]==='data-sources'?{ok:true,dataSources:[]}:{ok:true,complete:true,downloadComplete:true,index:{complete:true,indexGeneration:'new'}});
-  const vscode={ProgressLocation:{Notification:1},workspace:{textDocuments:[],openTextDocument:async value=>value},commands:{registerCommand:(name,handler)=>(handlers.set(name,handler),{dispose(){}})},
+  const vscode={workspace:{textDocuments:[],openTextDocument:async value=>value},commands:{registerCommand:(name,handler)=>(handlers.set(name,handler),{dispose(){}})},
     window:{showQuickPick:async()=>undefined,showErrorMessage:async message=>assert.fail(message)}};
   const primary={request:async(_tool,_command,args,_key,input)=>(calls.push({action:args[0],input}),{ok:true})};
   const api=activateApi({vscode,context:{subscriptions:[]},getTool:async()=>({toolPath:'/fake',toolHome:'/data'}),processClient:primary});
@@ -229,10 +229,10 @@ function scopeFixture(t,{cancelAt,scopeFailure,scopeResult,statusFailure=false,p
     }
     throw Error(args[0]);
   });
-  const vscode={ProgressLocation:{Notification:1},workspace:{textDocuments:documents,openTextDocument:async()=>assert.fail('unexpected result editor')},
+  const vscode={StatusBarAlignment:{Left:1},workspace:{textDocuments:documents,openTextDocument:async()=>assert.fail('unexpected result editor')},
     commands:{registerCommand:(name,handler)=>(handlers.set(name,handler),{dispose(){}}),executeCommand:async command=>events.push({action:command})},
     window:{showQuickPick:async items=>{picks++;if(cancelAt===picks)return undefined;return picks===1?items.filter(x=>x.systemId==='NEW'):[];},
-      withProgress:async(_options,fn)=>{events.push({action:'progress'});return fn();},showTextDocument:async()=>{},showErrorMessage:async message=>errors.push(message),showWarningMessage:async(message,options)=>(warnings.push({message,options}),viewScm?'查看本地修改':undefined)}};
+      createStatusBarItem:()=>({show:()=>events.push({action:'progress'}),dispose(){}}),showTextDocument:async()=>{},showErrorMessage:async message=>errors.push(message),showWarningMessage:async(message,options)=>(warnings.push({message,options}),viewScm?'查看本地修改':undefined)}};
   if(watchEvents) {vscode.RelativePattern=class{};vscode.workspace.createFileSystemWatcher=()=>({onDidChange:fn=>{changeHandler=fn;},onDidCreate(){},onDidDelete(){},dispose(){}});}
   const primary={request:async(_tool,_command,args,key,input)=>{
     events.push({action:args[0],key,input});
@@ -478,8 +478,8 @@ test('manifest exposes API source navigation, PAGE management and SCM actions',(
 test('expired API session refreshes the project card after a failed pull',async t=>{
   mockStateClient(t,undefined,(...args)=>processClient.request(...args),(...args)=>processClient.request(...args));
   const handlers=new Map(),errors=[];let updates=0,updatesBeforeExpiry=0;
-  const vscode={ProgressLocation:{Notification:1},workspace:{textDocuments:[]},commands:{registerCommand:(n,h)=>(handlers.set(n,h),{dispose(){}})},
-    window:{withProgress:async(_options,action)=>action(),showErrorMessage:async message=>errors.push(message)}};
+  const vscode={StatusBarAlignment:{Left:1},workspace:{textDocuments:[]},commands:{registerCommand:(n,h)=>(handlers.set(n,h),{dispose(){}})},
+    window:{createStatusBarItem:()=>({show(){},dispose(){}}),showErrorMessage:async message=>errors.push(message)}};
   const processClient={request:async(_tool,_cmd,args)=>{
     if(args[0]==='status')return {ok:true,checkoutPath:'/checkout',files:[]};
     if(args[0]==='editor-state')return {ok:true,editorToken:'token'};
