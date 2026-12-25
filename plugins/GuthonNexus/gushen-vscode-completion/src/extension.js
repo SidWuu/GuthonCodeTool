@@ -930,7 +930,7 @@ function activate(context) {
     vscode.commands.registerCommand('gushenCompletion.updateOverviewProjectSource',sourceMenuAction('pull','pullApiSource',true)),
     vscode.commands.registerCommand('gushenCompletion.uploadOverviewProjectSource',sourceMenuAction('upload','uploadApiSource',true)),
     ...['manageDatabaseProxies','selectDatabaseProxy'].map(command =>
-      vscode.commands.registerCommand('gushenCompletion.' + command, async () => {
+      vscode.commands.registerCommand(`gushenCompletion.${command}`, async () => {
         try {
           const tool = configuredToolFromSettings();
           if (!tool) throw new Error('请先设置本地数据目录');
