@@ -361,7 +361,7 @@ def _excluded_source(workspace, row, target, action, payload):
             identity = tuple(row[key] for key in ("source_layer", "scope_id", "project_id",
                                                    "source_table", "source_id", "fun_id"))
             hub.prepare_path(database_checkout._path(workspace, row), regular_file=True)
-            hub.remove_source_path(folder, workspace)
+            hub.remove_source_path(folder, workspace, source_table=row["source_table"])
             hub._remove_indexed_database_source(conn, identity, None, workspace)
             return {"state": "DISCARDED"}
 

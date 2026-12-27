@@ -116,6 +116,12 @@ jobs:
           PYTHONPATH: scripts
         run: python -m unittest discover -s tests/ci -p test_database_procedure_links.py -v
 
+      - name: Verify DATABASE checkout files and native file locks on Windows
+        if: runner.os == 'Windows'
+        env:
+          PYTHONPATH: scripts
+        run: python -m unittest discover -s tests/ci -p test_database_checkout.py -k checkout_files -k windows_lock -v
+
       - uses: actions/download-artifact@v7
         with:
           name: release-script

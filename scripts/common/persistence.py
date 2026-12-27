@@ -92,27 +92,38 @@ def atomic_bytes(path: Path, data: bytes):
 
 def replace_with_retry(source, target, *, operation=None):
     """Retry only the atomic rename, never the surrounding transaction."""
+    return retry_windows_file(lambda: os.replace(source, target), source, operation, target)
+
+
+def retry_windows_file(action, path, operation, destination=None):
+    # Keep the short budget for generic atomic configuration saves.
     delays = (0.05, 0.1, 0.2, 0.4)
+    if operation:
+        delays += (0.8, 1.6)
     for attempt in range(len(delays) + 1):
         try:
-            os.replace(source, target)
-            return
+            return action()
         except OSError as error:
             code = getattr(error, "winerror", None)
             if code not in (5, 32, 33):
                 raise
-            if attempt == len(delays):
-                if operation:
-                    reason = {
-                        5: "拒绝访问，可能存在文件占用、权限不足或安全软件拦截",
-                        32: "共享冲突，其他进程正在使用文件或目录",
-                        33: "锁定冲突，其他进程锁定了文件的一部分",
-                    }[code]
-                    message = (
-                        f"{operation}失败（WinError {code}，已重试 {attempt} 次）：{reason}。"
-                        "请保存修改并关闭占用程序，检查源目录和目标目录的修改权限后重试。"
-                        f"请勿删除事务备份。路径：{source} → {target}"
-                    )
-                    raise PermissionError(message) from error
+            if attempt < len(delays):
+                time.sleep(delays[attempt])
+                continue
+            if not operation:
                 raise
-            time.sleep(delays[attempt])
+            from common.windows_file_use import file_users
+
+            reason = {
+                5: "拒绝访问，可能存在文件占用、权限不足或安全软件拦截",
+                32: "共享冲突，其他进程正在使用文件或目录",
+                33: "锁定冲突，其他进程锁定了文件的一部分",
+            }[code]
+            users = file_users(Path(path))
+            detail = ("检测到正在使用该文件的程序：" + "、".join(users[:5]) + "。") if users else ""
+            location = f"{path} → {destination}" if destination else str(path)
+            raise PermissionError(
+                f"{operation}失败（WinError {code}，已重试 {attempt} 次）：{reason}。"
+                f"{detail}请保存修改并关闭占用程序，检查目录修改权限和安全软件拦截记录后重试。"
+                f"请勿删除事务备份。路径：{location}"
+            ) from error

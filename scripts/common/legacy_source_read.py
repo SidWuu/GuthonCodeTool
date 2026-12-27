@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 
+from contextlib import nullcontext
+
 from common import legacy_source as hub
 from common import database_source_exports as exports
 from common.page_comparison import baseline_pointer, same_database_page_value
@@ -220,7 +222,9 @@ def local_changes(workspace, *, include_records=False):
     if not workcopy.is_dir() or not workspace["indexPath"].is_file():
         return {"items": []}
     items = []
-    with hub.index_connection(workspace, action="workcopy-changes") as conn:
+    # Other IDE windows and CLI status reads must not scan a half-published checkout.
+    lock = hub.file_lock(workspace["contextDir"] / ".source-write.lock") if workspace.get("databaseCheckout") else nullcontext()
+    with lock, hub.index_connection(workspace, action="workcopy-changes") as conn:
         rows = conn.execute("""SELECT * FROM gusen_source_record
             WHERE scope_id=? AND provider='database' AND source_table IN ('page','procedure') AND local_path<>''""",
                             (workspace["scopeId"],))

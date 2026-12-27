@@ -24,7 +24,7 @@ from common.command_errors import CommandError
 from common.directory_links import create_directory_link, is_directory_link
 from common.persistence import file_lock
 from common.operation_control import OperationCancelled, checkpoint, publication_barrier
-from common.source_store import source_transaction, prepare_path
+from common.source_store import source_transaction, prepare_path, read_checkout_file, update_checkout_file
 from common.inheritance import SOURCE_CATALOG_VERSION
 from common.source_format import decode_source
 from providers.svn import checkout as svn_checkout
@@ -2302,7 +2302,7 @@ def upsert_source(conn, row, layer, scope_id, project_id, layer_cfg, system_scop
     if existing and existing["local_path"]:
         old_path = ROOT / existing["local_path"]
         if old_path.resolve() != local_path.resolve():
-            remove_source_path(old_path, workspace)
+            remove_source_path(old_path, workspace, source_table=row["source_table"])
     indexed_time = _now()
     identity = (
         layer,
@@ -2415,14 +2415,36 @@ def refresh_database_checkout_object(workspace, row, target, content):
         return source_hash
 
 
-def remove_source_path(path: Path, workspace=None):
+def remove_source_path(path: Path, workspace=None, *, source_table):
     root = (workspace or current_workspace())["readonlyDir"].resolve()
     target = path.resolve()
     if target == root or root not in target.parents:
         raise ValueError(f"Refusing to remove path outside the registered source root: {path}")
-    prepare_path(target)
-    if target.exists():
-        shutil.rmtree(target)
+    if workspace and workspace.get("databaseCheckout"):
+        if target != path.absolute() or is_directory_link(path):
+            raise ValueError(f"DATABASE 不允许清理链接：{path}")
+        if not target.exists():
+            return
+        # Only retire managed files. A user's extra files must not be swept
+        # into the transaction when an object leaves scope or moves.
+        page = source_table == PAGE_SOURCE_TYPE
+        primary = target / ("raw.json" if page else "source.vm")
+        if primary.resolve() != primary:
+            raise ValueError(f"DATABASE 源码路径包含链接：{primary}")
+        if page:
+            previous = decode_source(read_checkout_file(primary))[0] if primary.is_file() else ""
+            for projection in _source_output_paths({"source_table": PAGE_SOURCE_TYPE, "source_content": previous}, target):
+                if projection != primary:
+                    update_checkout_file(projection, None)
+        update_checkout_file(primary, None)
+        update_checkout_file(target / "meta.json", None)
+        for folder in ([target / "scripts", target] if page else [target]):
+            if folder.is_dir() and not is_directory_link(folder) and not any(folder.iterdir()):
+                folder.rmdir()
+    else:
+        prepare_path(target)
+        if target.exists():
+            shutil.rmtree(target)
     procedure_root = target.parent.parent
     if procedure_root.name == "procedure" and procedure_root.parent.parent == root:
         category_root = procedure_root
@@ -2468,13 +2490,13 @@ def _remove_indexed_database_source(conn, identity, target, workspace):
             child.name not in {"source.vm", "meta.json"} or child.is_symlink() or not child.is_file()
             for child in target.iterdir()
         )
-        if extra_files or (file.is_file() and (baseline is None or not same_workcopy_source(row, file.read_bytes(), baseline.content))):
+        if extra_files or (file.is_file() and (baseline is None or not same_workcopy_source(row, read_checkout_file(file), baseline.content))):
             conn.execute("UPDATE gusen_source_record SET status='OUT_OF_SCOPE' WHERE record_id=?", (row["record_id"],))
             return False
         if baseline is not None:
             prepare_path(database_checkout._path(workspace, row), regular_file=True)
     if target is not None:
-        remove_source_path(target, workspace)
+        remove_source_path(target, workspace, source_table=identity[3])
     _delete_call_index(conn, identity)
     conn.execute(
         """DELETE FROM gusen_source_record WHERE source_layer=? AND scope_id=? AND project_id=?
@@ -2541,7 +2563,7 @@ def write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, chan
         if old_file.resolve() != old_file:
             raise ValueError("DATABASE 源码路径包含链接")
         stamp = file_stamp(old_file.lstat()) if old_file.is_file() else None
-        local = old_file.read_bytes() if stamp else None
+        local = read_checkout_file(old_file) if stamp else None
         previous_meta = _source_metadata(old_file) if procedure_checkout and previous else {}
         migrating_expanded_source = (procedure_checkout and previous is not None
                                      and "procedure_product_hash" not in previous_meta
@@ -2551,17 +2573,21 @@ def write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, chan
                             procedure_product=product.encode("utf-8") if procedure_checkout and product is not None else None,
                             migrating_expanded_source=migrating_expanded_source)
         if local is not None:
-            if old_file.read_bytes() != local or file_stamp(old_file.lstat()) != stamp:
+            if file_stamp(old_file.lstat()) != stamp or read_checkout_file(old_file) != local:
                 raise ValueError("同步时本地源码已变化，请重新更新")
             if working != incoming:
                 digest = hashlib.sha256(local).hexdigest()
                 if not saved_version(workspace, old_file, stamp, digest, row["source_id"]):
                     retained = (str(old_file), stamp, digest)
         content = decode_source(working)[0]
-    prepare_path(base)
-    if base.exists():
-        shutil.rmtree(base)
-    base.mkdir(parents=True, exist_ok=True)
+    in_place = checkout and base.is_dir()
+    if not in_place:
+        if checkout and os.path.lexists(base):
+            raise ValueError(f"DATABASE 目标目录已被占用：{base}")
+        prepare_path(base)
+        if not checkout and base.exists():
+            shutil.rmtree(base)
+        base.mkdir(parents=True, exist_ok=True)
     status = "OK" if content else "EMPTY_CONTENT"
     meta = {
         key: _str(value)
@@ -2577,30 +2603,44 @@ def write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, chan
             from common.database_checkout import procedure_product_hash
 
             meta["procedure_product_hash"] = procedure_product_hash(product.encode("utf-8")) if product is not None else None
-    scripts = []
+    # Derive the actual output set from the merged model, not the remote row.
+    outputs = {}
     if row["source_table"] == PAGE_SOURCE_TYPE:
-        if not content:
-            script_path = base / "scripts" / "compScript.vm"
-            script_path.parent.mkdir(exist_ok=True)
-            script_path.write_text("", encoding="utf-8")
-            (base / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-            outputs = [base / "meta.json", script_path]
-            record_generated_files(outputs)
-            record_checkout_versions(outputs)
-            return base, status, [("compScript", script_path, "")], ""
-        (base / "raw.json").write_bytes(working)
-        scripts = parse_page_scripts(base, content, metadata=meta)
+        if content:
+            outputs[base / "raw.json"] = working
+            scripts = parse_page_scripts(base, content, metadata=meta)
+        else:
+            scripts = [("compScript", base / "scripts" / "compScript.vm", "")]
+        for _, path, text in scripts:
+            outputs[path] = text.replace("\n", os.linesep).encode("utf-8")
     else:
         script_path = base / "source.vm"
-        script_path.write_bytes(working)
+        outputs[script_path] = working
         meta["source_content_hash"] = hashlib.sha256(incoming).hexdigest()
         scripts = [("procedure_script", script_path, content)]
-    (base / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    record_generated_files([base / "meta.json", *_source_output_paths(row, base)])
-    outputs = [base / "meta.json", *(path for _, path, _ in scripts)]
-    if row["source_table"] == PAGE_SOURCE_TYPE:
-        outputs.append(base / "raw.json")
-    record_checkout_versions(outputs, canonical=canonical, retained=retained)
+    outputs[base / "meta.json"] = json.dumps(meta, ensure_ascii=False, indent=2).replace("\n", os.linesep).encode("utf-8")
+    changed = []
+    if in_place:
+        if not procedure_checkout:
+            previous_model = decode_source(local)[0] if local else ""
+            previous_paths = _source_output_paths({"source_table": PAGE_SOURCE_TYPE,
+                                                   "source_content": previous_model}, base)
+            for path in sorted(set(previous_paths).difference(outputs)):
+                outputs[path] = None
+        for path, data in outputs.items():
+            if path == canonical:
+                updated = update_checkout_file(path, data, expected_stamp=stamp)
+            else:
+                updated = update_checkout_file(path, data)
+            if updated and data is not None:
+                changed.append(path)
+    else:
+        for path, data in outputs.items():
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(data)
+            changed.append(path)
+    record_generated_files(changed)
+    record_checkout_versions(changed, canonical=canonical, retained=retained)
     indexed_hash = hashlib.sha256(working).hexdigest() if canonical is not None and row["source_table"] == PROCEDURE_SOURCE_TYPE else ""
     return base, status, scripts, indexed_hash
 
@@ -2682,14 +2722,12 @@ def parse_page_scripts(base: Path, raw: str, *, metadata=None):
         page_type = data.get("pageType")
         metadata["page_type"] = str(page_type) if type(page_type) in {str, int} else ""
     out_dir = base / "scripts"
-    out_dir.mkdir(exist_ok=True)
     scripts = []
     from common.page_projection import extract_page_scripts
     for field in extract_page_scripts(data, missing_product_as_empty=True):
         if not field.effective_value.strip() and field.key != "compScript":
             continue
         script_path = out_dir / _page_script_filename(list(field.display_path), field.key, field.event_type)
-        script_path.write_text(field.effective_value, encoding="utf-8")
         scripts.append((field.key, script_path, field.effective_value))
     return scripts
 

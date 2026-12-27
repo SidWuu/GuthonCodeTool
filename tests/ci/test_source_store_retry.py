@@ -52,17 +52,17 @@ class SourceStoreRetryTests(unittest.TestCase):
             with self.subTest(code=code), self.block_move(code, 10), self.assertRaises(PermissionError) as caught:
                 with source_store.source_transaction(self.conn, self.workspace):
                     source_store.prepare_path(self.page)
-            self.assertEqual(len(self.moves), 5)
+            self.assertEqual(len(self.moves), 7)
             for part in (reason, f"WinError {code}", "关闭占用程序", str(self.page), "backup-0"):
                 self.assertIn(part, str(caught.exception))
             self.assertEqual((self.page / "local").read_bytes(), b"saved")
 
     def test_failed_restore_can_recover_later(self):
-        with self.block_move(32, 5, restoring=True), self.assertRaisesRegex(PermissionError, "恢复源码事务备份"):
+        with self.block_move(32, 7, restoring=True), self.assertRaisesRegex(PermissionError, "恢复源码事务备份"):
             with source_store.source_transaction(self.conn, self.workspace):
                 source_store.prepare_path(self.page)
                 raise RuntimeError("abort")
-        self.assertEqual(len(self.moves), 5)
+        self.assertEqual(len(self.moves), 7)
         source_store.recover(self.conn, self.workspace)
         self.assertEqual((self.page / "local").read_bytes(), b"saved")
 
