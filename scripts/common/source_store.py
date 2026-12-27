@@ -13,7 +13,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 from common.directory_links import is_directory_link
-from common.persistence import atomic_text, file_lock, replace_with_retry, retry_windows_file
+from common.persistence import atomic_text, file_lock, replace_with_retry, retry_windows_file, windows_file_error
 
 _NO_STAMP_CHECK = object()
 _ACTIVE = ContextVar("guthon_source_transaction", default=None)
@@ -156,7 +156,7 @@ def update_checkout_file(path, content, *, expected_stamp=_NO_STAMP_CHECK):
             try:
                 original = path.read_bytes()
             except OSError as error:
-                if getattr(error, "winerror", None) not in (5, 32, 33):
+                if not windows_file_error(error):
                     raise
                 if _matches_locked_projection(active["workspace"], path, content):
                     return False

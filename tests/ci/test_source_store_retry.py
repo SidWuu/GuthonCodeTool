@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from common import source_store
+from common import persistence, source_store
 
 
 class SourceStoreRetryTests(unittest.TestCase):
@@ -65,6 +65,15 @@ class SourceStoreRetryTests(unittest.TestCase):
         self.assertEqual(len(self.moves), 7)
         source_store.recover(self.conn, self.workspace)
         self.assertEqual((self.page / "local").read_bytes(), b"saved")
+
+    def test_crt_access_denial_requires_windows_and_no_native_code(self):
+        denied = PermissionError(13, "Permission denied")
+        with patch("common.persistence.os.name", "posix"):
+            self.assertIsNone(persistence.windows_file_error(denied))
+        with patch("common.persistence.os.name", "nt"):
+            self.assertEqual("Errno 13", persistence.windows_file_error(denied))
+            denied.winerror = 123
+            self.assertIsNone(persistence.windows_file_error(denied))
 
     def test_other_error_is_immediate(self):
         with self.block_move(123, 5), self.assertRaisesRegex(PermissionError, "denied"):
