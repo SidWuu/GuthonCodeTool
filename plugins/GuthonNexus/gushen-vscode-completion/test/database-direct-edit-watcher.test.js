@@ -71,3 +71,44 @@ test('DATABASE watcher refreshes Workcopy source bytes and excludes readonly eve
     input:{files:versions}});
   assert.deepEqual(errors, []);
 });
+
+test('DATABASE waits for independent status reads and resumes after success and failure', async t => {
+  const root = path.join(os.tmpdir(), 'fixture-database');
+  const workspace = {workspaceKey:'projects.db',sourceMode:'database',root,checkoutPath:root,
+    databaseCheckout:true,capabilities:{'workcopy.open':true}};
+  const subscriptions=[], events=[];
+  let release, fail=false;
+  const waiting = new Promise(resolve=>{release=resolve;});
+  const vscode = {
+    EventEmitter:class {event=()=>({dispose(){}});fire(){}dispose(){}},
+    RelativePattern:class {},
+    scm:{createSourceControl:()=>({inputBox:{},createResourceGroup:()=>({}),dispose(){}})},
+    workspace:{textDocuments:[],createFileSystemWatcher(){
+      events.push('attached');
+      return {onDidCreate(){},onDidChange(){},onDidDelete(){},dispose(){events.push('detached');}};
+    }},
+    window:{},
+  };
+  const legacy=registerLegacyProjects({vscode,context:{subscriptions,workspaceState:{get(){}}},
+    getTool:()=>({toolHome:root}),getSelected:async()=>workspace,getWorkspaces:async()=>[workspace],
+    sourceTree:{refresh(){}},getOutput:()=>({appendLine(){}}),refreshProjects:async()=>{},
+    databaseStatusProcessClient:{dispose(){},async request(){
+      events.push('reading');await waiting;events.push('done');return {ok:true,items:[]};
+    }},
+    runTool:async()=>{events.push('sync');if(fail) throw new Error('locked');return false;},
+  });
+  t.after(()=>subscriptions.forEach(item=>item.dispose()));
+  await legacy.sync(workspace,[workspace]);
+  const updating=legacy.update(workspace);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(events,['attached','reading']);
+  assert.match((await legacy.children(workspace))[0].label,/正在更新/);
+  release();
+  await updating;
+  assert.deepEqual(events,['attached','reading','done','sync']);
+  fail=true;
+  await assert.rejects(legacy.update(workspace),/locked/);
+  assert.deepEqual(events.slice(-2),['sync','sync']);
+  await new Promise(resolve=>setTimeout(resolve,300));
+  assert.deepEqual(events.slice(-2),['reading','done']);
+});

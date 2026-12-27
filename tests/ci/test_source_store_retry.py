@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from common import source_store
+from common import persistence, source_store
 
 
 class SourceStoreRetryTests(unittest.TestCase):
@@ -52,19 +52,28 @@ class SourceStoreRetryTests(unittest.TestCase):
             with self.subTest(code=code), self.block_move(code, 10), self.assertRaises(PermissionError) as caught:
                 with source_store.source_transaction(self.conn, self.workspace):
                     source_store.prepare_path(self.page)
-            self.assertEqual(len(self.moves), 5)
+            self.assertEqual(len(self.moves), 7)
             for part in (reason, f"WinError {code}", "关闭占用程序", str(self.page), "backup-0"):
                 self.assertIn(part, str(caught.exception))
             self.assertEqual((self.page / "local").read_bytes(), b"saved")
 
     def test_failed_restore_can_recover_later(self):
-        with self.block_move(32, 5, restoring=True), self.assertRaisesRegex(PermissionError, "恢复源码事务备份"):
+        with self.block_move(32, 7, restoring=True), self.assertRaisesRegex(PermissionError, "恢复源码事务备份"):
             with source_store.source_transaction(self.conn, self.workspace):
                 source_store.prepare_path(self.page)
                 raise RuntimeError("abort")
-        self.assertEqual(len(self.moves), 5)
+        self.assertEqual(len(self.moves), 7)
         source_store.recover(self.conn, self.workspace)
         self.assertEqual((self.page / "local").read_bytes(), b"saved")
+
+    def test_crt_access_denial_requires_windows_and_no_native_code(self):
+        denied = PermissionError(13, "Permission denied")
+        with patch("common.persistence.os.name", "posix"):
+            self.assertIsNone(persistence.windows_file_error(denied))
+        with patch("common.persistence.os.name", "nt"):
+            self.assertEqual("Errno 13", persistence.windows_file_error(denied))
+            denied.winerror = 123
+            self.assertIsNone(persistence.windows_file_error(denied))
 
     def test_other_error_is_immediate(self):
         with self.block_move(123, 5), self.assertRaisesRegex(PermissionError, "denied"):
