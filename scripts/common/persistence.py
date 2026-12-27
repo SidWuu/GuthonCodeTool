@@ -85,14 +85,34 @@ def atomic_bytes(path: Path, data: bytes):
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        for delay in (0.05, 0.1, 0.2, 0.4, None):
-            try:
-                os.replace(name, path)
-                break
-            except PermissionError as error:
-                # Windows can reject replacement while a reader holds the destination open.
-                if delay is None or getattr(error, "winerror", None) not in {5, 32}:
-                    raise
-                time.sleep(delay)
+        replace_with_retry(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def replace_with_retry(source, target, *, operation=None):
+    """Retry only the atomic rename, never the surrounding transaction."""
+    delays = (0.05, 0.1, 0.2, 0.4)
+    for attempt in range(len(delays) + 1):
+        try:
+            os.replace(source, target)
+            return
+        except OSError as error:
+            code = getattr(error, "winerror", None)
+            if code not in (5, 32, 33):
+                raise
+            if attempt == len(delays):
+                if operation:
+                    reason = {
+                        5: "拒绝访问，可能存在文件占用、权限不足或安全软件拦截",
+                        32: "共享冲突，其他进程正在使用文件或目录",
+                        33: "锁定冲突，其他进程锁定了文件的一部分",
+                    }[code]
+                    message = (
+                        f"{operation}失败（WinError {code}，已重试 {attempt} 次）：{reason}。"
+                        "请保存修改并关闭占用程序，检查源目录和目标目录的修改权限后重试。"
+                        f"请勿删除事务备份。路径：{source} → {target}"
+                    )
+                    raise PermissionError(message) from error
+                raise
+            time.sleep(delays[attempt])

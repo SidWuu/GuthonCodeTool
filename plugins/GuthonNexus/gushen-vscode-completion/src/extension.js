@@ -628,10 +628,11 @@ function activate(context) {
     getFolders:()=> (vscode.workspace.workspaceFolders || []).map(item=>item.uri.fsPath),window:vscode.window,
     onChange:()=>{projectCard?.invalidate();void refreshApiWorkspaces();}});
   const scopedWorkspaces=async()=>{const selected=await selection.current();return selected?[selected]:[];};
+  const databaseStatusProcessClient = new ToolProcessClient();
   let legacyProjects;
   const loadLegacyProjects = () => legacyProjects ||= require('./legacy-project').registerLegacyProjects({
     vscode, context, getTool: configuredToolFromSettings, processClient, sourceTree: apiServices.sourceTree,
-    databaseStatusProcessClient: new ToolProcessClient(),
+    databaseStatusProcessClient,
     getWorkspaces: allWorkspaces, getSelected: () => selection.current(), runTool, getOutput: toolOutput,
     openToolDiagnostic,
     databaseBridgeRequest: (home, route, payload) => bridge.request(home, route, payload),
@@ -1050,10 +1051,18 @@ function activate(context) {
       if (!selection) return;
       const runtime = selection.runtime;
       if (!selectEntry) selection.configuration.executionMode = runtime.mode;
+      const runtimeChanged = currentMode !== runtime.mode || Object.entries(selection.configuration)
+        .some(([key, value]) => key !== 'executionMode' && config.get(key, '') !== value);
+      if (runtimeChanged) {
+        if (processClient.hasPendingRequests || databaseStatusProcessClient.hasPendingRequests) {
+          return vscode.window.showInformationMessage('ToolHost 正在处理请求，运行方式未更改。请等待当前任务完成后再切换。');
+        }
+        // Stop only idle hosts before configuration events can start new requests.
+        await Promise.all([processClient.stop(), databaseStatusProcessClient.stop()]);
+      }
       await applyRuntimeSelection(config, selection, folders?.length ? vscode.ConfigurationTarget.Workspace : undefined);
-      await processClient.stop();
       if (toolHome) writeRuntimeDescriptor({ ...runtime, toolHome });
-      if (toolHome && bridge.isRunning()) await bridge.restart({ ...runtime, toolHome });
+      if (runtimeChanged && toolHome && bridge.isRunning()) await bridge.restart({ ...runtime, toolHome });
       refreshToolData();
       apiServices.sourceTree.refresh();
       await refreshApiWorkspaces();

@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 from common.directory_links import is_directory_link
-from common.persistence import atomic_text, file_lock
+from common.persistence import atomic_text, file_lock, replace_with_retry
 
 _ACTIVE = ContextVar("guthon_source_transaction", default=None)
 
@@ -56,7 +56,7 @@ def _restore(workspace, directory, journal):
                 shutil.rmtree(target)
         if has_backup:
             target.parent.mkdir(parents=True, exist_ok=True)
-            backup.replace(target)
+            replace_with_retry(backup, target, operation="恢复源码事务备份")
 
 
 def recover(conn, workspace):
@@ -108,7 +108,7 @@ def prepare_path(path, *, allow_link=False, regular_file=False):
     active["journal"]["paths"].append(entry)
     active["prepared"].add(path)
     if entry["existed"]:
-        path.replace(active["directory"] / name)
+        replace_with_retry(path, active["directory"] / name, operation="备份本地源码")
 
 
 def record_checkout_versions(paths, *, canonical=None, retained=None):
