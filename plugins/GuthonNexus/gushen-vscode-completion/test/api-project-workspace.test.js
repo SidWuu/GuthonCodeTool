@@ -108,4 +108,19 @@ test('development restart stops the main and dedicated API hosts after pending w
   assert.equal(await api.restartToolHosts(), true);
   assert.equal(new Set(stopped).size, 4);
   assert.ok(stopped.includes(processClient));
+
+  const remote = stopped.at(-1);
+  const database = new ToolProcessClient();
+  stopped.length = 0;
+  remote.active = {kind:'write'};
+  assert.equal(await api.restartToolHosts([database]), false);
+  assert.deepEqual(stopped, []);
+  remote.active = null;
+  database.child = {};
+  database.backendVersion = '0.4.25';
+  assert.equal(api.hasDifferentBackend('0.5.0', [database]), true);
+  assert.equal(api.hasDifferentBackend('0.4.25', [database]), false);
+  assert.equal(await api.restartToolHosts([database]), true);
+  assert.equal(new Set(stopped).size, 5);
+  assert.ok(stopped.includes(database));
 });

@@ -215,7 +215,7 @@ function fixture(t, {cancel = false, confirmed = false, readError = false, setup
     configuredToolFromSettings:()=>reconnectFolder ? {mode:'script',toolPath:apiTool,toolEntry:scriptPath,toolHome:oldHome}
       : {mode:'packaged',toolPath:apiTool,toolHome:newHome},
     prepareScriptRuntime: async file => ({ runtime: { mode: 'script', toolPath: apiTool, toolEntry: file } }),
-    verifyExecutable:async file=>{probes.push(file);assert.ok(fs.existsSync(file));if(badExecutable)throw Error('fixture rejected');},
+    verifyExecutable:async file=>{probes.push(file);assert.ok(fs.existsSync(file));if(badExecutable)throw Error('fixture rejected');return '0.5.0';},
     prepareWorkspaceSetup:direct || reconnectFolder ? prepareWorkspaceSetup : async()=>({mode:setupMode,toolHome:newHome,workspaceDirectory}),
     workspaceTeamSource:async(_window,configured,edit)=>{
       teamSourceSelections.push(configured);
@@ -223,8 +223,15 @@ function fixture(t, {cancel = false, confirmed = false, readError = false, setup
     },
     openTeamSyncTerminal:(_window,tool,args)=>terminals.push({tool,args}),
     selection:{clear(){},select:async(key)=>reselected.push(key)},workspaceRegistry:{invalidate(){}},
-    refreshGeneration:0,projectCard:{invalidate(){}},apiServices:{reset:async()=>{},sourceTree:{refresh(){}}},
-    processClient:{stop:async()=>{},request:async(tool,command,args,key,input)=>{
+    refreshGeneration:0,projectCard:{invalidate(){}},apiServices:{reset:async()=>{},sourceTree:{refresh(){}},
+      hasDifferentBackend:version=>version && context.processClient.backendVersion && context.processClient.backendVersion!==version,
+      async restartToolHosts(extra){
+        const clients=[context.processClient,...extra];
+        if(clients.some(client=>client.hasPendingRequests))return false;
+        await Promise.all(clients.map(client=>client.stop()));return true;
+      }},
+    databaseStatusProcessClient:{stop:async()=>logs.push('status-stop')},
+    processClient:{stop:async()=>logs.push('main-stop'),request:async(tool,command,args,key,input)=>{
       requests.push({tool,command,args,key,input});
       if(readError)throw new Error('fixture unreadable');
       if(reconnectFolder && command==='workspaces') {
@@ -262,7 +269,7 @@ function fixture(t, {cancel = false, confirmed = false, readError = false, setup
   const selectModeStart=source.indexOf("vscode.commands.registerCommand('gushenCompletion.selectExecutionMode',");
   const selectModeEnd=source.indexOf("vscode.commands.registerCommand('gushenCompletion.restartDevelopmentToolHost',",selectModeStart);
   const switchMode=vm.runInNewContext(source.slice(selectModeStart,selectModeEnd).trim().replace(/,$/,''),context);
-  return {handler,sync,switchMode,modeChoices,teamSourceSelections,configuredTool:context.module.exports.configuredTool,oldHome,newHome,oldTool,apiTool,values,local,writes,
+  return {clients:[context.processClient,context.databaseStatusProcessClient],handler,sync,switchMode,modeChoices,teamSourceSelections,configuredTool:context.module.exports.configuredTool,oldHome,newHome,oldTool,apiTool,values,local,writes,
     invocations,probes,messages,sibling,fallback,opened,terminals,scriptPath,requests,reselected,logs,editorCommands,
     pickerCalls:()=>pickerCalls,assertOldDescriptor:()=>assert.deepEqual(fs.readFileSync(oldDescriptor),descriptorBefore)};
 }
@@ -443,6 +450,40 @@ test('an unbound demo folder prefers its own executable even if the global mode 
   assert.equal(f.invocations[0].at(-1).toolPath,f.sibling);
   assert.equal(f.local.toolHome,f.newHome);
   f.assertOldDescriptor();
+});
+
+test('reselecting packaged mode keeps in-flight SCM reads and the current host alive', async t => {
+  const f=fixture(t,{direct:true,workspaceDirectory:'var',localExecutable:true,preferredMode:'packaged',confirmed:true});
+  await f.handler('current');
+  f.logs.length=0;
+  f.clients[0].hasPendingRequests=true;
+  await f.switchMode();
+  assert.deepEqual(f.logs,[]);
+  assert.equal(f.local.toolPath,f.sibling);
+  assert.equal(f.probes.at(-1),f.sibling);
+});
+
+test('a verified new backend version at the same path restarts idle hosts', async t => {
+  const f=fixture(t,{direct:true,workspaceDirectory:'var',localExecutable:true,preferredMode:'packaged',confirmed:true});
+  await f.handler('current');
+  f.logs.length=0;
+  f.clients[0].backendVersion='0.4.25';
+  await f.switchMode();
+  assert.deepEqual(f.logs,['main-stop','status-stop']);
+});
+
+test('a mode change waits for both hosts to be idle before changing settings', async t => {
+  const f=fixture(t,{direct:true,workspaceDirectory:'var',localExecutable:true,preferredMode:'script'});
+  for (const client of f.clients) {
+    client.hasPendingRequests=true;
+    await f.switchMode();
+    assert.deepEqual(f.writes,[]);
+    assert.deepEqual(f.logs,[]);
+    client.hasPendingRequests=false;
+  }
+  await f.switchMode();
+  assert.deepEqual(f.logs,['main-stop','status-stop']);
+  assert.equal(f.local.executionMode,'packaged');
 });
 
 test('an attached workspace can replace its broken debug mode without launching Python',async t=>{

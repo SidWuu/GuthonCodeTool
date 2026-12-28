@@ -97,18 +97,35 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, datab
     catalog.onDidChangeTreeData(() => sourceTree.refresh()),
   ];
   const run = (workspace, command, args, input) => client.run(workspace.workspaceKey, command, args, input);
-  const readDatabaseChanges = async workspace => (await run(workspace,'legacy-source',['review-workcopies'])).items;
-    const databaseStatusClient=databaseStatusProcessClient && new ToolJsonClient({getTool,processClient:databaseStatusProcessClient});
-    const readDatabaseStatus=databaseStatusClient && (async workspace=>{
-        const action=workspace.databaseCheckout ? 'review-workcopies' : 'local-changes';
-        return (await databaseStatusClient.run(workspace.workspaceKey,'legacy-source',[action])).items;
-    });
+  const databaseScope = (workspace,home = getTool()?.toolHome) => JSON.stringify([home,workspace.workspaceKey,workspace.root]);
+  const databaseSyncs = new Set();
+  const databaseReads = new Map();
+  async function databaseRead(workspace, action) {
+    const scope = databaseScope(workspace);
+    if (databaseSyncs.has(scope)) throw new Error('当前 DATABASE 项目正在更新源码');
+    const reads = databaseReads.get(scope) || new Set();
+    databaseReads.set(scope, reads);
+    const request = action();
+    reads.add(request);
+    try {
+      return await request;
+    } finally {
+      reads.delete(request);
+      if (!reads.size) databaseReads.delete(scope);
+    }
+  }
+  const readDatabaseChanges = async workspace => (await databaseRead(workspace,
+    () => run(workspace, 'legacy-source', ['review-workcopies']))).items;
+  const databaseStatusClient = databaseStatusProcessClient && new ToolJsonClient({getTool,processClient:databaseStatusProcessClient});
+  const readDatabaseStatus = databaseStatusClient && (async workspace => {
+    const action = workspace.databaseCheckout ? 'review-workcopies' : 'local-changes';
+    return (await databaseRead(workspace,
+      () => databaseStatusClient.run(workspace.workspaceKey, 'legacy-source', [action]))).items;
+  });
   const databaseScm = new DatabaseScm(vscode, async workspace=>workspace.databaseCheckout && readDatabaseStatus
     ? readDatabaseStatus(workspace) : readDatabaseChanges(workspace));
-  const databaseSyncs = new Set();
   let databaseEditor,databaseRegistration,databaseWatch,svnCodeSaved;
   const pageEditors=new Map();
-  const databaseScope = (workspace,home = getTool()?.toolHome) => JSON.stringify([home,workspace.workspaceKey,workspace.root]);
   async function refreshDatabaseScm(key) {
     const scope = databaseScm.scope;
     if (!scope || scope.workspace.workspaceKey !== key || scope.home !== getTool()?.toolHome
@@ -144,6 +161,20 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, datab
     databaseSyncs.add(scope);
     try {
       if (databaseWatch?.scope === scope) await databaseWatch.pause();
+      const reads = databaseReads.get(scope);
+      if (reads) await Promise.allSettled([...reads]);
+      if (databaseScope(workspace) !== scope) throw new Error('数据目录已切换，请重新选择项目');
+      const home = getTool()?.toolHome;
+      const dirty = (vscode.workspace.textDocuments || []).some(({isDirty, uri}) => {
+        if (!isDirty) return false;
+        if (uri.scheme === DATABASE_SCHEME) {
+          return uri.authority === workspace.workspaceKey && new URLSearchParams(uri.query).get('home') === home;
+        }
+        return uri.scheme === 'file' && workspace.sourceRoots?.some(root => within(root.path, uri.fsPath));
+      });
+      if (dirty || pageEditors.get('database')?.hasUnsavedDrafts(workspace.workspaceKey, home)) {
+        throw new Error('请先保存当前项目相关草稿，再更新源码');
+      }
       return await action();
     } finally {
       databaseSyncs.delete(scope);
@@ -209,10 +240,12 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, datab
       },150);
     }
     const watched=workspace.databaseCheckout ? '**/{raw.json,source.vm}' : '**/{raw.json,source.vm,source.css,*.js,*.sql,*.vm}';
-    const watchers=roots.map(root=>{
+    // Subscriptions only collect paths while paused. Disposing them here
+    // would lose edits made by other applications during a long pull.
+    const watchers = roots.map(root=>{
       const watcher=vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(root,watched));
       const changed=(uri,event)=>{
-        if(!within(root,uri.fsPath))return;
+        if(!current() || !within(root,uri.fsPath))return;
         pending.add(path.relative(root,uri.fsPath).split(path.sep).join('/'));
         const filename=path.basename(uri.fsPath);
         const scriptProjection=path.basename(path.dirname(uri.fsPath))==='scripts';
@@ -498,7 +531,8 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, datab
       await pageEditors.get('database')?.sourceChanged(workspace.workspaceKey, [record.sourcePath]);
       if (result.state === 'MERGED') return vscode.window.showInformationMessage('本地合并已完成');
   }
-  const databaseTree=createDatabaseSourceTree({vscode,run,sourceTree,getWorkspaces,getSelected,getTool,
+  const databaseTree=createDatabaseSourceTree({vscode,sourceTree,getWorkspaces,getSelected,getTool,
+    run:(workspace,command,args,input)=>databaseRead(workspace,()=>run(workspace,command,args,input)),
     readStatus:readDatabaseStatus,onStatusChanged:workspace=>{
         if(selected?.workspaceKey===workspace.workspaceKey && selected?.root===workspace.root)sourceTree.refresh();
     },

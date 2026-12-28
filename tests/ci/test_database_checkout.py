@@ -1,9 +1,15 @@
 """Single DATABASE checkout through synchronization, editing, and verified readback."""
 
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import base64
 import hashlib
 import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -14,6 +20,34 @@ from common.database_source_publish import source_identity
 from common.database_sync_receipts import file_stamp, file_version
 from providers.source_helper import SourceHelperMcpServer
 from test_provider_regressions import WorkspaceCase
+
+
+@contextmanager
+def windows_handle(path, share):
+    # Keep a real file handle in another process, independent of the test runner.
+    code = """
+import ctypes, sys
+from ctypes import wintypes as w
+kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+open_file = kernel.CreateFileW
+open_file.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]
+open_file.restype = w.HANDLE
+handle = open_file(sys.argv[1], 0x80000000, int(sys.argv[2]), None, 3, 0, None)
+if handle == w.HANDLE(-1).value:
+    raise ctypes.WinError(ctypes.get_last_error())
+print("ready", flush=True)
+sys.stdin.read(1)
+kernel.CloseHandle(w.HANDLE(handle))
+"""
+    with subprocess.Popen([sys.executable, "-c", code, str(path), str(share)],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        try:
+            if child.stdout.readline().strip() != b"ready":
+                raise RuntimeError("CreateFileW did not acquire the fixture")
+            yield child
+        finally:
+            child.stdin.close()
+            child.wait(timeout=10)
 
 
 class DatabaseCheckoutTest(WorkspaceCase):
@@ -58,6 +92,336 @@ class DatabaseCheckoutTest(WorkspaceCase):
 
     def changes(self):
         return self.tool("legacy-source", key=self.key, args=["review-workcopies"])["items"]
+
+    def page_version(self, version, **fields):
+        model = {"pageId": "PG", "pageType": 1, "title": version, "compScript": "return 1;", **fields}
+        return dict(self.page, source_content=json.dumps(model), version_mac=version)
+
+    def prepare_page(self, **fields):
+        self.sync(pages=[self.page_version("v1", **fields)])
+        return self.workspace["checkoutPath"] / self.identity("page")["sourcePath"]
+
+    def test_checkout_files_unchanged_projection_and_unmanaged_files_survive(self):
+        raw = self.prepare_page(sql="select 1")
+        script = raw.parent / "scripts" / "compScript.vm"
+        obsolete = raw.parent / "scripts" / "sql.sql"
+        other = raw.parent / "scripts" / "mine.js"
+        other.write_bytes(b"unmanaged")
+        self.assertTrue(obsolete.is_file())
+        before = file_stamp(script.stat())
+        folder_id = raw.parent.stat().st_ino
+        self.sync(pages=[self.page_version("v2")])
+        self.assertEqual(folder_id, raw.parent.stat().st_ino)
+        self.assertEqual(before, file_stamp(script.stat()))
+        self.assertEqual(b"unmanaged", other.read_bytes())
+        self.assertFalse(obsolete.exists())
+        self.assertEqual("v2", json.loads(raw.read_bytes())["title"])
+
+    def test_checkout_files_retires_only_verified_scripts_missing_from_local_model(self):
+        raw = self.prepare_page(sql="select 1")
+        script = raw.parent / "scripts" / "sql.sql"
+        note = script.with_name("notes.sql")
+        note.write_text("keep", encoding="utf-8")
+        draft = json.loads(raw.read_bytes())
+        del draft["sql"]
+        raw.write_text(json.dumps(draft), encoding="utf-8")
+        self.sync(pages=[self.page_version("v2")])
+        self.assertFalse(script.exists())
+        self.assertEqual("keep", note.read_text(encoding="utf-8"))
+
+    def test_checkout_files_case_only_projection_change_keeps_output(self):
+        raw = self.prepare_page(tabs=[{"id": "Foo", "sql": "select 1"}])
+        self.sync(pages=[self.page_version("v2", tabs=[{"id": "foo", "sql": "select 2"}])])
+        script = raw.parent / "scripts" / "foo.sql.sql"
+        self.assertEqual("select 2", script.read_text(encoding="utf-8"))
+        self.assertEqual(1, len(list(script.parent.glob("*.sql"))))
+
+    def test_checkout_files_later_save_does_not_get_sync_receipt(self):
+        from common.database_sync_receipts import verify_versions
+        raw = self.prepare_page()
+        draft = self.page_version("later save")["source_content"].encode()
+        update = legacy_source.update_checkout_file
+
+        def save_after_update(path, content, **kwargs):
+            result = update(path, content, **kwargs)
+            if path == raw:
+                raw.write_bytes(draft)
+            return result
+
+        with patch.object(legacy_source, "update_checkout_file", side_effect=save_after_update):
+            self.sync(pages=[self.page_version("v2")])
+        self.assertEqual(draft, raw.read_bytes())
+        proof = {"path": str(raw), "sourceHash": hashlib.sha256(draft).hexdigest()}
+        self.assertEqual([], verify_versions(self.workspace, [proof], {}))
+        self.assertEqual(1, len(self.changes()))
+
+    def test_checkout_files_index_read_denied_rolls_back_instead_of_publishing_empty_index(self):
+        raw = self.prepare_page()
+        before = raw.read_bytes()
+        index = legacy_source._database_index_payload
+
+        def locked_index(*args):
+            denied = PermissionError("busy")
+            denied.winerror = 32
+            with patch.object(Path, "read_bytes", side_effect=denied), patch("common.persistence.time.sleep"):
+                return index(*args)
+
+        with patch.object(legacy_source, "_database_index_payload", side_effect=locked_index):
+            with self.assertRaisesRegex(PermissionError, "读取本地源码"):
+                self.sync(pages=[self.page_version("v2")])
+        self.assertEqual(before, raw.read_bytes())
+        self.assertEqual("v1", database_checkout.read(self.workspace, self.page).version)
+
+    def test_checkout_files_recovery_conflict_does_not_block_independent_rollback(self):
+        from common import source_store
+        raw = self.prepare_page()
+        script = raw.parent / "scripts" / "compScript.vm"
+        before = raw.read_bytes()
+        with self.assertRaisesRegex(ValueError, "新的本地修改"):
+            with source_store.source_transaction(self.conn, self.workspace):
+                source_store.update_checkout_file(raw, b"pending")
+                source_store.update_checkout_file(script, b"generated")
+                script.write_bytes(b"later edit")
+                raise RuntimeError("index failed")
+        self.assertEqual(before, raw.read_bytes())
+        self.assertEqual(b"later edit", script.read_bytes())
+        with self.assertRaisesRegex(ValueError, "尚未恢复"):
+            legacy_source_read.local_changes(self.workspace)
+        script.write_bytes(b"generated")
+        source_store.recover(self.conn, self.workspace)
+        self.assertEqual(b"return 1;", script.read_bytes())
+        self.assertEqual([], self.changes())
+
+    def test_checkout_files_rollback_handles_removed_changed_and_added_projections(self):
+        raw = self.prepare_page(sql="select 1")
+        before = {p: p.read_bytes() for p in raw.parent.rglob("*") if p.is_file()}
+        with patch.object(legacy_source, "_database_index_payload", side_effect=RuntimeError("index failed")):
+            with self.assertRaisesRegex(RuntimeError, "index failed"):
+                self.sync(pages=[self.page_version("v2", compScript="return 2;", pageEvents={"onClickScript": "go()"})])
+        self.assertEqual(before, {p: p.read_bytes() for p in raw.parent.rglob("*") if p.is_file()})
+        self.assertEqual("v1", database_checkout.read(self.workspace, self.page).version)
+        self.assertEqual([], self.changes())
+
+    def test_checkout_files_concurrent_write_while_waiting_is_preserved(self):
+        raw = self.prepare_page()
+        original = os.replace
+
+        def busy(source, dest):
+            if dest == raw:
+                raw.write_bytes(b"new local edit")
+                error = PermissionError("busy")
+                error.winerror = 32
+                raise error
+            return original(source, dest)
+
+        with patch("common.source_store.os.replace", side_effect=busy):
+            with self.assertRaisesRegex(ValueError, "本地源码已变化"):
+                self.sync(pages=[self.page_version("v2")])
+        self.assertEqual(b"new local edit", raw.read_bytes())
+        self.assertEqual("v1", database_checkout.read(self.workspace, self.page).version)
+
+    def test_checkout_files_recovery_resumes_after_interrupted_rollback(self):
+        from common import source_store
+        raw = self.prepare_page()
+        before = raw.read_bytes()
+        with patch.object(source_store, "_restore", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                with source_store.source_transaction(self.conn, self.workspace):
+                    source_store.update_checkout_file(raw, b"pending")
+                    raise RuntimeError("cancel")
+        self.assertEqual(b"pending", raw.read_bytes())
+        source_store.recover(self.conn, self.workspace)
+        self.assertEqual(before, raw.read_bytes())
+        self.assertFalse(list((self.workspace["indexPath"].parent / "source-transactions").iterdir()))
+
+    def test_checkout_files_local_edit_and_changed_remote_metadata(self):
+        raw = self.prepare_page()
+        draft = json.loads(raw.read_bytes())
+        draft["title"] = "unpublished"
+        raw.write_bytes(json.dumps(draft).encode())
+        before = file_stamp(raw.stat())
+        self.sync(pages=[self.page_version("v2", title="v1")])
+        self.assertEqual(before, file_stamp(raw.stat()))
+        self.assertEqual(draft, json.loads(raw.read_bytes()))
+        self.assertEqual(1, len(self.changes()))
+        self.assertEqual("v2", database_checkout.read(self.workspace, self.page).version)
+
+    def test_checkout_files_locked_projection_requires_unchanged_receipt(self):
+        raw = self.prepare_page()
+        script = raw.parent / "scripts" / "compScript.vm"
+        read = Path.read_bytes
+
+        def deny(path):
+            if path == script:
+                error = PermissionError("exclusive")
+                error.winerror = 32
+                raise error
+            return read(path)
+
+        with patch.object(Path, "read_bytes", deny), patch("common.persistence.time.sleep"):
+            self.sync(pages=[self.page_version("v2")])
+            script.write_bytes(b"edited")
+            with self.assertRaisesRegex(PermissionError, "compScript.vm"):
+                self.sync(pages=[self.page_version("v3")])
+        self.assertEqual(b"edited", script.read_bytes())
+        self.assertEqual("v2", database_checkout.read(self.workspace, self.page).version)
+
+    def test_checkout_files_scope_removal_keeps_unregistered_files(self):
+        raw = self.prepare_page()
+        other = raw.parent / "scripts" / "notes.js"
+        other.write_bytes(b"keep")
+        self.sync()
+        self.assertFalse(raw.exists())
+        self.assertEqual(b"keep", other.read_bytes())
+        self.assertEqual([], self.changes())
+
+    def test_checkout_files_scope_removal_preserves_edit_during_projection_cleanup(self):
+        raw = self.prepare_page()
+        script = raw.parent / "scripts" / "compScript.vm"
+        draft = self.page_version("late edit")["source_content"].encode()
+        update = legacy_source.update_checkout_file
+
+        def save_after_projection(path, content, **kwargs):
+            result = update(path, content, **kwargs)
+            if path == script and content is None:
+                raw.write_bytes(draft)
+            return result
+
+        with patch.object(legacy_source, "update_checkout_file", side_effect=save_after_projection):
+            with self.assertRaisesRegex(ValueError, "本地源码已变化"):
+                self.sync()
+        self.assertEqual(draft, raw.read_bytes())
+        self.assertEqual(b"return 1;", script.read_bytes())
+        self.assertEqual("v1", database_checkout.read(self.workspace, self.page).version)
+        self.assertEqual(1, len(self.changes()))
+
+    def test_checkout_files_move_preserves_edit_at_old_path(self):
+        raw = self.prepare_page()
+        draft = self.page_version("late edit")["source_content"].encode()
+        write = legacy_source.write_source
+
+        def save_after_move(*args, **kwargs):
+            result = write(*args, **kwargs)
+            raw.write_bytes(draft)
+            return result
+
+        moved = dict(self.page_version("v2"), source_name="Moved page")
+        with patch.object(legacy_source, "write_source", side_effect=save_after_move):
+            with self.assertRaisesRegex(ValueError, "本地源码已变化"):
+                self.sync(pages=[moved])
+        self.assertEqual(draft, raw.read_bytes())
+        self.assertEqual([raw], list(self.workspace["checkoutPath"].rglob("raw.json")))
+        self.assertEqual("v1", database_checkout.read(self.workspace, self.page).version)
+
+    def test_checkout_files_recovery_keeps_later_edits_and_backup(self):
+        from common import source_store
+        raw = self.prepare_page()
+        old = raw.read_bytes()
+        with self.assertRaisesRegex(ValueError, "新的本地修改"):
+            with source_store.source_transaction(self.conn, self.workspace):
+                source_store.update_checkout_file(raw, b"pending")
+                raw.write_bytes(b"edited")
+                raise RuntimeError("cancel")
+        self.assertEqual(b"edited", raw.read_bytes())
+        backup, = (self.workspace["indexPath"].parent / "source-transactions").glob("*/backup-*")
+        self.assertEqual(old, backup.read_bytes())
+
+    @unittest.skipUnless(os.name == "nt", "requires real Win32 sharing semantics")
+    def test_windows_lock_exclusive_unchanged_script_with_receipt(self):
+        raw = self.prepare_page()
+        script = raw.parent / "scripts" / "compScript.vm"
+        with windows_handle(script, share=0):
+            self.sync(pages=[self.page_version("v2")])
+        self.assertEqual(b"return 1;", script.read_bytes())
+        self.assertEqual("v2", json.loads(raw.read_bytes())["title"])
+
+    @unittest.skipUnless(os.name == "nt", "requires real Win32 sharing semantics")
+    def test_windows_lock_unrelated_handle_denies_directory_move_but_sync_succeeds(self):
+        raw = self.prepare_page()
+        script = raw.parent / "scripts" / "compScript.vm"
+        before = file_stamp(script.stat())
+        with windows_handle(script, share=3):
+            with self.assertRaises(PermissionError) as denied:
+                os.replace(raw.parent, raw.parent.with_name("old-backup"))
+            self.assertIn(denied.exception.winerror, (5, 32))
+            self.sync(pages=[self.page_version("v2")])
+        self.assertEqual(before, file_stamp(script.stat()))
+        self.assertEqual("v2", json.loads(raw.read_bytes())["title"])
+
+    @unittest.skipUnless(os.name == "nt", "requires real Win32 sharing semantics")
+    def test_windows_lock_temporary_raw_releases_after_old_retry_budget(self):
+        raw = self.prepare_page()
+        with windows_handle(raw, share=3) as child:
+            start = time.monotonic()
+            timer = threading.Timer(1.1, child.stdin.close)
+            timer.start()
+            try:
+                self.sync(pages=[self.page_version("v2")])
+            finally:
+                timer.cancel()
+                timer.join()
+            self.assertGreaterEqual(time.monotonic() - start, 1.0)
+        self.assertEqual("v2", json.loads(raw.read_bytes())["title"])
+
+    @unittest.skipUnless(os.name == "nt", "requires real Win32 sharing semantics")
+    def test_windows_lock_persistent_raw_keeps_old_content(self):
+        raw = self.prepare_page()
+        old = raw.read_bytes()
+        with windows_handle(raw, share=3) as child:
+            with self.assertRaisesRegex(PermissionError, "更新本地源码文件失败") as failure:
+                self.sync(pages=[self.page_version("v2")])
+            self.assertIn(str(raw), str(failure.exception))
+            self.assertIn("已重试 6 次", str(failure.exception))
+            self.assertIn(f"PID {child.pid}", str(failure.exception))
+            self.assertEqual(old, raw.read_bytes())
+        self.assertEqual("v1", database_checkout.read(self.workspace, self.page).version)
+        self.sync(pages=[self.page_version("v2")])
+        self.assertEqual("v2", json.loads(raw.read_bytes())["title"])
+
+    @unittest.skipUnless(os.name == "nt", "requires real Win32 sharing semantics")
+    def test_windows_lock_exclusive_read_preserves_draft(self):
+        raw = self.prepare_page()
+        draft = b'{"pageId":"PG","pageType":1,"title":"local"}'
+        raw.write_bytes(draft)
+        with windows_handle(raw, share=0):
+            with self.assertRaisesRegex(PermissionError, "读取本地源码失败"):
+                self.sync(pages=[self.page_version("v2")])
+        self.assertEqual(draft, raw.read_bytes())
+        self.assertEqual(1, len(self.changes()))
+
+    @unittest.skipUnless(os.name == "nt", "requires real Win32 sharing semantics")
+    def test_windows_lock_later_script_rolls_back_raw_and_index(self):
+        raw = self.prepare_page()
+        old = raw.read_bytes()
+        script = raw.parent / "scripts" / "compScript.vm"
+        with windows_handle(script, share=3):
+            with self.assertRaisesRegex(PermissionError, "compScript.vm"):
+                self.sync(pages=[self.page_version("v2", compScript="return 2;")])
+        self.assertEqual(old, raw.read_bytes())
+        self.assertEqual(b"return 1;", script.read_bytes())
+        self.assertEqual("v1", database_checkout.read(self.workspace, self.page).version)
+        self.assertEqual("v1", self.conn.execute("SELECT version_mac FROM gusen_source_record").fetchone()[0])
+
+    def test_checkout_files_discard_rechecks_draft_after_confirmation(self):
+        raw = self.prepare_page()
+        identity = self.identity("page")
+        raw.write_text(self.page_version("draft")["source_content"], encoding="utf-8")
+        self.sync()
+        change, = self.changes()
+        request = {**identity, "sourceHash": change["sourceHash"]}
+        cleanup = legacy_source.remove_source_path
+        later = self.page_version("saved after confirmation")["source_content"].encode()
+
+        def save_before_cleanup(*args, **kwargs):
+            raw.write_bytes(later)
+            return cleanup(*args, **kwargs)
+
+        with patch.object(legacy_source, "remove_source_path", side_effect=save_before_cleanup):
+            with self.assertRaisesRegex(ValueError, "本地源码已变化"):
+                database_workcopy_edit.run(self.workspace, self.config, "excluded-discard", request)
+        self.assertEqual(later, raw.read_bytes())
+        self.assertEqual("v1", database_checkout.read(self.workspace, self.page).version)
+        self.assertTrue(self.changes()[0]["outOfScope"])
 
     def test_excluded_page_review_export_and_transactional_discard(self):
         original = '{"pageId":"PG","pageType":1}'

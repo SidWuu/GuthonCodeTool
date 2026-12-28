@@ -520,7 +520,8 @@ def _excluded_source(workspace, row, target, action, payload):
             latest = conn.execute("SELECT * FROM gusen_source_record WHERE record_id=?", (row["record_id"],)).fetchone()
             if latest != row or target.resolve() != target or not target.is_file():
                 raise ValueError("同步范围或源码已变化，请刷新后重试")
-            current = target.read_bytes()
+            stamp = hub.checkout_stamp(target) if discard else None
+            current = hub.read_checkout_file(target)
             if payload.get("sourceHash") != _digest(current):
                 raise ValueError("本地源码已变化，请重新核对")
             if not discard:
@@ -543,7 +544,7 @@ def _excluded_source(workspace, row, target, action, payload):
             identity = tuple(row[key] for key in ("source_layer", "scope_id", "project_id",
                                                    "source_table", "source_id", "fun_id"))
             hub.prepare_path(database_checkout._path(workspace, row), regular_file=True)
-            hub.remove_source_path(folder, workspace)
+            hub.remove_source_path(folder, workspace, source_table=row["source_table"], expected_stamp=stamp)
             hub._remove_indexed_database_source(conn, identity, None, workspace)
             return {"state": "DISCARDED"}
 

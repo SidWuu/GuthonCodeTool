@@ -296,12 +296,12 @@ async function configuredRuntime(config, mode, options = {}) {
     }
     try {
       options.onSetupOutput?.(`核对调试脚本 · ${scriptPath}`);
-      const { runtime } = await withOperationProgress(vscode, {
+      const { runtime, version } = await withOperationProgress(vscode, {
         title: '准备 GuthonCodeTool 调试环境',
       }, progress => prepareScriptRuntime(scriptPath, {
         storageRoot: options.scriptStorageRoot, pythonPath, onProgress: message => progress.report({ message }),
       }));
-      return { runtime, configuration: { scriptPythonPath: runtime.toolPath, scriptToolPath: runtime.toolEntry } };
+      return { runtime, version, configuration: { scriptPythonPath: runtime.toolPath, scriptToolPath: runtime.toolEntry } };
     } catch (error) {
       const message = `无法准备调试环境：${error.message}`;
       options.onSetupOutput?.(message);
@@ -310,10 +310,11 @@ async function configuredRuntime(config, mode, options = {}) {
     }
   } else {
     let toolPath = resolvePackagedTool(options.packagedPath || config.get('toolPath', ''));
+    let version;
     let selectPackaged = options.selectPackaged || !toolPath;
     if (!selectPackaged && options.probePackaged) {
       try {
-        await verifyExecutable(toolPath);
+        version = await verifyExecutable(toolPath);
       } catch (error) {
         vscode.window.showWarningMessage(`当前发行应用不可用：${error.message}。请重新选择。`);
         selectPackaged = true;
@@ -335,13 +336,13 @@ async function configuredRuntime(config, mode, options = {}) {
       }
       toolPath = candidate;
       try {
-        await verifyExecutable(toolPath);
+        version = await verifyExecutable(toolPath);
       } catch (error) {
         vscode.window.showErrorMessage(`所选发行应用不可用：${error.message}`);
         return undefined;
       }
     }
-    return { runtime: { mode: 'packaged', toolPath }, configuration: { toolPath } };
+    return { runtime: { mode: 'packaged', toolPath }, version, configuration: { toolPath } };
   }
 }
 
@@ -657,10 +658,11 @@ function activate(context) {
     getFolders:()=> (vscode.workspace.workspaceFolders || []).map(item=>item.uri.fsPath),window:vscode.window,
     onChange:()=>{projectCard?.invalidate();void refreshApiWorkspaces();}});
   const scopedWorkspaces=async()=>{const selected=await selection.current();return selected?[selected]:[];};
+  const databaseStatusProcessClient = new ToolProcessClient();
   let legacyProjects;
   const loadLegacyProjects = () => legacyProjects ||= require('./legacy-project').registerLegacyProjects({
     vscode, context, getTool: configuredToolFromSettings, processClient, sourceTree: apiServices.sourceTree,
-    databaseStatusProcessClient: new ToolProcessClient(),
+    databaseStatusProcessClient,
     getWorkspaces: allWorkspaces, getSelected: () => selection.current(), runTool, getOutput: toolOutput,
     openToolDiagnostic,
     databaseBridgeRequest: (home, route, payload) => bridge.request(home, route, payload),
@@ -1130,10 +1132,20 @@ function activate(context) {
       if (!selection) return;
       const runtime = selection.runtime;
       if (!selectEntry) selection.configuration.executionMode = runtime.mode;
+      const extraHosts = [databaseStatusProcessClient];
+      const runtimeChanged = currentMode !== runtime.mode || Object.entries(selection.configuration)
+        .some(([key, value]) => key !== 'executionMode' && config.get(key, '') !== value)
+        || apiServices.hasDifferentBackend(selection.version, extraHosts);
+      if (runtimeChanged && !await apiServices.restartToolHosts(extraHosts)) {
+        return vscode.window.showInformationMessage('ToolHost 正在处理请求，运行方式未更改。请等待当前任务完成后再切换。');
+      }
       await applyRuntimeSelection(config, selection, folders?.length ? vscode.ConfigurationTarget.Workspace : undefined);
-      await processClient.stop();
-      if (toolHome) writeRuntimeDescriptor({ ...runtime, toolHome }, typeof runtimeMetadata === 'function' ? runtimeMetadata() : undefined);
-      if (toolHome && bridge.isRunning()) await bridge.restart({ ...runtime, toolHome });
+      if (toolHome) {
+        const metadata = typeof runtimeMetadata === 'function' ? runtimeMetadata() : {};
+        writeRuntimeDescriptor({ ...runtime, toolHome }, runtimeChanged
+          ? { nexusVersion: metadata.nexusVersion, toolVersion: selection.version } : metadata);
+      }
+      if (runtimeChanged && toolHome && bridge.isRunning()) await bridge.restart({ ...runtime, toolHome });
       refreshToolData();
       apiServices.sourceTree.refresh();
       await refreshApiWorkspaces();

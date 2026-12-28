@@ -540,6 +540,22 @@ class M1DialectAndLintTest(unittest.TestCase):
             self.assertFalse(uninstalled["executed"])
             self.assertFalse(uninstalled["ok"])
 
+    def test_full_lint_rejects_missing_target_before_checking_other_files(self):
+        checkout = Path(self.ws_a["checkoutPath"])
+        checkout.mkdir(parents=True, exist_ok=True)
+        valid = checkout / "valid.vm"
+        valid.write_text("#set($value = 1)\n", encoding="utf-8")
+        (self.space / "missing.vm").write_text("#set($other = 2)\n", encoding="utf-8")
+        result = lint_runner.run_workspace_lint(
+            self.home, workspace_key="alpha", mode="full", targets=[valid, "missing.vm"],
+        )
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["executed"])
+        self.assertEqual(result["status"], "env-error")
+        self.assertEqual(result["exitCode"], 2)
+        self.assertEqual(result["checkedCount"], 0)
+        self.assertIn("missing.vm", result["reason"])
+
     def test_toolhost_lint_returns_structured_json_on_exit_code_1_and_2(self):
         checkout = Path(self.ws_a["checkoutPath"])
         checkout.mkdir(parents=True, exist_ok=True)

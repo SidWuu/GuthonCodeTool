@@ -244,10 +244,13 @@ def _resolve_target_paths(
             resolved.append(candidate)
             continue
         under_scope = scope_dir / candidate
-        if under_scope.exists():
-            resolved.append(under_scope)
+        # Accept a development-root-relative spelling only for this project.
+        # A missing project file must never select a namesake in another project.
+        under_root = space_root / candidate
+        if not under_scope.exists() and under_root.resolve().is_relative_to(scope_dir):
+            resolved.append(under_root)
         else:
-            resolved.append(space_root / candidate)
+            resolved.append(under_scope)
     return resolved
 
 
@@ -561,6 +564,16 @@ def run_workspace_lint(
 
         checked_hint = 0
         if resolved_targets is not None:
+            # Some Guard versions silently skip missing paths and report PASS.
+            # Incremental checks, in contrast, can legitimately include deleted files.
+            for target in resolved_targets:
+                if not target.is_file() and not target.is_dir():
+                    return {
+                        **_not_executed(mode=mode, workspace_key=workspace_key, dialect=dialect_info,
+                                        reason=f"规范检查目标不存在或不可访问：{target}"),
+                        "status": "env-error",
+                        "exitCode": 2,
+                    }
             checked_hint = _count_supported_files(resolved_targets)
             lint_args.extend(str(item) for item in resolved_targets)
         elif workspace is not None:
