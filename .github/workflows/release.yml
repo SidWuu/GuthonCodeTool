@@ -94,13 +94,6 @@ jobs:
     needs: plan
     if: needs.plan.outputs.mode == 'full'
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        tests:
-          - test_database_procedure_links.py
-          - test_database_checkout.py -k checkout_files
-          - test_database_checkout.py -k windows_lock
     permissions:
       contents: read
     steps:
@@ -113,10 +106,23 @@ jobs:
       - name: Install Python dependencies
         run: python -m pip install -r scripts/python-requirements.txt
 
-      - name: Verify Windows DATABASE behavior
+      - name: Verify Windows directory links, checkout files and native locks
+        shell: bash
         env:
           PYTHONPATH: scripts
-        run: python -m unittest discover -s tests/ci -p ${{ matrix.tests }} -v
+        run: |
+          python -m unittest discover -s tests/ci -p test_database_procedure_links.py -v &
+          links=$!
+          python -m unittest discover -s tests/ci -p test_database_checkout.py -k checkout_files -v &
+          files=$!
+          python -m unittest discover -s tests/ci -p test_database_checkout.py -k windows_lock -v &
+          locks=$!
+          # Wait for every group and propagate any failure, including the first one.
+          status=0
+          for pid in "$links" "$files" "$locks"; do
+            wait "$pid" || status=1
+          done
+          exit "$status"
 
   build-app:
     if: needs.plan.outputs.mode == 'full'
