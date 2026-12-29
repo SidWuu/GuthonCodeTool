@@ -1,0 +1,174 @@
+name: CI rehearsal - combined checks
+on:
+  push:
+    branches: [codex/ci-release-parallel]
+permissions:
+  contents: read
+
+jobs:
+  windows-api-baseline:
+    name: ${{ matrix.name }}
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows API baseline
+            tests: test_api_baseline_storage.py
+          - name: Windows DATABASE directory links
+            tests: test_database_procedure_links.py
+          - name: Windows DATABASE checkout files
+            tests: test_database_checkout.py -k checkout_files
+          - name: Windows DATABASE native locks
+            tests: test_database_checkout.py -k windows_lock
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 05d931acb3ac23995de3f4dbe0174aa3a929de4c
+          persist-credentials: false
+      - name: Overlay the separate Windows PR's cross-edit test
+        shell: bash
+        run: |
+          git fetch --no-tags --depth=1 https://github.com/SidWuu/GuthonCodeTool.git 4a26c05eaa89e6b7b64af353965cbe0d0140d32a
+          git show FETCH_HEAD:plugins/GuthonBridge/bridge/database-overwrite.test.js > plugins/GuthonBridge/bridge/database-overwrite.test.js
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Compile Python sources for test subprocesses
+        run: python -m compileall -q scripts
+      - name: Run Windows regressions
+        env:
+          PYTHONPATH: scripts
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -m unittest discover -s tests/ci -p ${{ matrix.tests }} -v
+
+  windows-database-cross-edit:
+    name: Windows DATABASE cross-edit
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 05d931acb3ac23995de3f4dbe0174aa3a929de4c
+          persist-credentials: false
+      - name: Overlay the separate Windows PR's cross-edit test
+        shell: bash
+        run: |
+          git fetch --no-tags --depth=1 https://github.com/SidWuu/GuthonCodeTool.git 4a26c05eaa89e6b7b64af353965cbe0d0140d32a
+          git show FETCH_HEAD:plugins/GuthonBridge/bridge/database-overwrite.test.js > plugins/GuthonBridge/bridge/database-overwrite.test.js
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - name: Install Nexus dependencies
+        working-directory: plugins/GuthonNexus/gushen-vscode-completion
+        run: npm ci --ignore-scripts
+      # The fixture launches Python repeatedly with -B. It can still read local bytecode.
+      - name: Compile Python sources once for the cross-edit fixtures
+        run: python -m compileall -q scripts
+      - name: Verify two developers crossing uploads on forms, services, and procedures
+        run: node --test --test-reporter=spec plugins/GuthonBridge/bridge/database-overwrite.test.js
+      - name: Verify rollback detection and three-way merge
+        env:
+          PYTHONPATH: scripts
+        run: |
+          python -m unittest discover -s tests/ci -p test_database_overwrite.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests/ci -p test_database_source_merge.py -v
+      - name: Verify Nexus upload confirmations and batch handling
+        run: node --test --test-reporter=spec plugins/GuthonNexus/gushen-vscode-completion/test/database-upload-recovery.test.js
+
+  linux:
+    name: Linux / ${{ matrix.suite }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [Python, Nexus, Bridge, Smoke]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 05d931acb3ac23995de3f4dbe0174aa3a929de4c
+          # Only the change check compares HEAD with the PR or merge-group base.
+          fetch-depth: ${{ matrix.suite == 'Smoke' && '0' || '1' }}
+          persist-credentials: false
+      - name: Overlay the separate Windows PR's cross-edit test
+        shell: bash
+        run: |
+          git fetch --no-tags --depth=1 https://github.com/SidWuu/GuthonCodeTool.git 4a26c05eaa89e6b7b64af353965cbe0d0140d32a
+          git show FETCH_HEAD:plugins/GuthonBridge/bridge/database-overwrite.test.js > plugins/GuthonBridge/bridge/database-overwrite.test.js
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - name: Prepare Python and provider dependencies
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          if [[ "$SUITE" == Python ]]; then
+            (sudo apt-get update && sudo apt-get install -y subversion) &
+            svn_install=$!
+          fi
+          python -m venv .venv
+          .venv/bin/python -m pip install -r scripts/python-requirements.txt
+          .venv/bin/python -m compileall -q scripts
+          if [[ "$SUITE" == Python ]]; then
+            wait "$svn_install"
+          fi
+      - name: Check changes, commands, and documentation
+        if: matrix.suite == 'Smoke'
+        env:
+          BASE_SHA: 552ddd5771c0c2ce34d9795dff2e232b532766be
+        run: |
+          git diff --check "$BASE_SHA" HEAD
+          .venv/bin/python scripts/check_ai_code_index.py
+          node scripts/check_nexus_commands.mjs
+          node scripts/check_public_docs.mjs
+      - name: Smoke-check source CLI and zipapp
+        if: matrix.suite == 'Smoke'
+        run: |
+          .venv/bin/python scripts/check_release_smoke.py --entry scripts/guthon_tool.py
+          .venv/bin/python scripts/build_script_tool.py --output "$RUNNER_TEMP/GuthonCodeTool-python.pyz"
+          .venv/bin/python scripts/check_release_smoke.py --entry "$RUNNER_TEMP/GuthonCodeTool-python.pyz"
+          .venv/bin/python scripts/check_toolhost.py .venv/bin/python "$RUNNER_TEMP/GuthonCodeTool-python.pyz"
+      - name: Run Python provider regressions
+        if: matrix.suite == 'Python'
+        env:
+          PYTHONPATH: scripts
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: .venv/bin/python tests/ci/run_parallel.py
+      - name: Install Nexus dependencies for Node integration tests
+        if: matrix.suite == 'Nexus' || matrix.suite == 'Bridge'
+        working-directory: plugins/GuthonNexus/gushen-vscode-completion
+        run: npm ci
+      - name: Run Nexus regressions
+        if: matrix.suite == 'Nexus'
+        working-directory: plugins/GuthonNexus/gushen-vscode-completion
+        run: |
+          npm run build:bridge
+          git diff --exit-code -- bridge data/tool-command-metadata.json
+          node --test --test-concurrency=4 test/*.test.js
+      - name: Run Bridge regressions
+        if: matrix.suite == 'Bridge'
+        working-directory: plugins/GuthonBridge
+        run: npm test
+
+  # Preserve the required check for both pull requests and the merge queue.
+  regression:
+    name: Regression gate
+    needs: linux
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every Linux suite to pass
+        run: test "${{ needs.linux.result }}" = success
