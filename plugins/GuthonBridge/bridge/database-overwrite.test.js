@@ -14,10 +14,7 @@ const python = path.join(root, '.venv', process.platform === 'win32' ? 'Scripts/
 const fixture = path.join(root, 'tests/ci/fixtures/database_publication.py');
 const origin = 'https://platform.test';
 
-async function developer(t, page, live) {
-  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'db-cross-edit-')));
-  const client = new ToolProcessClient();
-  t.after(async () => { await client.stop(); fs.rmSync(home,{force:true,recursive:true}); });
+async function prepareWorkspace(home) {
   const tool = {toolPath:fs.existsSync(python) ? python : process.platform === 'win32' ? 'python' : 'python3', toolHome:home,
     toolEntry:path.join(root,'scripts/guthon_tool.py'), mode:'packaged', env:{PYTHONDONTWRITEBYTECODE:'1'}};
   const run = async (action, input) => {
@@ -26,7 +23,14 @@ async function developer(t, page, live) {
     const {stdout} = await result;
     return JSON.parse(stdout.trim().split('\n').at(-1));
   };
-  const {workspaceKey,checkoutPath}=await run('setup');
+  const {workspaceKey, checkoutPath} = await run('setup');
+  return {tool, run, workspaceKey, checkoutPath};
+}
+
+async function developer(t, page, live, workspace) {
+  const {tool, run, workspaceKey, checkoutPath} = workspace;
+  const client = new ToolProcessClient();
+  t.after(() => client.stop());
   const call = (args,input) => client.request(tool,'legacy-source',args,workspaceKey,input);
   const {items}=await call(['catalog','--type',page ? 'page':'procedure']);
   const {sourceId,sourcePath,recordId}=items.find(x=>x.sourceId===(page || 'FN-ROW'));
@@ -34,7 +38,7 @@ async function developer(t, page, live) {
   const file=path.join(checkoutPath,sourcePath);
   const read=()=>fs.readFileSync(file,'utf8');
   const sync=()=>run('sync-snapshot',{workspaceKey,sourceId,version:live.version,content:live.content});
-  const publication = createDatabasePublication(path.join(home,'journal'),{
+  const publication = createDatabasePublication(path.join(tool.toolHome,'journal'),{
     resolveContext:async()=>({pageOrigin:origin}),
     authorizeTarget:async()=>({workspace:{databaseCheckout:true}}),
     confirmCandidate:async(key,input)=>{assert.equal(key,workspaceKey);return call(['publish-confirm'],input);},
@@ -61,16 +65,32 @@ async function developer(t, page, live) {
   return {file,read,sync,inspect,submit:input=>publication.submit(input),edit:text=>fs.writeFileSync(file,text)};
 }
 
-// Each scenario has its own two homes, ToolHost clients and simulated platform.
+// Prepare six independent homes before starting the three concurrent upload scenarios.
 test.describe('two independent DATABASE developers', {concurrency: 3}, () => {
-  for (const page of [null, 'PG-FORM', 'PG-SERVICE']) {
-    test(`${page || 'procedure'} stale draft and crossed uploads`, {timeout: 90000}, t => crossedUploads(t, page));
+  const scenarios = [null, 'PG-FORM', 'PG-SERVICE'].map(page => ({page}));
+  let suiteDir;
+  test.before(async () => {
+    suiteDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'db-cross-')));
+    // On Windows, simultaneous setup processes can exceed the per-process timeout.
+    for (const scenario of scenarios) {
+      const dir = path.join(suiteDir, scenario.page || 'procedure');
+      scenario.alice = await prepareWorkspace(path.join(dir, 'alice'));
+      scenario.bob = await prepareWorkspace(path.join(dir, 'bob'));
+    }
+  });
+  test.after(() => {
+    if (suiteDir) fs.rmSync(suiteDir, {force: true, recursive: true});
+  });
+
+  for (const scenario of scenarios) {
+    test(`${scenario.page || 'procedure'} stale draft and crossed uploads`, {timeout: 90000}, t => crossedUploads(t, scenario));
   }
 });
 
-async function crossedUploads(t, page) {
+async function crossedUploads(t, {page, alice, bob}) {
   const live={version:'v1',writes:0};
-  const a=await developer(t,page,live),b=await developer(t,page,live);
+  const a = await developer(t, page, live, alice);
+  const b = await developer(t, page, live, bob);
   assert.notEqual(a.file,b.file);
   const source=(first,second)=>page==='PG-SERVICE'
     ? JSON.stringify({...JSON.parse(original),compScript:[first,'unchanged();',second].join('\n')})
