@@ -21,6 +21,38 @@ class Baseline:
     publication_id: str = ""
     procedure_product: bytes | None = None
     materialized_from: tuple[str, str] | None = None
+    history: bytes = b""  # Compressed separately; ordinary reads need only the current revision.
+
+    def snapshots(self):
+        if not self.history:
+            return []
+        try:
+            items = json.loads(zlib.decompress(self.history))
+            if not isinstance(items, list) or not all(
+                isinstance(item, dict) and isinstance(item.get("content"), str)
+                and isinstance(item.get("version"), str) for item in items
+            ):
+                raise ValueError()
+            return items
+        except (zlib.error, ValueError) as error:
+            raise ValueError("DATABASE 基线历史损坏，请保留本地修改并核对备份") from error
+
+    def advance_history(self, incoming, local):
+        if self.content == incoming:
+            return self.history
+        # Keep the draft's original upstream even across several intervening syncs.
+        history = self.snapshots()
+        original = next((item for item in history if item.get("editing")), None)
+        current = {"version": self.version, "content": decode_source(self.content)[0]}
+        for item in history:
+            item.pop("editing", None)
+        if local is not None and local != self.content and local != incoming:
+            (original or current)["editing"] = True
+        history.insert(0, current)
+        kept = history[:3]
+        if original and original.get("editing") and original not in kept:
+            kept.append(original)
+        return zlib.compress(json.dumps(kept, ensure_ascii=False).encode())
 
 
 def procedure_product_hash(product: bytes) -> str:
@@ -44,7 +76,11 @@ def _path(workspace, row):
 def read(workspace, row):
     path = _path(workspace, row)
     try:
-        payload = zlib.decompress(path.read_bytes())
+        # Older clients read the first zlib member and ignore the optional history.
+        stream = zlib.decompressobj()
+        payload = stream.decompress(path.read_bytes())
+        if not stream.eof:
+            raise ValueError("DATABASE 基线不完整，请核对同步记录")
     except FileNotFoundError:
         return None
     header, _, content = payload.partition(b"\n")
@@ -55,7 +91,7 @@ def read(workspace, row):
         raise ValueError("DATABASE 基线正文无效")
     return Baseline(version, content[:size], content[size:source_size] if has_ancestor else None, publication_id,
                     content[source_size:] if product_size is not None else None,
-                    tuple(materialized) if materialized else None)
+                    tuple(materialized) if materialized else None, stream.unused_data)
 
 
 def write(workspace, row, baseline):
@@ -69,7 +105,7 @@ def write(workspace, row, baseline):
         header.extend((len(product) if product is not None else None, baseline.materialized_from))
     payload = json.dumps(header).encode() + b"\n" + content + (baseline.ancestor or b"") + (product or b"")
     prepare_path(path, regular_file=True)
-    atomic_bytes(path, zlib.compress(payload))
+    atomic_bytes(path, zlib.compress(payload) + baseline.history)
     record_checkout_versions([path])
 
 
@@ -169,8 +205,9 @@ def reconcile(workspace, row, previous, local, incoming, publication_id="", revi
         working = merge(row, ancestor, local, incoming)
         if baseline.content == incoming and baseline.version == version:
             publication_id = baseline.publication_id
+    history = baseline.advance_history(incoming, working if working is not None else local) if baseline and previous is not None else b""
     write(workspace, row, Baseline(version, incoming, ancestor if working is None else None, publication_id,
-                                  procedure_product, materialized_from))
+                                  procedure_product, materialized_from, history))
     return local if working is None else working
 
 

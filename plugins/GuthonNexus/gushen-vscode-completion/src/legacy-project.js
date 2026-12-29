@@ -37,6 +37,25 @@ function describeDatabaseConflicts(merge) {
     return [`发现 ${merge.conflictCount} 处三方合并冲突`, ...rows, ...(omitted > 0 ? [`另有 ${omitted} 处，打开差异继续核对`] : [])].join('\n');
 }
 
+function overwriteSummary(check) {
+    const lines = [];
+    if (check.manual) lines.push('当前内容由手动合并产生，请核对冲突位置。');
+    if (check.warning) lines.push(check.warning);
+    if (check.liveRevision) {
+        const {version, author, time} = check.liveRevision;
+        lines.push(`平台当前正文匹配签入记录 ${version} · ${author || '未知账号'} · ${time}`);
+    }
+    if (check.count) {
+        lines.push(`有 ${check.count} 处改动可能退回历史值，涉及版本 ${check.versions.join('、')}`);
+        for (const {path, start, end} of check.locations.slice(0, 8)) {
+            const range = start ? ` · 平台第 ${start}${end > start ? '–' + end : ''} 行` : '';
+            lines.push((path || '正文') + range);
+        }
+        if (check.count > 8) lines.push('其余位置请查看差异。');
+    }
+    return lines.join('\n');
+}
+
 function registerLegacyProjects({ vscode, context, getTool, processClient, databaseStatusProcessClient, sourceTree, getWorkspaces, getSelected, refreshProjects, runTool, getOutput, openToolDiagnostic, onStatus, databaseBridgeRequest, databasePublicationRequest, databasePublicationMode, reviewDatabaseUpload = selectUploadFiles }) {
   const client = new ToolJsonClient({ getTool, processClient });
   const backend = new SvnBackendClient({ getTool, processClient });
@@ -1438,6 +1457,9 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, datab
       const {native: {latestContent, merge, ...native}} = await request('/databaseSourcePreflight', {
           ...input, includeLatest:true, threeWay,
       });
+      if (preview.requiresOverwriteCheck && !native.overwriteChecked) {
+          throw new Error('当前 Bridge 不支持防覆盖检查，请更新 Nexus 并重启本地 Bridge 后重新审阅');
+      }
       return {identity, approval, input, native, latestContent, merge};
   }
 
@@ -1493,14 +1515,16 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, datab
           trace(`Bridge 预检已返回 · 谷神版本 ${JSON.stringify(review.native.version)} · 耗时 ${platformElapsed()}`, sourcePath);
           return {record, preview, ...review, preflightTime:reviewElapsed()};
       };
-      const showReview = ({identity, preview, latestContent, merge}) => {
+      const showReview = ({identity, preview, latestContent, merge, overwriteChoice}) => {
           const merged = merge?.state === 'READY';
           const compare = {
               baseContent:latestContent ?? preview.baseContent,
-              content:merged ? merge.content : preview.content,
+              content:overwriteChoice === 'protect' ? merge.overwrite.protectedContent : merged ? merge.content : preview.content,
               sourceHash:preview.sourceHash,
           };
-          const title = `${identity.documentName} · 谷神最新源码 ↔ ${merged ? '三方合并候选' : workspace.databaseCheckout ? '本地源码' : 'Workcopy'}`;
+          const label = overwriteChoice === 'protect' ? '保留平台改动的候选' : merge?.overwrite ? '待核对覆盖的候选'
+              : merged ? '三方合并候选' : workspace.databaseCheckout ? '本地源码' : 'Workcopy';
+          const title = `${identity.documentName} · 谷神最新源码 ↔ ${label}`;
           return showDatabaseDiff(identity, compare, title, {editable:!merged && (latestContent !== undefined || merge?.state === 'CONFLICT')});
       };
       const pending = ['manual','closed'].includes(mode) && databasePublicationRequest
@@ -1581,6 +1605,11 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, datab
                   recordReviewOutcome(sourcePath, '谷神已包含本地改动，未重新上传。没有匹配的待核验记录，请在源码树同步此节点后核对本地差异');
                   continue;
               }
+              if (review.merge?.overwrite && paths.length !== 1) {
+                  const check = review.merge.overwrite;
+                  recordReviewOutcome(sourcePath, `防覆盖检查未通过，请单独审阅此项 · ${overwriteSummary(check).replaceAll('\n', ' · ')}`);
+                  continue;
+              }
               if (paths.length === 1 || review.latestContent !== undefined || review.merge) await showReview(review);
               if (review.merge?.state === 'CONFLICT') {
                   const detail = describeDatabaseConflicts(review.merge);
@@ -1596,13 +1625,34 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, datab
                       continue;
                   }
                   review = await platformReview(sourcePath, false);
+                  if (workspace.databaseCheckout && !review.merge?.overwrite?.manual) {
+                      throw new Error('手动合并核查未完成，请核对最新平台源码后重新审阅');
+                  }
                   await showReview(review);
               }
               if (review.latestContent !== undefined && review.merge?.state !== 'READY') {
                   const reason = review.merge?.state === 'NO_BASELINE' ? '缺少可核验的共同基线。' : '';
                   throw new Error(`${reason}已打开与谷神最新源码的比较。请保留所需本地改动，合并后同步此节点并重新上传`);
               }
-              const comparison = review.merge?.state === 'READY' ? '已生成三方合并候选' : '与同步镜像一致';
+              const risk = review.merge?.overwrite;
+              if (risk) {
+                  const protect = '保留平台改动并查看合并结果';
+                  const replace = risk.count ? '我已核对，仍要回退这些改动' : '已逐项核对平台差异';
+                  const stop = '返回检查差异';
+                  const summary = overwriteSummary(risk);
+                  const choice = await vscode.window.showWarningMessage(
+                      risk.count ? '这次上传可能覆盖近期改动' : '本次上传需要单独核对差异',
+                      {modal:true, detail:[databaseTargetLabel(review.native), summary, '',
+                       '左侧是谷神当前源码，右侧是待上传内容。尚未保存，取消后保留本地修改。'].join('\n')},
+                      ...(risk.protectedContent !== undefined ? [protect] : []), stop, replace);
+                  if (choice !== replace && !(choice === protect && risk.protectedContent !== undefined)) {
+                      recordReviewOutcome(sourcePath, '已停止上传，请核对差异后重新审阅');
+                      continue;
+                  }
+                  review.overwriteChoice = choice === protect ? 'protect' : 'replace';
+                  if (review.overwriteChoice === 'protect') await showReview(review);
+              }
+              const comparison = risk ? '已单独核对覆盖风险' : review.merge?.state === 'READY' ? '已生成三方合并候选' : '与同步镜像一致';
               const version = review.native.version === '' ? '空版本' : review.native.version;
               log(`预检通过 · 谷神版本 ${version} · ${comparison} · 耗时 ${review.preflightTime}`, sourcePath);
               ready.push(review);
@@ -1622,20 +1672,22 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, datab
       const confirm = mode === 'manual' ? '保存到谷神平台' : '确认模拟上传';
       const edit = '比较并合并';
       const canEdit = paths.length === 1 && !ready[0].merge && (ready[0].record.needsMerge || ready[0].record.needsReview);
-      const details = ready.flatMap(({identity, record, native, merge}) => [
+      const details = ready.flatMap(({identity, record, native, merge, overwriteChoice}) => [
           [identity.documentName, native.origin, native.dataSourceId && `数据源 ${native.dataSourceId}`,
               databaseTargetLabel(native), native.version === '' ? '谷神源码版本为空（首次保存）' : `谷神源码版本 ${native.version}`].filter(Boolean).join(' · '),
           ...(paths.length > 1 ? [identity.sourcePath] : []),
           ...(identity.sourceType === 'procedure' ? ['未签出的函数会先由当前配对账号签出。'] : []),
           ...(native.procedureInheritance === 'preserve' ? ['保留继承标记，保存项目侧脚本。']
               : native.procedureInheritance === 'materialize' ? ['保存为独立的项目实现，该函数后续使用项目正文。'] : []),
-          ...(merge?.state === 'READY' ? [`使用共同基线 ${merge.baseVersion} 生成的三方合并候选。`]
+          ...(overwriteChoice === 'protect' ? ['已选择保留平台改动。请核对右侧合并结果。']
+              : overwriteChoice === 'replace' ? [overwriteSummary(merge.overwrite), '将按右侧已审阅内容保存，覆盖对应平台内容。']
+              : merge?.state === 'READY' ? [`使用共同基线 ${merge.baseVersion} 生成的三方合并候选。`]
               : record.needsMerge ? ['本地源码与当前同步版本有差异。请确认右侧已经合并所需改动。']
                   : record.needsReview ? ['历史基线未知。请确认要上传的改动已与当前谷神源码核对。'] : []),
       ]);
       if (outcomes.size) details.push('', ...[...outcomes].map(([sourcePath, reason]) => `${sourcePath} · ${reason}`));
       const choice = await vscode.window.showWarningMessage(
-          paths.length === 1 ? `将已审阅的${ready[0].merge ? '三方合并候选' : workspace.databaseCheckout ? '本地源码' : '本地工作副本'}保存到 ${workspace.displayName}？`
+          paths.length === 1 ? `将已审阅的${ready[0].overwriteChoice ? '候选源码' : ready[0].merge ? '三方合并候选' : workspace.databaseCheckout ? '本地源码' : '本地工作副本'}保存到 ${workspace.displayName}？`
               : `将 ${ready.length} 项源码保存到 ${workspace.displayName}？`,
           {modal:true, detail:details.join('\n')}, confirm, ...(canEdit ? [edit] : [])
       );
@@ -1647,7 +1699,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, datab
       log(`已确认${mode === 'manual' ? '上传' : '模拟上传'} · ${ready.length} 项`);
 
       const published = [];
-      for (const {identity, approval, input, native, merge} of ready) {
+      for (const {identity, approval, input, native, merge, overwriteChoice} of ready) {
           try {
               await checkScope?.();
               trace('确认后重新核对候选版本', identity.sourcePath);
@@ -1665,6 +1717,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, datab
               const result = await databasePublicationRequest(identity.home, '/databaseProcedurePublish', {
                   ...input, native, confirmationId:randomUUID(),
                   ...(merge?.state === 'READY' ? {mergeReviewId:merge.reviewId} : {}),
+                  ...(overwriteChoice ? {overwriteChoice, manualReview:merge.overwrite.manual} : {}),
               });
               const timing = `保存与核对耗时 ${saveElapsed()}`;
               const evidence = databasePublicationEvidence(result);

@@ -367,6 +367,21 @@ def _excluded_source(workspace, row, target, action, payload):
 
 
 def run(workspace, config, action, payload, *, include_write_artifacts=False, rebind_index_record=False):
+    result = _run(workspace, config, action, payload, include_write_artifacts=include_write_artifacts,
+                  rebind_index_record=rebind_index_record)
+    # Look up signed versions outside both local source locks. Never expose historical
+    # bodies to the caller, and revalidate the same candidate before dispatch.
+    if "_snapshots" in result:
+        from common.database_overwrite import review
+
+        history = result.pop("_snapshots")
+        if result["merge"]["state"] == "READY":
+            review(workspace, config, result, payload["mergeSource"], history, payload.get("manualReview") is True)
+        result["overwriteChecked"] = True
+    return result
+
+
+def _run(workspace, config, action, payload, *, include_write_artifacts, rebind_index_record):
     if not isinstance(payload, dict):
         raise ValueError("需要明确的 DATABASE 源码身份")
     record_id, source_id, source_path = (payload.get(key) for key in ("recordId", "sourceId", "sourcePath"))
@@ -640,24 +655,37 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                       binding, origins, compare_mirror]
             if procedure_inheritance:
                 review.append(procedure_inheritance)
+            if checkout:
+                from common.database_checkout import require
+
+                snapshot = require(workspace, row)
+                review.extend((_digest(snapshot.history), _digest(snapshot.ancestor) if snapshot.ancestor is not None else None))
             review_id = _digest(json.dumps(review, sort_keys=True).encode())
             if action == "publish-confirm" and payload.get("reviewId") != review_id:
                 raise ValueError("编辑基线或候选已变化，请重新审阅")
             merge = {}
+            extra = {}
             if "mergeSource" in payload:
-                if procedure_inheritance:
-                    raise ValueError("继承过程的谷神项目正文已变化，请先同步该过程包后重新审阅")
                 from common.database_source_merge import merge_database_source
 
                 remote = payload["mergeSource"]
                 limit = page_editor.MAX_PAGE_BYTES if is_page else 196608
                 if action != "publish-confirm" or not compare_mirror or not isinstance(remote, str) or len(remote.encode("utf-8")) > limit:
                     raise ValueError("三方合并需要经审阅的 Workcopy 和有效的谷神回读")
-                if not is_page and project_inheritance(remote, None)["status"] != "INACTIVE":
+                if procedure_inheritance and comparable_script(remote) != comparable_script(baseline_text):
+                    raise ValueError("继承过程的谷神项目正文已变化，请先同步该过程包后重新审阅")
+                if not is_page and not procedure_inheritance and project_inheritance(remote, None)["status"] != "INACTIVE":
                     raise ValueError("谷神过程函数的继承关系已变化，请同步后重新审阅")
                 ancestor, base = workcopy_baseline(workspace, row, source_path, source_hash)
+                if checkout:
+                    extra["_snapshots"] = snapshot.snapshots()
+                    if snapshot.ancestor is not None:
+                        extra["_snapshots"].insert(0, {"version": "共同基线", "content": decode_source(snapshot.ancestor)[0]})
                 if ancestor is None:
                     merge = {"state": "NO_BASELINE"}
+                elif procedure_inheritance or checkout and payload.get("manualReview") is True:
+                    merge = {"state": "READY", "content": text, "baseHash": ancestor["sourceHash"],
+                             "baseVersion": ancestor["sourceVersion"]}
                 else:
                     base_text = decode_source(base)[0]
                     if is_page:
@@ -680,6 +708,7 @@ def run(workspace, config, action, payload, *, include_write_artifacts=False, re
                     "baseContent": baseline_text, "content": text, "compareMirror": compare_mirror,
                     **({"emptyBaseVersion": row["version_mac"]} if empty_base else {}),
                     **({"procedureInheritance": procedure_inheritance} if procedure_inheritance else {}),
+                    **({"requiresOverwriteCheck": True} if checkout else {}), **extra,
                     **({"merge": merge} if merge else {}),
                     **({"pageType": page_type} if is_page else {})}
         if is_page:
