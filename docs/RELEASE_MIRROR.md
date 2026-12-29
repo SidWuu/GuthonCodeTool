@@ -12,7 +12,7 @@ GitHub Actions 构建、签名并发布 GitHub Release。发布成功后，`Buil
 
 完整发行中，若 Chrome 扩展和数据库只读验证技能均无变更，手动触发时可在 `reuse_plugins_from` 填写已有稳定版标签。工作流先验证原发行签名及附件摘要，再逐文件核对两个原包和当前源码，完全一致才沿用原包。任一检查失败会停止发布。浏览器扩展保留原版本与构建标识，随 Nexus 分发的本地 Bridge 仍按当前源码构建。
 
-完整发行分别构建 Windows x64 和 macOS ARM64。若 macOS 作业因 GitHub 托管 runner 未分配而取消，在原运行中仅重跑 macOS 作业。首次使用 `macos-15`，应用构建作业重跑时 macOS 使用 `macos-26`。重跑保留原提交及发行说明，并复用该运行中已成功的其他构建。macOS 仍须通过 ARM64 架构及冒烟检查，完整附件齐备并验签后才会发布。
+完整发行分别构建 Windows x64 和 macOS ARM64。Windows 共享目录、检出文件和原生文件锁回归与打包并行执行，全部通过后才能发布。若 macOS 作业因 GitHub 托管 runner 未分配而取消，在原运行中仅重跑 macOS 作业。首次使用 `macos-15`，应用构建作业重跑时 macOS 使用 `macos-26`。重跑保留原提交及发行说明，并复用该运行中已成功的其他构建。macOS 仍须通过 ARM64 架构及冒烟检查，完整附件齐备并验签后才会发布。
 
 ## 按组件更新当前 GitHub 版本
 
