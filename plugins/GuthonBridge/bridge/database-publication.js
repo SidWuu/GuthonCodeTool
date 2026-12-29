@@ -187,20 +187,20 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
         record.state === 'MIRROR_PENDING' ? operationId : undefined);
       return journal.differences(workspaceKey, operationId, includeBefore);
     },
-    async verify(workspaceKey, contextId, operationId, closeUnchanged = false) {
+    async verify(workspaceKey, contextId, operationId, closeUnchanged = false, archiveProof) {
       const journal = journalFor();
       const record = journal.status(workspaceKey, operationId);
       if (record.state !== 'PLATFORM_UNKNOWN') {
         await assertDatabaseWorkspace(workspaceKey, undefined, record.databaseIdentity.workspaceBinding,
           record.state === 'MIRROR_PENDING' ? operationId : undefined);
-        return journal.verify(workspaceKey, operationId, closeUnchanged);
+        return journal.verify(workspaceKey, operationId, closeUnchanged, archiveProof);
       }
       const context = await resolveContext(workspaceKey, contextId, record.databaseIdentity.workspaceBinding, true);
       if (context.pageOrigin !== record.target.origin) {
         throw new Error('核验页签与原发布操作不一致');
       }
       await authorizeTarget(workspaceKey, record.target, record.databaseIdentity.workspaceBinding);
-      return journalFor(context).verify(workspaceKey, operationId, closeUnchanged);
+      return journalFor(context).verify(workspaceKey, operationId, closeUnchanged, archiveProof);
     },
   };
 }
@@ -210,6 +210,9 @@ function publicationStatus(record) {
     target, workcopyState, platformDiffers, pageDifferences} = record;
   return {workspaceKey, operationId, state, reason, originalOperationId, platformVersion, platformCode, workcopyState, platformDiffers,
     ...(record.sourceIdentity?.sourcePath ? {sourcePath:record.sourceIdentity.sourcePath} : {}),
+    ...(record.observedVersion !== undefined ? {baseVersion:record.baseVersion, observedVersion:record.observedVersion,
+      matchesCandidate:record.matchesCandidate} : {}),
+    ...(record.archiveProof ? {archiveProof:record.archiveProof} : {}),
     ...(record.mirrorMessage ? {mirrorMessage:record.mirrorMessage} : {}),
     ...(platformMessage ? {platformMessage} : {}),
     ...(record.reviewedVersion ? {saveBaseVersion:record.expectedVersion} : {}),

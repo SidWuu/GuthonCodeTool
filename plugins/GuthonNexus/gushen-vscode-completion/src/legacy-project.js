@@ -991,6 +991,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, datab
     NOT_WRITTEN:'未保存到谷神', PLATFORM_UNKNOWN:'尚未确认谷神是否保存成功',
     MIRROR_PENDING:'谷神已保存，本地只读源码待更新', VERIFIED:'谷神与本地只读源码均已更新',
     SAVED_WITH_DIFFERENCES:'谷神已保存，本地镜像已更新，保存结果与上传候选不同',
+    CLOSED_UNATTRIBUTED:'已归档未确认记录，未判定本次上传成功或失败',
     CLOSED_UNCHANGED:'上传记录已关闭，谷神源码仍是上传前的版本',
   };
   const mirroredDatabasePublication = result => ['VERIFIED', 'SAVED_WITH_DIFFERENCES'].includes(result?.state);
@@ -1030,6 +1031,18 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, datab
       PAGE_FIRST_SAVE_REJECTED:`谷神拒绝空版本 PAGE 的首次保存${result.platformCode === undefined ? '' : `（返回码 ${result.platformCode}）`}，且回读确认源码未变。请保留本地修改，在谷神原生设计器核对保存权限。若该环境要求先生成版本，请用原生设计器保存当前平台正文，确认版本已生成后同步该节点，再审阅本地差异`,
       PLATFORM_BASE_UNCHANGED:result.state === 'CLOSED_UNCHANGED'
           ? '可从「上传源码」重新审阅' : '已回读谷神，当前版本和正文仍与上传前一致',
+      READ_ACCESS_DENIED:'谷神拒绝回读，请在配对的 Chrome 页签重新登录并核对读取权限',
+      READ_TIMEOUT:'谷神回读超时，请检查网络、Chrome 页签和 Bridge 连接',
+      READ_TARGET_MISMATCH:'回读对象或页签与原记录不符，请核对项目、数据源和平台对象',
+      READ_INVALID_SOURCE:'缺少有效的谷神版本或正文，请在平台核对源码和读取权限',
+      READ_FAILED:'无法回读谷神源码，请确认配对页签已登录且能打开该对象',
+      JOURNAL_FAILED:'无法核对本地上传凭据，请检查磁盘及数据目录权限，保留原记录并联系维护者',
+      RECEIPT_BASE_VERSION:'已有保存回执，但平台仍返回原版本。请核对平台保存历史和同步延迟，勿重复上传',
+      SAME_VERSION_DIFFERENT_CONTENT:'平台版本未变但正文改变，请核对平台版本历史和签出状态，勿重复上传',
+      NO_MATCHING_RECEIPT:'缺少可匹配的保存回执，无法确认当前版本是否由这次上传产生',
+      RECEIPT_VERSION_CHANGED:'当前版本与保存回执不同，请核对平台是否已有后续修改',
+      READBACK_DIFFERS:'谷神已应答，但回读正文与上传候选不同，请核对平台修改历史',
+      BRIDGE_CHECK_REQUIRED:'Bridge 未返回核查原因，请重启 Guthon Bridge 并核对 Nexus 构建标识',
       PAGE_DRAFT_PENDING:'谷神页面设计器里还有未保存的编辑。请先处理设计器中的草稿，再同步并审阅',
       MIRROR_FAILED:result.mirrorMessage || '源库核验与本地更新失败',
       MIRROR_VERSION_MISSING:'源库未查到谷神保存的版本，请检查源码连接、同步延迟及是否已有后续版本',
@@ -1040,8 +1053,12 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, datab
     };
     const pending = result.state === 'MIRROR_PENDING'
       ? '无需重新上传。处理后可重新核验，或从「本地修改 → 继续检查上传结果」恢复'
-      : result.state === 'PLATFORM_UNKNOWN'
-      ? '请在「本地修改 → 继续检查上传结果」选择这次上传' : '';
+      : result.state === 'CLOSED_UNATTRIBUTED' ? '请先同步此节点源码，再核对本地差异。不要直接重传'
+      : result.state === 'PLATFORM_UNKNOWN' && !result.checked
+      ? '请在「本地修改 → 继续检查上传结果」选择这次上传'
+      : result.archiveDeclined ? '已保留原记录，请核对谷神修改历史，勿重复上传' : '';
+    const observation = result.observedVersion !== undefined
+      ? `上传前版本 ${result.baseVersion || '空'}，回读版本 ${result.observedVersion || '空'}，正文与上传候选${result.matchesCandidate ? '一致' : '不同'}` : '';
     const differences = result.pageDifferences;
     const differenceSummary = Number.isSafeInteger(differences?.reviewCount) && Number.isSafeInteger(differences?.formatCount)
       ? `回读需核对 ${differences.reviewCount} 项，平台格式整理 ${differences.formatCount} 项`
@@ -1049,7 +1066,7 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, datab
     const pageRejection = result.target.pageId && ['PLATFORM_SAVE_REJECTED', 'PAGE_FIRST_SAVE_REJECTED'].includes(result.reason)
       ? result.platformMessage ? `谷神提示：${result.platformMessage}` : '请结合本次上传时间和 PAGE 编码查询谷神服务端日志'
       : '';
-    const detail = [result.saveBaseVersion ? `保存前正文一致，采用谷神版本 ${result.saveBaseVersion}` : '', reasons[result.reason], pending,
+    const detail = [result.saveBaseVersion ? `保存前正文一致，采用谷神版本 ${result.saveBaseVersion}` : '', reasons[result.reason], observation, pending,
       pageRejection, differenceSummary,
       result.state === 'SAVED_WITH_DIFFERENCES' && result.workcopyState !== 'ABSENT' && differences?.reviewCount !== 0
         ? workspace?.databaseCheckout ? '请查看上传回读差异，再处理需要保留的改动' : '请在「本地修改」比较实际保存源码和保留的 Workcopy，再处理剩余差异' : '',
@@ -1296,8 +1313,44 @@ function registerLegacyProjects({ vscode, context, getTool, processClient, datab
                   input.contextId = tab.contextId;
               }
               await checkRecoveryScope(workspace, home, item);
-              outcome.result = await request('/databaseProcedureVerify', input);
+              const result = await request('/databaseProcedureVerify', input);
+              if (result.operationId !== operationId || (result.workspaceKey && result.workspaceKey !== workspaceKey)) {
+                  throw new Error('原上传核验返回的项目或操作编号不一致');
+              }
+              outcome.result = result.state === 'PLATFORM_UNKNOWN'
+                  ? {...result, checked:true, reason:result.reason || 'BRIDGE_CHECK_REQUIRED'} : result;
           } catch (error) {
+              outcome.error = error.message;
+          }
+      }
+
+      for (const outcome of results) {
+          const {result, item, input} = outcome;
+          if (result?.state !== 'PLATFORM_UNKNOWN' || !result.archiveProof) continue;
+          try {
+              if (result.workspaceKey !== workspaceKey || !input.contextId || !result.observedVersion
+                  || result.observedVersion === result.baseVersion || !/^[a-f0-9]{64}$/.test(result.archiveProof)
+                  || !Object.keys(item.target).every(key => item.target[key] === result.target[key])) {
+                  throw new Error('归档核查结果与原上传记录不一致');
+              }
+              const archive = '归档这条未确认记录';
+              const choice = await vscode.window.showWarningMessage('谷神版本已变化，无法确认这次上传的结果。是否仅归档本地记录？',
+                  {modal:true, detail:[databasePublicationMessage(result, workspace),
+                    '操作编号：' + item.operationId, '',
+                    '请先核对谷神修改历史。归档会移出待核验列表，保留原记录，不会再次上传、改动本地文件或推进基线。',
+                    '归档后请先同步此节点源码，再核对差异。无法判断时请取消。'].join('\n')}, archive);
+              if (choice !== archive) {
+                  outcome.result = {...result, archiveDeclined:true};
+                  continue;
+              }
+              await checkRecoveryScope(workspace, home, item);
+              const closed = await request('/databaseProcedureVerify', {...input, archiveProof:result.archiveProof});
+              if (closed.operationId !== item.operationId || closed.workspaceKey !== workspaceKey || closed.state !== 'CLOSED_UNATTRIBUTED') {
+                  throw new Error('归档状态未确认，请核对原操作编号');
+              }
+              outcome.result = closed;
+          } catch (error) {
+              outcome.result = undefined;
               outcome.error = error.message;
           }
       }

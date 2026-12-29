@@ -595,7 +595,7 @@ const server = http.createServer(async (req, res) => {
         if (req.url === '/databaseProcedurePublish') assertDatabaseUploadEnabled((await assertDatabaseWorkspace(workspaceKey)).workspace);
         const record = req.url === '/databaseProcedurePublish'
           ? await databasePublication.submit(payload)
-          : await databasePublication.verify(workspaceKey, contextId, operationId, payload.closeUnchanged === true);
+          : await databasePublication.verify(workspaceKey, contextId, operationId, payload.closeUnchanged === true, payload.archiveProof);
         return publicationStatus(record);
       }, workspaceKey);
       return sendJson(res, 200, {ok:true, ...result});

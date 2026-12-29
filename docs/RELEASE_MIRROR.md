@@ -18,7 +18,7 @@ GitHub Actions 构建、签名并发布 GitHub Release。发布成功后，`Buil
 
 - 只有 Bridge、Nexus 或 `skills/guthon-database-query-verify/` 改动时，只重建受影响的组件附件，替换同一个 Release 中的同名附件，不改 `VERSION`、不创建新 tag，不重建 Python、Windows/macOS 应用。
 - 首次发布更名后的数据库只读验证技能时，提高 `VERSION` 并执行完整发行。旧版本继续使用其原有签名附件。
-- Bridge 本地服务由 Nexus 内置，因此服务端改动会同时重打包 Nexus；纯浏览器扩展改动只重打包 Chrome 附件。组件发布同步重建发行清单、完整附件摘要和签名，并在发布前验证保留附件与新附件。
+- 仅修改 Bridge 本地服务时只重打包内置该服务的 Nexus。仅修改浏览器扩展时只重打包 Chrome 附件。两处都有改动时同时更新两个附件。组件发布同步重建发行清单、完整附件摘要和签名，并在发布前验证保留附件与新附件。
 - 签名发行清单从打包的 Nexus 和 Chrome 附件计算构建标识，支持在组件版本相同时识别新构建。首次向仅支持按版本更新的 Nexus 分发该能力时，须提高 Nexus 组件版本。组件安装完成后分别核对实际加载的 Nexus 构建和托管 Chrome 运行回执。
 - 后端、运行配置模板、版本或构建流程等改动仍执行全量构建。文档、Python 测试、组件的 <code>*.test.js</code> 及发布范围判定脚本自身不进入组件附件，仅这些文件变化时不发布；服务目录中的测试变化也不触发 Nexus 重建。当前版本没有已发布 Release 时执行全量构建。
 - Windows ZIP 从 v0.4.21 起随完整发行交付，同版 VSIX 为 Nexus 2.9.21。旧版 Nexus 会在 Windows 和 macOS 上按原 EXE 名称校验发行清单，两端都需先手动安装同版 VSIX。镜像按各标签的附件集合验签。[安装 Nexus](GuthonCodeTool_使用手册.html#1-3-安装-nexus)及[连接已有工作区](GuthonCodeTool_使用手册.html#1-4-设置工作空间)。
