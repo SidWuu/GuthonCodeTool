@@ -227,3 +227,21 @@ for (const legacyMac of [false, true]) test(`release catalog builder reads packa
   assert.match(built.components.bridge.buildId, /^sha256:[a-f0-9]{64}$/);
   assert.deepEqual(built.assets, f.catalog.assets);
 });
+
+test('a new release can retain the tracked Chrome package without proposing a browser update', t => {
+  const browser = require('../../../GuthonBridge/extension/manifest.json');
+  const f = fixture(t, {version:'9.0.0'});
+  const assets = path.join(f.root, 'release');
+  fs.mkdirSync(assets);
+  for (const name of Object.keys(f.catalog.assets)) fs.writeFileSync(path.join(assets, name), f.data[name]);
+  fs.writeFileSync(path.join(assets, ASSETS.bridge), zip({
+    'extension/manifest.json': JSON.stringify(browser),
+    'extension/background.js': 'fixture',
+  }));
+  const script = path.resolve(__dirname, '../../../../scripts/build_release_catalog.mjs');
+  execFileSync(process.execPath, [script, '--release-dir', assets, '--version', f.release.version]);
+  const built = JSON.parse(fs.readFileSync(path.join(assets, CATALOG_ASSET)));
+  assert.equal(built.components.bridge.version, browser.version);
+  const plan = updatePlan(built, {...f.current, chromeVersion:browser.version, chromeBuildId:built.components.bridge.buildId});
+  assert.deepEqual(plan.filter(item=>item.update).map(item=>item.id), ['tool','nexus']);
+});

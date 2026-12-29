@@ -21,6 +21,10 @@ on:
         type: choice
         options: [auto, full]
         default: auto
+      reuse_plugins_from:
+        description: "完整发布时沿用指定稳定版的 Chrome 和数据库验证技能原包，如 v0.4.25。签名或源码不匹配时停止"
+        required: false
+        type: string
       release_notes:
         description: "可公开的中文发行说明；由本机私有文档提供，留空时使用提交说明"
         required: false
@@ -214,8 +218,15 @@ jobs:
         working-directory: plugins/GuthonBridge
         run: npm test
 
+      - name: Verify and reuse unchanged plugin archives
+        if: needs.plan.outputs.mode == 'full' && inputs.reuse_plugins_from
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_TAG: ${{ inputs.reuse_plugins_from }}
+        run: python .github/scripts/reuse_plugins.py "$PREVIOUS_TAG"
+
       - name: Package Bridge browser extension
-        if: needs.plan.outputs.bridge == 'true'
+        if: needs.plan.outputs.bridge == 'true' && (needs.plan.outputs.mode != 'full' || !inputs.reuse_plugins_from)
         working-directory: plugins/GuthonBridge
         run: |
           release_version=$(tr -d '[:space:]' < ../../VERSION)
@@ -223,7 +234,7 @@ jobs:
           zip -r ../../GuthonCodeTool-chrome.zip extension -x "*.DS_Store" "*.test.js"
 
       - name: Package 谷神数据库只读验证
-        if: needs.plan.outputs.skill == 'true'
+        if: needs.plan.outputs.skill == 'true' && (needs.plan.outputs.mode != 'full' || !inputs.reuse_plugins_from)
         working-directory: skills
         run: zip -r ../guthon-database-query-verify.zip guthon-database-query-verify -x "*.DS_Store"
 

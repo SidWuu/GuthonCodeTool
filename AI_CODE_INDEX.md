@@ -234,7 +234,7 @@ Bridge 查上级经 `/querySourceRelations` 和 `scripts/common/source_relation_
 - `scripts/check_release_smoke.py`：用临时 toolHome 检查源码、zipapp 或应用的版本、自检、初始化、doctor 必需资源与 MCP 工具发现（应用可直接传 macOS onedir 目录）；`scripts/check_public_docs.mjs` 校验四份公开 HTML 的脚本、链接、图片、章节目录、页脚内容位置及 QA 数据后再部署 Pages。
 - `GuthonCodeTool.spec`：打包配置。
 - `scripts/sync_guthon_api.mjs`：从单一 `<toolHome>/config/guthon.json` 读取谷神版本，更新 `<toolHome>/var/nexus/api-reference/谷神方言API/` 与插件补全数据。
-- `.github/workflows/release.yml`：按 `[build]` 发布；`.github/scripts/release_plan.py` 按最后发布源码选择全量构建或同版本组件替换，`release_metadata.py` 更新完整附件摘要和发布基线。完整发行汇集独立后端和组件附件。组件更新替换受影响附件及签名元数据。Gitee 由独立任务同步。
+- `.github/workflows/release.yml`：按 `[build]` 发布；`.github/scripts/release_plan.py` 按最后发布源码选择全量构建或同版本组件替换，`release_metadata.py` 更新完整附件摘要和发布基线。完整发行汇集独立后端和组件附件，`.github/scripts/reuse_plugins.py` 可验签并核对沿用的 Chrome 和技能原包。组件更新替换受影响附件及签名元数据。Gitee 由独立任务同步。
 - 发行说明源文件保存在本机忽略的 `<sourceRoot>/docs/private/releases/`（本机私有资料，不随 Git worktree 分发），仅作为提交和发行正文来源；CI 使用提交说明或手动传入的 `release_notes`，不读取私有目录。开发生成的 `*.vsix` 不跟踪，正式包在 Release 分发；Windows 指南配图继续跟踪，额外原始截图仅保存在忽略的私有目录。
 - `.github/workflows/release.yml` 在 GitHub 发行成功后按标签和来源提交触发独立的 `.github/workflows/sync-gitee-release.yml`。常规同步复用 `scripts/sync_release_to_gitee.py` 核对 Gitee 发行说明和附件清单，配额不足时从最老的可清理镜像开始。手动触发 `verify_only` 时单独执行只读 SHA-256 回验。本机可通过系统钥匙串令牌手动补同步。流程见 `docs/RELEASE_MIRROR.md`。
 - `plugins/GuthonNexus/gushen-vscode-completion/scripts/build-data.mjs`：从 API 文档目录生成 `plugins/GuthonNexus/gushen-vscode-completion/data/index.json`。

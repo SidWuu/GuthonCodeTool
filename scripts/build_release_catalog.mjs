@@ -16,7 +16,11 @@ const bridgeArchive = readArchive(path.join(root, ASSETS.bridge));
 const nexus = archiveJson(nexusArchive, 'extension/package.json');
 const tool = archiveJson(nexusArchive, 'extension/tool-version.json');
 const bridge = archiveJson(bridgeArchive, 'extension/manifest.json');
-if (nexus.publisher + '.' + nexus.name !== NEXUS_ID || tool.version !== version || bridge.version !== version) throw new Error('Packaged component identities or versions differ from the release');
+// A verified, unchanged browser archive can retain its own tracked version.
+const browser = require('../plugins/GuthonBridge/extension/manifest.json');
+if (nexus.publisher + '.' + nexus.name !== NEXUS_ID || tool.version !== version
+    || bridge.name !== browser.name || bridge.manifest_version !== browser.manifest_version
+    || (bridge.version !== version && bridge.version !== browser.version)) throw new Error('Packaged component identities or versions differ from the release');
 const assets = {};
 const publishedFiles = { assets: fs.readdirSync(root, { withFileTypes: true }).map(file => ({ name: file.name })) };
 for (const name of releaseAssetNames(publishedFiles)) {
