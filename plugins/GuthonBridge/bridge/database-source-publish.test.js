@@ -508,3 +508,79 @@ test('an unresolved request with the original platform source can only be closed
     assert.equal((await journal.publish({...request, operationId:'c'.repeat(64)})).state, 'PLATFORM_UNKNOWN');
     assert.equal(saves, 2);
 });
+
+test('archiving an unattributed version requires the same observation and preserves the old reservation', async t => {
+  const directory = fixture(t);
+  const {workspaceKey, operationId} = request;
+  let actual = {version:'v1', content:'original'}, writes = 0;
+  const transport = {
+    readPlatform:async target => ({...target, canSave:true, ...actual}),
+    savePlatform:async () => {writes++; throw new Error('response lost');},
+    refreshMirror:async () => assert.fail('no baseline advancement'),
+  };
+  const journal = createDatabasePublishJournal(directory, transport);
+  await journal.publish(request);
+  const check = proof => journal.verify(workspaceKey, operationId, false, proof);
+  actual = {version:'v2', content:'candidate'};
+  const result = await check();
+  assert.equal(result.reason,'NO_MATCHING_RECEIPT');
+  assert.equal(result.matchesCandidate,true);
+  assert.match(result.archiveProof,/^[a-f0-9]{64}$/);
+  for (const change of [{version:'v3'}, {content:'later'}, {funId:'other'}, {version:'v1'},
+      {appliedOperationId:operationId}, {content:null}, {version:''}]) {
+    actual = {version:'v2', content:'candidate', ...change};
+    await assert.rejects(check(result.archiveProof), /归档/);
+    assert.equal(journal.list(workspaceKey,true).length,1);
+  }
+  actual = {version:'v2', content:'later'};
+  const later = await check();
+  assert.equal(later.matchesCandidate,false);
+  await assert.rejects(check('invalid'),/归档/);
+  await assert.rejects(journal.verify(workspaceKey,operationId,true,later.archiveProof),/归档/);
+  const archived = await check(later.archiveProof);
+  assert.equal(archived.state,'CLOSED_UNATTRIBUTED');
+  const restarted = createDatabasePublishJournal(directory, transport);
+  assert.deepEqual(await restarted.verify(workspaceKey,operationId),archived);
+  assert.deepEqual(restarted.list(workspaceKey,true),[]);
+  assert.equal(restarted.list(workspaceKey).length,1);
+  actual = {version:'v1',content:'original'};
+  assert.equal((await restarted.publish({...request,operationId:'c'.repeat(64)})).reason,'VERSION_RESERVED');
+  assert.equal(writes,1);
+});
+
+test('read failures and same-version anomalies explain the blocker without granting archival', async t => {
+  let failure, actual = {version:'v1', content:'original'};
+  const journal = createDatabasePublishJournal(fixture(t), {
+    readPlatform:async target => {
+      if (failure) throw new Error(failure + ' private details');
+      return {...target, canSave:true, ...actual};
+    },
+    savePlatform:async () => {throw new Error('response lost');},
+  });
+  await journal.publish(request);
+  const check = () => journal.verify(request.workspaceKey, request.operationId);
+  for (const [message,reason] of [['HTTP 403','READ_ACCESS_DENIED'],['未及时返回','READ_TIMEOUT'],
+      ['原生只读核对失败','READ_FAILED'],['页签变化','READ_TARGET_MISMATCH'],['缺少正文','READ_INVALID_SOURCE']]) {
+    failure = message;
+    const result = await check();
+    assert.equal(result.reason,reason);
+    assert.equal(result.archiveProof,undefined);
+    assert.doesNotMatch(JSON.stringify(result),/private details/);
+  }
+  failure = undefined;
+  actual.content = 'candidate';
+  assert.equal((await check()).reason,'SAME_VERSION_DIFFERENT_CONTENT');
+  assert.equal((await check()).archiveProof,undefined);
+  for (const receipt of [{acknowledged:true},{version:'v2'}]) {
+    const acknowledged = createDatabasePublishJournal(fixture(t), {
+      readPlatform:async target => ({...target, canSave:true, ...actual}),
+      savePlatform:async () => ({operationId:request.operationId,...receipt}),
+    });
+    actual = {version:'v1',content:'original'};
+    assert.equal((await acknowledged.publish(request)).reason,'RECEIPT_BASE_VERSION');
+    actual = {version:'v3',content:'newer'};
+    const result = await acknowledged.verify(request.workspaceKey, request.operationId);
+    assert.equal(result.reason,receipt.version ? 'RECEIPT_VERSION_CHANGED' : 'READBACK_DIFFERS');
+    assert.equal(result.state,'PLATFORM_UNKNOWN');
+  }
+});

@@ -35,7 +35,7 @@ function fixtureCommand(home, action) {
   return JSON.parse(result.stdout.trim().split('\n').at(-1));
 }
 
-for (const sourceType of ['procedure', 'procedure-empty', 'procedure-preserve', 'procedure-materialize', 'form', 'form-with-alias', 'service', 'form-with-differences',
+for (const sourceType of ['procedure', 'procedure-archive', 'procedure-empty', 'procedure-preserve', 'procedure-materialize', 'form', 'form-with-alias', 'service', 'form-with-differences',
   'form-merge', 'form-merge-later-edit', 'first-form', 'first-dialog']) {
 test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired browser and precise refresh`, {timeout:45000}, async t => {
   const isPage = !sourceType.startsWith('procedure');
@@ -914,6 +914,24 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
   await startBridge(true);
   assert.equal((await verify(operation.operationId)).state, 'PLATFORM_UNKNOWN',
     'matching content alone cannot prove which request wrote it');
+  if (sourceType === 'procedure-archive') {
+    choice = 'verify';
+    simulateConfirm = false;
+    await openChanges();
+    assert.match(messages.at(-1), /缺少可匹配的保存回执.*native-v2.*正文与上传候选一致.*保留原记录/);
+    assert.doesNotMatch(messages.at(-1), /继续检查上传结果/);
+    assert.equal((await list()).operations[0].state, 'PLATFORM_UNKNOWN');
+    simulateConfirm = true;
+    await openChanges();
+    assert.deepEqual(errors, []);
+    assert.match(messages.at(-1), /已归档未确认记录.*同步此节点源码/);
+    assert.equal((await verify(operation.operationId)).state, 'CLOSED_UNATTRIBUTED');
+    assert.deepEqual((await bridge('/databaseProcedureOperations', {workspaceKey:key, pendingOnly:true})).operations, []);
+    assert.equal((await list()).operations.length, 1);
+    assert.equal(writes, 1);
+    assert.equal(fs.readFileSync(workcopy, 'utf8'), frozen);
+    return;
+  }
   letReadProveOperation = true;
   choice = 'verify';
   await setUpload(false);

@@ -144,3 +144,38 @@ test('SCM upload unlocks after cancellation and a rejected confirmation',async t
   await upload();
   assert.deepEqual(f.publishes,records.map(r=>r.sourcePath));
 });
+
+test('checking an unknown upload gives a recovery action or a diagnosis, never a circular prompt',async t=>{
+  const operation={...saved,state:'PLATFORM_UNKNOWN',target:{...saved.target,origin:'https://example.test'}};
+  for (const [reason,expected] of [['READ_TIMEOUT',/回读超时/],['READ_ACCESS_DENIED',/重新登录/],
+      ['SAME_VERSION_DIFFERENT_CONTENT',/版本未变但正文改变/],[undefined,/重启 Guthon Bridge/]]) {
+    const f=fixture(t,{operations:[operation],verifyResult:()=>({...operation,reason}),
+      onConfirm:()=>assert.fail('no archive without valid readback')});
+    await f.run('changes');
+    assert.deepEqual(f.errors,[]);
+    assert.deepEqual(f.checks,[operation.operationId]);
+    assert.match(f.notices.at(-1),expected);
+    assert.doesNotMatch(f.notices.at(-1),/继续检查上传结果/);
+    assert.deepEqual(f.publishes,[]);
+  }
+});
+
+test('archive confirmation rechecks the original file and refuses a switched operation',async t=>{
+  const operation={...saved,state:'PLATFORM_UNKNOWN',target:{...saved.target,origin:'https://example.test'}};
+  const proposed={...operation,reason:'NO_MATCHING_RECEIPT',baseVersion:'v1',observedVersion:'v2',
+    archiveProof:'f'.repeat(64),matchesCandidate:false};
+  for (const switched of [true,false]) {
+    const documents=[];
+    const f=fixture(t,{operations:[operation],documents,
+      verifyResult:()=>switched ? {...proposed,operationId:savedPage.operationId} : proposed,
+      onConfirm:confirm=>{
+        assert.equal(switched,false);
+        documents.push({isDirty:true,uri:{scheme:'file',fsPath:workspace.checkoutPath+'/'+fn.sourcePath}});
+        return confirm;
+      }});
+    await f.run('changes');
+    assert.deepEqual(f.checks,[operation.operationId]);
+    assert.match(f.reports.at(-1),switched ? /操作编号不一致/ : /未保存/);
+    assert.deepEqual(f.publishes,[]);
+  }
+});
