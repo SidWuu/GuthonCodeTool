@@ -94,6 +94,13 @@ jobs:
     needs: plan
     if: needs.plan.outputs.mode == 'full'
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - test_database_procedure_links.py
+          - test_database_checkout.py -k checkout_files
+          - test_database_checkout.py -k windows_lock
     permissions:
       contents: read
     steps:
@@ -106,15 +113,10 @@ jobs:
       - name: Install Python dependencies
         run: python -m pip install -r scripts/python-requirements.txt
 
-      - name: Verify DATABASE shared directory links on Windows
+      - name: Verify Windows DATABASE behavior
         env:
           PYTHONPATH: scripts
-        run: python -m unittest discover -s tests/ci -p test_database_procedure_links.py -v
-
-      - name: Verify DATABASE checkout files and native file locks on Windows
-        env:
-          PYTHONPATH: scripts
-        run: python -m unittest discover -s tests/ci -p test_database_checkout.py -k checkout_files -k windows_lock -v
+        run: python -m unittest discover -s tests/ci -p ${{ matrix.tests }} -v
 
   build-app:
     if: needs.plan.outputs.mode == 'full'
@@ -125,8 +127,8 @@ jobs:
           - os: windows-latest
             artifact: GuthonCodeTool-windows
             asset: GuthonCodeTool-windows-x64.zip
-          - os: macos-26
-            retry_os: macos-15
+          - os: macos-15
+            retry_os: macos-26
             artifact: GuthonCodeTool-macos
             asset: GuthonCodeTool-macos-arm64.zip
     runs-on: ${{ github.run_attempt != '1' && matrix.retry_os || matrix.os }}
