@@ -38,6 +38,38 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -m unittest discover -s tests/ci -p test_database_checkout.py -k checkout_files -k windows_lock -v
 
+  windows-database-cross-edit:
+    name: Windows DATABASE cross-edit
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - name: Install Nexus dependencies
+        working-directory: plugins/GuthonNexus/gushen-vscode-completion
+        run: npm ci --ignore-scripts
+      - name: Verify two developers crossing uploads on forms, services, and procedures
+        run: node --test --test-reporter=spec plugins/GuthonBridge/bridge/database-overwrite.test.js
+      - name: Verify rollback detection and three-way merge
+        env:
+          PYTHONPATH: scripts
+        run: |
+          python -m unittest discover -s tests/ci -p test_database_overwrite.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests/ci -p test_database_source_merge.py -v
+      - name: Verify Nexus upload confirmations and batch handling
+        run: node --test --test-reporter=spec plugins/GuthonNexus/gushen-vscode-completion/test/database-upload-recovery.test.js
+
   regression:
     name: Regression gate
     runs-on: ubuntu-latest

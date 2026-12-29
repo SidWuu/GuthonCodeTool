@@ -306,7 +306,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
   return {
     async publish({ workspaceKey, operationId, target: requested, databaseIdentity, databaseBaseVersion,
                     expectedVersion, expectedContent, content, emptyBaseVersion, reviewedWorkcopyHash,
-                    mergedWorkcopy, reviewedContent, sourceIdentity, procedureInheritance }) {
+                    mergedWorkcopy, reviewedContent, sourceIdentity, procedureInheritance, overwriteReview }) {
       const file = location(workspaceKey, operationId);
       const target = Object.fromEntries([...identityFields(requested), 'sourceId'].map(key => [key, requested?.[key]]));
       const maxBytes = target.pageId ? MAX_PAGE_BYTES : 196608;
@@ -349,7 +349,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
         throw new Error('谷神回读缺少可核对的版本，或正文为空或超过大小限制');
       }
       let reason;
-      if (before.version !== expectedVersion && (!expectedVersion || !before.version)) {
+      if (before.version !== expectedVersion && (overwriteReview || !expectedVersion || !before.version)) {
           reason = 'PLATFORM_VERSION_CHANGED';
       } else if (sourceHash(target, before.content) !== expectedHash) {
           reason = before.version !== expectedVersion ? 'PLATFORM_VERSION_CHANGED' : 'PLATFORM_CONTENT_CHANGED';
@@ -369,6 +369,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
         ...(databaseIdentity ? {databaseIdentity} : {}),
         ...(reviewedWorkcopyHash ? {reviewedWorkcopyHash} : {}),
         ...(mergedWorkcopy ? {mergedWorkcopy:true} : {}),
+        ...(overwriteReview ? {overwriteReview} : {}),
         ...(reviewedContent !== undefined ? {reviewedContent,
           submittedContent:target.pageId ? content : content.replaceAll('\r\n', '\n'), sourceIdentity} : {}),
         ...(target.pageId && reviewedContent !== undefined && !reason ? {hasBeforeContent:true} : {}),

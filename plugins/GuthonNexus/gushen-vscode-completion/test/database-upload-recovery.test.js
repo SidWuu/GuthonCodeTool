@@ -11,9 +11,10 @@ const saved = {workspaceKey:workspace.workspaceKey, operationId:'a'.repeat(64), 
 const savedPage = {...saved, operationId:'b'.repeat(64), target:{sourceId:page.sourceId,pageId:page.sourceId},
   sourcePath:page.sourcePath};
 
-function fixture(t, {records=[fn], operations=[saved], current=workspace, documents=[], mode='manual', verifyResult, onNotice, onConfirm}={}) {
+function fixture(t, {records=[fn], operations=[saved], current=workspace, documents=[], mode='manual', verifyResult, onNotice, onConfirm, inspect, warning, preview={}}={}) {
   const subscriptions=[], checks=[], notices=[], errors=[], reports=[], menus=[], preflights=[], publishes=[];
   const group = {};
+  const submissions=[], comparisons=[], providers=new Map();
   const control = {inputBox:{},createResourceGroup:id=>id==='database-changes'?group:{},dispose(){}};
   const origin = 'https://example.test';
   const legacy = registerLegacyProjects({
@@ -28,6 +29,7 @@ function fixture(t, {records=[fn], operations=[saved], current=workspace, docume
         return {operations};
       }
       if (route === '/databaseProcedurePublish') {
+        submissions.push(input);
         publishes.push(input.sourcePath);
         return {state:'VERIFIED',target:input.native};
       }
@@ -40,23 +42,29 @@ function fixture(t, {records=[fn], operations=[saved], current=workspace, docume
       if (route.startsWith('/pageContext?')) return {contexts:[{contextId:'tab',pageOrigin:origin}]};
       assert.equal(route,'/databaseSourcePreflight');
       preflights.push(input.sourcePath);
+      if (inspect) return {native:{origin,procedureAlias:'pkg',funId:'sample',version:'v1',...inspect(input)}};
       return {native:{origin,procedureAlias:'pkg',funId:'next',version:'v1',
         ...(input.sourceId === fn.sourceId ? {merge:{state:'ALREADY_CURRENT'}} : {})}};
     },
     processClient:{async request(_tool,_command,[action]) {
       if (action==='review-workcopies') return {ok:true,items:records};
-      return {ok:true,pageOrigins:[origin],sourceHash:'hash',reviewId:'r',databaseIdentity:{data_source_id:'D'}};
+      return {ok:true,pageOrigins:[origin],sourceHash:'hash',reviewId:'r',baseContent:'platform',content:'local',databaseIdentity:{data_source_id:'D'},...preview};
     }},
     vscode:{scm:{createSourceControl:()=>control},Uri:{from:value=>value},EventEmitter:class {event=()=>({dispose(){}});fire(){}dispose(){}},
-      workspace:{textDocuments:documents},window:{
+      commands:{async executeCommand(command,left,right) {
+        if(command==='vscode.diff') comparisons.push([left,right].map(uri=>providers.get(uri.scheme).provideTextDocumentContent(uri)));
+      }},
+      workspace:{textDocuments:documents,registerTextDocumentContentProvider(scheme,provider){
+        providers.set(scheme,provider);return {dispose(){}};
+      }},window:{
         showQuickPick:async items=>{menus.push(items);return items[0];},
         showInformationMessage:async message=>{notices.push(message);return onNotice?.();},
-        showWarningMessage:async(_message,_options,confirm)=>onConfirm ? onConfirm(confirm) : confirm,
+        showWarningMessage:warning ?? (async(_message,_options,confirm)=>onConfirm ? onConfirm(confirm) : confirm),
         showErrorMessage:message=>errors.push(message),
       }},
   });
   t.after(()=>subscriptions.forEach(s=>s.dispose()));
-  return {legacy,group,run:action=>legacy.action(workspace,action),checks,notices,errors,reports,menus,preflights,publishes};
+  return {legacy,group,submissions,comparisons,run:action=>legacy.action(workspace,action),checks,notices,errors,reports,menus,preflights,publishes};
 }
 
 test('local modification offers verification for that file only even when upload is disabled',async t=>{
@@ -178,4 +186,47 @@ test('archive confirmation rechecks the original file and refuses a switched ope
     assert.match(f.reports.at(-1),switched ? /操作编号不一致/ : /未保存/);
     assert.deepEqual(f.publishes,[]);
   }
+});
+
+const risky = {state:'READY',reviewId:'checked',content:'rollback',overwrite:{
+  count:1,manual:false,locations:[{path:'',start:3,end:3}],versions:['old'],protectedContent:'both',
+  liveRevision:{version:'second',author:'developer-a',time:'12:00'},
+}};
+
+test('batch skips only the rollback and never includes that item in a normal confirmation',async t=>{
+  const other={...fn,sourceId:'PR-2',sourcePath:'other/sample/source.vm'};
+  const f=fixture(t,{records:[fn,other],operations:[],inspect:input=>input.sourceId===fn.sourceId?{merge:risky}:{}});
+  await f.run('upload');
+  assert.deepEqual(f.publishes,[other.sourcePath]);
+  assert.match(f.reports.at(-1),/防覆盖检查.*单独审阅/);
+});
+
+test('individual overwrite needs a decision, a fresh diff for protection, and final approval',async t=>{
+  for(const decision of ['protect','cancel','replace','stop-final']){
+    const prompts=[];
+    const f=fixture(t,{operations:[],inspect:()=>({merge:risky}),warning:(message,options,...choices)=>{
+      prompts.push({message, options, choices});
+      if(prompts.length===1) return decision==='cancel'?undefined:decision==='replace'?choices.at(-1):choices[0];
+      return decision==='stop-final'?undefined:choices[0];
+    }});
+    await f.run('upload');
+    assert.deepEqual(f.errors,[]);
+    assert.match(prompts[0]?.options.detail ?? f.reports.join(' '),/developer-a.*12:00/s);
+    assert.match(prompts[0].options.detail,/第 3 行/);
+    assert.deepEqual(f.comparisons[0],['platform','rollback']);
+    if(['protect','stop-final'].includes(decision))assert.deepEqual(f.comparisons[1],['platform','both']);
+    if(['protect','replace'].includes(decision)){
+      assert.equal(prompts.length,2);
+      assert.equal(f.submissions.length,1);
+      assert.equal(f.submissions[0].overwriteChoice,decision);
+      assert.equal(f.submissions[0].mergeReviewId,'checked');
+    } else assert.deepEqual(f.submissions,[]);
+  }
+});
+
+test('an outdated local bridge cannot silently bypass a required overwrite review',async t=>{
+  const f=fixture(t,{operations:[],preview:{requiresOverwriteCheck:true},inspect:()=>({})});
+  await f.run('upload');
+  assert.deepEqual(f.submissions,[]);
+  assert.match(f.errors.join(' '),/不支持防覆盖检查/);
 });
