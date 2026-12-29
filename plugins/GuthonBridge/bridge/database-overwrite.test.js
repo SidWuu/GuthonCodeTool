@@ -4,7 +4,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {randomUUID} = require('node:crypto');
-const {spawnSync} = require('node:child_process');
+const {promisify} = require('node:util');
+const execFile = promisify(require('node:child_process').execFile);
 const {createDatabasePublication} = require('./database-publication');
 const {ToolProcessClient} = require('../../GuthonNexus/gushen-vscode-completion/src/tool-process-client');
 
@@ -19,12 +20,13 @@ async function developer(t, page, live) {
   t.after(async () => { await client.stop(); fs.rmSync(home,{force:true,recursive:true}); });
   const tool = {toolPath:fs.existsSync(python) ? python : process.platform === 'win32' ? 'python' : 'python3', toolHome:home,
     toolEntry:path.join(root,'scripts/guthon_tool.py'), mode:'packaged', env:{PYTHONDONTWRITEBYTECODE:'1'}};
-  const run = (action,input) => {
-    const result = spawnSync(tool.toolPath,['-B',fixture,action,home],{encoding:'utf8',timeout:15000,input:JSON.stringify(input)});
-    assert.equal(result.status,0,result.error?.message || result.stderr);
-    return JSON.parse(result.stdout.trim().split('\n').at(-1));
+  const run = async (action, input) => {
+    const result = execFile(tool.toolPath, ['-B', fixture, action, home], {encoding:'utf8', timeout:15000});
+    result.child.stdin.end(JSON.stringify(input));
+    const {stdout} = await result;
+    return JSON.parse(stdout.trim().split('\n').at(-1));
   };
-  const {workspaceKey,checkoutPath}=run('setup');
+  const {workspaceKey,checkoutPath}=await run('setup');
   const call = (args,input) => client.request(tool,'legacy-source',args,workspaceKey,input);
   const {items}=await call(['catalog','--type',page ? 'page':'procedure']);
   const {sourceId,sourcePath,recordId}=items.find(x=>x.sourceId===(page || 'FN-ROW'));
@@ -59,7 +61,14 @@ async function developer(t, page, live) {
   return {file,read,sync,inspect,submit:input=>publication.submit(input),edit:text=>fs.writeFileSync(file,text)};
 }
 
-for (const page of [null,'PG-FORM','PG-SERVICE']) test(`two independent DATABASE developers: ${page || 'procedure'} stale draft and crossed uploads`, {timeout:90000},async t=>{
+// Each scenario has its own two homes, ToolHost clients and simulated platform.
+test.describe('two independent DATABASE developers', {concurrency: 3}, () => {
+  for (const page of [null, 'PG-FORM', 'PG-SERVICE']) {
+    test(`${page || 'procedure'} stale draft and crossed uploads`, {timeout: 90000}, t => crossedUploads(t, page));
+  }
+});
+
+async function crossedUploads(t, page) {
   const live={version:'v1',writes:0};
   const a=await developer(t,page,live),b=await developer(t,page,live);
   assert.notEqual(a.file,b.file);
@@ -70,7 +79,7 @@ for (const page of [null,'PG-FORM','PG-SERVICE']) test(`two independent DATABASE
     : [first,'unchanged();',second].join('\n');
   const original=a.read();
   live.content=source('initial','before');
-  a.sync(); b.sync();
+  await a.sync(); await b.sync();
   a.edit(source('alice','before'));
   b.edit(source('initial','bob'));
   const obsolete=await b.inspect();
@@ -81,7 +90,7 @@ for (const page of [null,'PG-FORM','PG-SERVICE']) test(`two independent DATABASE
   assert.equal(clean.merge.state,'READY');
   assert.equal(clean.merge.overwrite,undefined);
   assert.equal(clean.merge.content,source('alice','bob'));
-  b.sync();
+  await b.sync();
   assert.equal(b.read(),source('alice','bob'));
   b.edit(source('initial','bob')); // stale editor write after a successful sync
   const stale=await b.inspect();
@@ -105,7 +114,7 @@ for (const page of [null,'PG-FORM','PG-SERVICE']) test(`two independent DATABASE
   assert.equal(live.content,source('alice','bob'));
   assert.equal(live.writes,2);
   assert.equal(b.read(),live.content);
-  a.sync();
+  await a.sync();
   a.edit(source('alice','before'));
   const reverse=await a.inspect();
   assert.equal(reverse.merge.overwrite.protectedContent,undefined);
@@ -116,14 +125,14 @@ for (const page of [null,'PG-FORM','PG-SERVICE']) test(`two independent DATABASE
   assert.equal(live.writes,3);
 
   // Two incompatible changes at one location must not silently pick either side.
-  a.sync(); b.sync();
+  await a.sync(); await b.sync();
   a.edit(source('new-a','before'));
   b.edit(source('new-b','before'));
   assert.equal((await a.submit((await a.inspect()).input)).state,'VERIFIED');
   const conflict=await b.inspect();
   assert.equal(conflict.merge.state,'CONFLICT');
   assert.equal((await b.submit(conflict.input)).state,'NOT_WRITTEN');
-  b.sync();
+  await b.sync();
   assert.equal(b.read(),source('new-b','before'));
   assert.equal((await b.inspect()).merge.state,'CONFLICT');
   b.edit(source('new-a + new-b','before'));
@@ -137,7 +146,7 @@ for (const page of [null,'PG-FORM','PG-SERVICE']) test(`two independent DATABASE
   assert.equal(live.writes,5);
 
   // B can also save a normal automatic merge without first syncing A's changes.
-  a.sync(); b.sync();
+  await a.sync(); await b.sync();
   a.edit(source('final-a','before'));
   b.edit(source('new-a + new-b','final-b'));
   assert.equal((await a.submit((await a.inspect()).input)).state,'VERIFIED');
@@ -150,4 +159,4 @@ for (const page of [null,'PG-FORM','PG-SERVICE']) test(`two independent DATABASE
   assert.equal(b.read(),live.content);
   await assert.rejects(b.submit(combined.input),/没有.*变更|变化/);
   assert.equal(live.writes,7);
-});
+}
