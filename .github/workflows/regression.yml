@@ -125,7 +125,7 @@ jobs:
         env:
           PYTHONPATH: scripts
           PYTHONDONTWRITEBYTECODE: "1"
-        run: .venv/bin/python -m unittest discover -s tests/ci -v
+        run: .venv/bin/python tests/ci/run_parallel.py
       - name: Install Nexus dependencies for Node integration tests
         if: matrix.suite == 'Nexus' || matrix.suite == 'Bridge'
         working-directory: plugins/GuthonNexus/gushen-vscode-completion
