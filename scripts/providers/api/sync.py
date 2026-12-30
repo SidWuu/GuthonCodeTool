@@ -141,10 +141,8 @@ def _cleanup_excluded(workspace, store, operation, excluded):
     cleanup = operation['cleanup']
     dirty_lock = store.directory / 'editors.lock'
     with file_lock(store.directory / 'source.lock'):
-        with closing(sqlite3.connect(store.path)) as conn:
+        with closing(sqlite3.connect(store.path)) as conn, conn:
             for path, expected in excluded.items():
-                if expected['hash'] is None:
-                    continue
                 with file_lock(dirty_lock):
                     if path in _dirty_paths(workspace):
                         raise ApiError('API_SCOPE_LOCAL_CHANGES', f'清理前出现未保存草稿，请处理并重新选择：{path}')
@@ -156,6 +154,11 @@ def _cleanup_excluded(workspace, store, operation, excluded):
                         content = conn.execute('SELECT content FROM source WHERE path=?', (path,)).fetchone()[0]
                         if digest(baseline.decode(content)) != expected['baseHash']:
                             raise ApiError('API_SCOPE_STALE', f'清理前源码基线已变化：{path}')
+                    if expected['hash'] is None:
+                        if _has_symlink(store.root, target) or target.exists():
+                            raise ApiError('API_SCOPE_STALE', f'清理前源码路径已变化：{path}')
+                        conn.execute('DELETE FROM source WHERE path=?', (path,))
+                        continue
                     if _has_symlink(store.root, target) or not target.is_file():
                         raise ApiError('API_SCOPE_STALE', f'清理前源码路径已变化：{path}')
                     if _file_identity(target.stat()) != expected['identity']:
@@ -177,6 +180,7 @@ def _cleanup_excluded(workspace, store, operation, excluded):
                     if _file_identity(target.stat()) != expected['identity']:
                         raise ApiError('API_SCOPE_LOCAL_CHANGES', f'备份期间源码已变化，请处理并重新选择：{path}')
                     target.unlink()
+                    conn.execute('DELETE FROM source WHERE path=?', (path,))
                     cleanup['removedCount'] += 1
                     if len(cleanup['removedPaths']) < 100:
                         cleanup['removedPaths'].append(path)

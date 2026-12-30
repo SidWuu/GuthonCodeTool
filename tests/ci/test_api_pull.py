@@ -99,6 +99,37 @@ class ApiFullPullTest(WorkspaceCase):
                 "params": {"name": name, "arguments": {"workspaceKey": self.key, **arguments}},
             })["result"]["structuredContent"]
 
+    def test_scope_cleanup_removes_old_and_new_excluded_baselines(self):
+        from providers.api.direct_edit import changed_files
+
+        self.api("pull")
+        active = self.store.status()[0]["path"]
+        old = active.replace("datasources/D1/", "datasources/D2/")
+        clean = active.replace("datasources/D1/", "datasources/D3/")
+        self.assertNotEqual(old, active)
+        with closing(sqlite3.connect(self.store.path)) as conn, conn:
+            for path in (old, clean):
+                conn.execute("INSERT INTO source SELECT ?,content,metadata,readonly FROM source WHERE path=?",
+                             (path, active))
+        target = self.store.root / clean
+        target.parent.mkdir(parents=True, exist_ok=True)
+        original = self.store.root / active
+        target.write_bytes(original.read_bytes())
+        missing = self.store.root / old
+        self.assertNotIn(str(missing), changed_files(self.workspace))
+        missing.mkdir(parents=True)
+        self.assertIn(str(missing), changed_files(self.workspace))
+        missing.rmdir()
+        scope = {"systemIds": ["S1"], "dataSourceIds": [], "allSystems": False}
+        with patch("providers.api.sync.client_for", return_value=self.platform):
+            result = self.api("scope-apply", {"settings": scope})
+        self.assertEqual(1, result["cleanup"]["removedCount"])
+        self.assertFalse(target.exists())
+        self.assertTrue(original.exists())
+        self.assertFalse({old, clean} & {row["path"] for row in self.store.status()})
+        original.unlink()
+        self.assertIn(str(original), changed_files(self.workspace))
+
     def test_index_catalog_tree_batch_keeps_a_continuation_when_meeting_its_byte_budget(self):
         self.api("pull")
         original = self.api("catalog")["objects"]

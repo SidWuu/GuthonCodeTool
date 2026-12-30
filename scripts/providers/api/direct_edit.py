@@ -96,7 +96,9 @@ def changed_files(workspace) -> dict[str, str]:
             (item["state"], item["sourceHash"] or "missing", item["baseHash"])
         )
         for item in status
-        if item["state"] == "CONFLICT" or item["sourceHash"] != item["baseHash"]
+        if (item["state"] == "CONFLICT" or item["sourceHash"] != item["baseHash"])
+        # Older scope changes removed files but retained their baseline rows.
+        if item["inScope"] or item["state"] != "MISSING" or os.path.lexists(store.root / item["path"])
     }
 
     def raise_scan_error(error):
