@@ -1,4 +1,5 @@
 const path=require('node:path');
+const {createHash}=require('node:crypto');
 const {ReadonlyDiffEditor}=require('../source/readonly-diff-editor');
 
 const SCHEME='guthon-api-review-diff';
@@ -38,6 +39,11 @@ class SourceDiffProvider extends ReadonlyDiffEditor {
       before+=part.before;after+=part.after;
       if(part.nextOffset===null)break;
       offset=part.nextOffset;
+    }
+    if(view==='raw' && expectedSourceHash && expectedBaseHash && (first.view!=='raw' ||
+        createHash('sha256').update(before).digest('hex')!==expectedBaseHash ||
+        createHash('sha256').update(after).digest('hex')!==expectedSourceHash)) {
+      throw new Error('上传差异内容与已读取版本不一致，请重新比较');
     }
     const extension=first.view==='readable'?'.md':(path.posix.extname(sourcePath) || '.txt');
     const purpose=first.view==='readable'?'PAGE 可读差异':'原始源码差异';

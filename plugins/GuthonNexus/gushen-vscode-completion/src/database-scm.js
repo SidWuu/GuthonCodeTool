@@ -22,9 +22,10 @@ function sameSource(left, right) {
 }
 
 class DatabaseScm {
-    constructor(vscode, readChanges) {
+    constructor(vscode, readChanges, onStatus) {
         this.vscode = vscode;
         this.readChanges = readChanges;
+        this.onStatus = onStatus;
         this.stages = new Map();
     }
 
@@ -95,6 +96,7 @@ class DatabaseScm {
         scope.group.resourceStates = rows;
         scope.stagedGroup.resourceStates = stagedRows;
         scope.control.count = records.length;
+        this.onStatus?.(scope.workspace.workspaceKey, {changes: records}, scope.workspace);
     }
 
     selection(args) {

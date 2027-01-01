@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const {registerLegacyProjects} = require('../src/legacy-project');
 
 const workspace = {capabilities:{'workcopy.open':true}, workspaceKey:'projects.db', sourceMode:'database', root:'/fixture/db',
+  sourceUpload:{enabled:true,origin:'https://example.test'},
   displayName:'Fixture', databaseCheckout:true, checkoutPath:'/fixture/db/checkout'};
 const fn = {sourceId:'PR-1', funId:'sample', alias:'pkg', sourceType:'procedure', sourcePath:'pkg/sample/source.vm'};
 const page = {sourceId:'PG-1', sourceType:'page', sourcePath:'page/raw.json'};
@@ -229,4 +230,21 @@ test('an outdated local bridge cannot silently bypass a required overwrite revie
   await f.run('upload');
   assert.deepEqual(f.submissions,[]);
   assert.match(f.errors.join(' '),/不支持防覆盖检查/);
+});
+
+test('a reserved version only points to pending uploads while the owner is pending', () => {
+  const {databasePublicationMessage,databasePublicationEvidence} = require('../src/legacy/database-publication-helpers');
+  const blocked = {...saved,state:'NOT_WRITTEN',reason:'VERSION_RESERVED',originalOperationId:'b'.repeat(64)};
+  for (const originalState of ['PLATFORM_UNKNOWN','MIRROR_PENDING']) {
+    assert.match(databasePublicationMessage({...blocked,originalState},workspace),/继续检查上传结果/);
+  }
+  for (const originalState of ['CLOSED_UNATTRIBUTED','VERIFIED','SAVED_WITH_DIFFERENCES','UNAVAILABLE',undefined]) {
+    const result = {...blocked,originalState};
+    const detail = databasePublicationMessage(result,workspace);
+    assert.doesNotMatch(detail,/继续检查上传结果/);
+    assert.match(detail,/同步.*核对/);
+    if (originalState === 'CLOSED_UNATTRIBUTED') assert.match(detail,/归档.*勿.*重传/);
+    if (originalState === 'UNAVAILABLE') assert.match(detail,/记录缺失.*备份.*勿.*上传/);
+    assert.match(databasePublicationEvidence(result),new RegExp(blocked.originalOperationId));
+  }
 });

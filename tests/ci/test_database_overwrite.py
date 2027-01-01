@@ -66,6 +66,56 @@ class DatabaseOverwriteTest(unittest.TestCase):
         self.assertEqual(1, inherited["count"])
         self.assertNotIn("protectedContent", inherited)
 
+    def test_restored_and_new_lines_at_same_gap_are_detected_without_marking_adjacent_edits(self):
+        old, live = "first\nremoved();\nlast", "first\nlast"
+        for draft in ("first\nremoved();\nadded();\nlast", "first\nadded();\nremoved();\nlast"):
+            with self.subTest(draft=draft):
+                result = self.review(old, live, draft)
+                self.assertIsNotNone(result)
+                self.assertEqual(result["locations"], [{"path": "", "start": 2, "end": 2}])
+                if result.get("protectedContent"):
+                    self.assertNotIn("removed();", result["protectedContent"])
+                    self.assertIn("added();", result["protectedContent"])
+                for kind, key in [(1, "sql"), (0, "compScript")]:
+                    model = {"pageId": "PG-1", "pageType": kind}
+                    check = self.review({**model, key:old}, {**model, key:live}, {**model, key:draft})
+                    self.assertEqual(check["locations"], [{"path": "/" + key, "start": 2, "end": 2}])
+        self.assertIsNone(self.review(old, live, "first\nadded();\nlast"))
+        self.assertIsNone(self.review(old, live, "first\nlast\nremoved();"))
+        self.assertIsNone(self.review("first\n\nlast", live, "first\n\nadded();\nlast"))
+
+    def test_restored_line_inside_replacement_touching_the_same_gap_is_reviewed(self):
+        old = "a\nb\nremoved();\nc\nd"
+        live = "a\nb\nc\nd"
+        for draft in ("a\nb\nremoved();\nadded();\nC\nd", "a\nB\nadded();\nremoved();\nc\nd",
+                      "a\nB\nremoved();\nC\nd", "a\nb\nremoved();\nd", "a\nremoved();\nc\nd"):
+            with self.subTest(draft=draft):
+                result = self.review(old, live, draft)
+                self.assertIsNotNone(result)
+                self.assertGreater(result["count"], 0)
+                if "protectedContent" in result:
+                    self.assertNotIn("removed();", result["protectedContent"])
+                for kind, field in ((1, "sql"), (0, "compScript")):
+                    page = {"pageId": "PG-1", "pageType": kind}
+                    check = self.review({**page, field: old}, {**page, field: live}, {**page, field: draft})
+                    self.assertIn("/" + field, [entry["path"] for entry in check["locations"]])
+        for unrelated in ("a\nB\nadded();\nc\nd", "a\nb\nC\nd", "removed();\nb\nc\nd",
+                          "a\nb\nc\nremoved();", "a\nremoved();\nb\nc\nd"):
+            self.assertIsNone(self.review(old, live, unrelated))
+
+    def test_protection_cannot_restore_another_version_or_keep_part_of_a_detected_rollback(self):
+        older = {"version": "extra", "content": "current\nhistorical\nc", "author": "x", "time": "earlier"}
+        for protected in ("current\nhistorical\nlocal", "old\nkeep\nlocal", "current\nkeep\nlocal"):
+            with self.subTest(protected=protected):
+                with patch.object(guard, "merge_database_source", return_value=(protected, [])):
+                    result = self.review("old\nkeep\nc", "current\nkeep\nc", "old\nkeep\nlocal", signed=[older])
+                self.assertEqual(result["versions"], ["original"])
+                self.assertEqual(result["count"], 1)
+                if protected == "current\nkeep\nlocal":
+                    self.assertEqual(result["protectedContent"], protected)
+                else:
+                    self.assertNotIn("protectedContent", result)
+
     def test_first_checkout_with_signed_versions_only_and_no_false_attribution(self):
         revision = {"version": "42", "author": "tester", "time": "12:00"}
         signed = [{**revision, "content": "current\nb"}, {**revision, "version": "41", "content": "old\nb"}]
@@ -93,6 +143,18 @@ class DatabaseOverwriteTest(unittest.TestCase):
                 self.assertEqual([], versions)
                 self.assertIn("读取权限", warning)
                 self.assertNotIn("private", warning)
+
+    def test_local_only_history_and_incomplete_custom_metadata_never_query_a_database(self):
+        with patch("common.legacy_source.db_connect") as connect:
+            self.assertEqual(guard.signed_versions({"datasourceName": ""}, {}, self.procedure), ([], ""))
+            for config in ({}, {"source_tables": None}, {"source_tables": {"source_tables": {}}},
+                           {"source_tables": {"source_tables": {"procedure": {"source_table_name": None}}}},
+                           {"source_tables": {"source_tables": {"procedure": {"source_table_name": "custom"}}}}):
+                with self.subTest(config=config):
+                    versions, warning = guard.signed_versions(self.workspace, config, self.procedure)
+                    self.assertEqual([], versions)
+                    self.assertIn("仅核对本地历史", warning)
+            connect.assert_not_called()
 
     def test_bounded_history_with_edit_origin_and_legacy_reader(self):
         with tempfile.TemporaryDirectory() as folder:

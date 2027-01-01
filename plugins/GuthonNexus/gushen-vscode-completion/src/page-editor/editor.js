@@ -357,14 +357,17 @@
       const label = el('label', prop.label);
       if(prop.description)label.title=prop.description;
       const input = el('input');
+      input.dataset.propKey = `${collection.pointer}|${field.key}|${prop.name}`;
       const flag = ['isHide', 'isDisabled'].includes(prop.name);
       const boolean = typeof prop.value === 'boolean' || flag;
       input.type = boolean ? 'checkbox' : 'text';
       if (boolean) input.checked = prop.value === true || prop.value === 1;
       else input.value = prop.value === null ? 'null' : String(prop.value);
+      input.dataset.committedValue = boolean ? String(input.checked) : input.value;
       input.disabled = !field.editable || !state.editable || !!compareMode;
       input.addEventListener('change', () => {
         let next = boolean ? input.checked : input.value;
+        input.dataset.committedValue = boolean ? String(input.checked) : input.value;
         if (flag || typeof prop.value === 'number') next = Number(next);
         if (prop.value === null) { try { next = JSON.parse(next); } catch { /* Preserve literal strings. */ } }
         send('property', {collectionPointer: collection.pointer, fieldKey: field.key, name: prop.name, value: next});
@@ -404,11 +407,18 @@
       : state.comparison?.sourceStale ? '本地文件已外部更新，请保留输入并重新核对' : state.comparison?.baseline?.available ? '' : state.comparison?.baseline?.message || '';
     const structural = !update || update.full || update.changes.some(operation => operation.kind !== 'property') || !!query || !!compareMode;
     if (structural) renderTree(model);
+    const activeEl = document.activeElement;
+    const editingUncommitted = Boolean(
+      activeEl && $('properties')?.contains(activeEl)
+      && activeEl.tagName === 'INPUT' && activeEl.type === 'text'
+      && activeEl.dataset?.committedValue !== undefined
+      && activeEl.value !== activeEl.dataset.committedValue
+    );
     if (compareMode === 'external') {
       renderSourceMerge(); $('properties').replaceChildren(el('h2','冲突处理'),el('p','原值、文件值和窗口值分别保留。选择完成后返回草稿核对，再保存到本地。','notice'));
     }
     else if (compareMode) { renderComparison(); $('properties').replaceChildren(el('h2','只读比较'),el('p','退出比较后继续编辑，当前草稿保持不变。','notice')); }
-    else if (structural) { renderFields(model); renderProperties(model); }
+    else if (structural) { renderFields(model); if (!editingUncommitted) renderProperties(model); }
     else {
       for (const operation of update.changes) {
         const collection = model.collections.find(item => item.pointer === operation.collectionPointer);

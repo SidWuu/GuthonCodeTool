@@ -1,5 +1,5 @@
 const {createHash} = require('node:crypto');
-const {createDatabasePublishJournal, sourceHash, procedureProductHash, MAX_PAGE_BYTES} = require('./database-source-publish');
+const {createDatabasePublishJournal, normalizePublicationReceipt, sourceHash, procedureProductHash, MAX_PAGE_BYTES} = require('./database-source-publish');
 
 function createDatabasePublication(directory, { resolveContext, assertDatabaseWorkspace, authorizeTarget, confirmCandidate, browserRequest, refreshMirror, onProgress }) {
   const journalFor = (context, recheckCandidate) => createDatabasePublishJournal(directory, {
@@ -149,9 +149,9 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
           ...(mergeReviewId === undefined ? [] : [mergeReviewId]),
           ...(input.overwriteChoice === undefined ? [] : [input.overwriteChoice])])).digest('hex');
       const journal = journalFor(context, async () => {
-        await resolveContext(workspaceKey, contextId, identity.workspaceBinding);
         await confirmCandidate(workspaceKey, approval);
         await authorizeTarget(workspaceKey, target, identity.workspaceBinding);
+        await resolveContext(workspaceKey, contextId, identity.workspaceBinding);
       });
       // Another window may have saved this object since the review was opened.
       const pending = journal.list(workspaceKey, true).find(item => item.operationId !== operationId
@@ -161,8 +161,8 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
       const recorded = journal.find(workspaceKey, operationId);
       if (recorded && (databaseCheckout || mergeReviewId !== undefined)) return recorded;
       if (pending && !recorded) {
-        return {workspaceKey, target, operationId, state:'NOT_WRITTEN', reason:'VERSION_RESERVED',
-          originalOperationId:pending.operationId};
+        return normalizePublicationReceipt({workspaceKey, target, operationId, state:'NOT_WRITTEN', reason:'VERSION_RESERVED',
+          originalOperationId:pending.operationId, originalState:pending.state}, { dispatched: false, accepted: false });
       }
       let {baseContent, content} = candidate;
       let overwriteReview;
@@ -240,19 +240,25 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
 }
 
 function publicationStatus(record) {
+  const normalized = record?.sourceMode === 'database' && Array.isArray(record?.recoveryActions)
+    ? record
+    : normalizePublicationReceipt(record);
   const {workspaceKey, operationId, state, reason, originalOperationId, platformVersion, platformCode, platformMessage,
-    target, workcopyState, platformDiffers, pageDifferences} = record;
+    target, workcopyState, platformDiffers, pageDifferences,
+    sourceMode, localWrite, receiptStatus, dispatchStatus, platformResult, readbackStatus, recoveryActions} = normalized;
   return {workspaceKey, operationId, state, reason, originalOperationId, platformVersion, platformCode, workcopyState, platformDiffers,
-    ...(record.sourceIdentity?.sourcePath ? {sourcePath:record.sourceIdentity.sourcePath} : {}),
-    ...(record.observedVersion !== undefined ? {baseVersion:record.baseVersion, observedVersion:record.observedVersion,
-      matchesCandidate:record.matchesCandidate} : {}),
-    ...(record.archiveProof ? {archiveProof:record.archiveProof} : {}),
-    ...(record.mirrorMessage ? {mirrorMessage:record.mirrorMessage} : {}),
+    ...(normalized.originalState ? {originalState:normalized.originalState} : {}),
+    sourceMode, localWrite, receiptStatus, dispatchStatus, platformResult, readbackStatus, recoveryActions,
+    ...(normalized.sourceIdentity?.sourcePath ? {sourcePath:normalized.sourceIdentity.sourcePath} : {}),
+    ...(normalized.mirrorMessage ? {mirrorMessage:normalized.mirrorMessage} : {}),
+    ...(normalized.observedVersion !== undefined ? {baseVersion:normalized.baseVersion, observedVersion:normalized.observedVersion,
+      matchesCandidate:normalized.matchesCandidate} : {}),
+    ...(normalized.archiveProof ? {archiveProof:normalized.archiveProof} : {}),
     ...(platformMessage ? {platformMessage} : {}),
-    ...(record.reviewedVersion ? {saveBaseVersion:record.expectedVersion} : {}),
+    ...(normalized.reviewedVersion ? {saveBaseVersion:normalized.expectedVersion} : {}),
     ...(pageDifferences ? {pageDifferences} : {}),
-    ...((state === 'MIRROR_PENDING' || state === 'SAVED_WITH_DIFFERENCES' || state === 'VERIFIED' && record.hasBeforeContent)
-        && typeof record.submittedContent === 'string' ? {canCompareReadback:true} : {}),
+    ...((state === 'MIRROR_PENDING' || state === 'SAVED_WITH_DIFFERENCES' || state === 'VERIFIED' && normalized.hasBeforeContent)
+        && typeof normalized.submittedContent === 'string' ? {canCompareReadback:true} : {}),
     target: {sourceId:target.sourceId, origin:target.origin, systemId:target.systemId, dataSourceId:target.dataSourceId,
       procedureId:target.procedureId, procedureAlias:target.procedureAlias, funId:target.funId,
       pageId:target.pageId, pageAlias:target.pageAlias, pageType:target.pageType}};

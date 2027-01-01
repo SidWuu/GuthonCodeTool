@@ -92,6 +92,29 @@ def saved_version(workspace, path, stamp, digest, source_id):
     return False
 
 
+def unchanged_projections(workspace, candidates):
+    """Return only still-current tool outputs, never arbitrary files in scripts/."""
+    if not candidates:
+        return {}
+    for directory in private_directories(workspace):
+        store = directory / "database-sync.sqlite3"
+        if store.resolve() != store or not store.is_file():
+            continue
+        try:
+            with closing(sqlite3.connect(store.as_uri() + "?mode=ro", uri=True)) as conn:
+                verified = {}
+                for path in candidates:
+                    row = conn.execute("SELECT stamp FROM file_version WHERE workspace_key=? AND path=? AND source_hash IS NOT NULL",
+                                       (workspace["workspaceKey"], str(path))).fetchone()
+                    if row and path.is_file() and not path.is_symlink() and file_stamp(path.lstat()) == row[0]:
+                        verified[path] = row[0]
+                return verified
+        except (OSError, sqlite3.Error):
+            # With no usable proof, preserve the unrecognized files.
+            continue
+    return {}
+
+
 def verify_versions(workspace, files, controlled):
     requested = {entry["path"]: entry for entry in files}
     verified = set()

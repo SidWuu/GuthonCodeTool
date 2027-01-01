@@ -30,17 +30,20 @@ function configurationText(original,client,tool,readOnly=true,enablePlatformTool
 }
 function probeMcp(server,workspaceKey,spawnProcess=spawn) {
   return new Promise((resolve,reject)=>{
-    const child=spawnProcess(server.command,server.args,{shell:false});let stdout='',stderr='';
+    const child=spawnProcess(server.command,server.args,{shell:false,windowsHide:true});let stdout='',stderr='';
+    child.stdout.setEncoding('utf8');child.stderr.setEncoding('utf8');
     const timer=setTimeout(()=>{child.kill();reject(new Error('MCP 只读连接检查超时'));},15000);
     child.stdout.on('data',data=>{stdout+=data;if(stdout.length>2097152){child.kill();reject(new Error('MCP 检查输出过大'));}});
-    child.stderr.on('data',data=>{stderr+=data;});
+    child.stderr.on('data',data=>{if(stderr.length<1000)stderr+=data.slice(0,1000);});
     child.on('error',error=>{clearTimeout(timer);reject(error);});
     child.stdin.on('error',error=>{clearTimeout(timer);reject(error);});
-    child.on('exit',code=>{
+    child.on('close',code=>{
       clearTimeout(timer);
-      if(code)return reject(new Error('MCP 进程检查失败：'+stderr.slice(0,1000)));
+      if(code!==0)return reject(new Error('MCP 进程检查失败：'+stderr.slice(0,1000)));
       try {
         const messages=stdout.trim().split(/\r?\n/).filter(Boolean).map(line=>JSON.parse(line));
+        const info=messages.find(message=>message.id===1)?.result?.serverInfo;
+        if(info?.name!==SERVER_NAME || !info.version)throw new Error('启动入口没有返回 guthon-source-helper 服务身份');
         const discovered=messages.find(message=>message.id===2)?.result?.tools;
         if(!Array.isArray(discovered))throw new Error('MCP 未返回工具清单');
         const selected=messages.find(message=>message.id===3)?.result?.structuredContent;
@@ -48,7 +51,10 @@ function probeMcp(server,workspaceKey,spawnProcess=spawn) {
           || !['api','svn','database'].includes(selected.data?.sourceMode) || !Array.isArray(selected.data?.tools))) {
           throw new Error(selected?.error?.message || 'MCP 未确认指定工作区');
         }
-        resolve({tools:discovered.length,sourceMode:selected?.data?.sourceMode,
+        const names=discovered.map(item=>item.name);
+        if(!names.includes('get_workspace_source_capabilities') || names.some(name=>!name || typeof name!=='string') ||
+          new Set(names).size!==names.length)throw new Error('源码 MCP 工具清单无效');
+        resolve({tools:discovered.length,version:info.version,names,sourceMode:selected?.data?.sourceMode,
           workspaceTools:selected?.data?.tools.length,platformTools:selected?.data?.platformTools,
           reason:selected?.data?.reason});
       }catch(error){reject(error);}
@@ -96,7 +102,7 @@ async function generateConfiguration({vscode,getTool,selectWorkspace,workspaceKe
   const clientCheck = client.label === 'CodeBuddy'
     ? `请在 CodeBuddy 的 MCP 页面审查并批准项目 ${SERVER_NAME} 服务，再在新对话中回读确认`
     : '请在客户端完成服务信任或重连，再验证实际工具调用';
-  await vscode.window.showInformationMessage(`MCP 配置已保存。当前 ${checked.sourceMode.toUpperCase()} 工作区可用 ${checked.workspaceTools} 个工具。${checked.reason ? checked.reason+'。' : ''}${clientCheck}。`);
+  await vscode.window.showInformationMessage(`MCP 配置已保存。当前 ${checked.sourceMode.toUpperCase()} 工作区可用 ${checked.workspaceTools} 个工具。${checked.tools ? '新进程共 '+checked.tools+' 个工具。' : ''}${checked.reason ? checked.reason+'。' : ''}${clientCheck}。`);
   return checked;
 }
-module.exports={CLIENTS,configurationText,probeMcp,configurationFolder,generateConfiguration};
+module.exports={CLIENTS,ACCESS_LEVELS,SERVER_NAME,configurationText,probeMcp,configurationFolder,generateConfiguration};

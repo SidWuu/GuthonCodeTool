@@ -443,7 +443,8 @@ async function publish(t, sourceType) {
   assert.equal((await bridge(capabilities)).mode, 'closed');
   await assert.rejects(bridge('/databaseProcedurePublish', {workspaceKey:key}), /当前项目已关闭源码上传/);
   assert.deepEqual((await list()).operations, []);
-  assert.equal((await setUpload(true)).sourceUpload.origin, origin);
+  workspace.sourceUpload = (await setUpload(true)).sourceUpload;
+  assert.equal(workspace.sourceUpload.origin, origin);
   assert.equal((await bridge(capabilities)).mode, 'manual', 'packaged Bridge picks up the project setting without restart');
   await stopBridge();
   if (sourceType === 'form') {

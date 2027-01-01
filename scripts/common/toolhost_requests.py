@@ -43,14 +43,37 @@ class ToolHostRequests:
                 if isinstance(identifier, str):
                     with self.lock:
                         if identifier in self.controls:
-                            self.reply({'id':identifier,'type':'control','operation':'request-rejected','errorCode':'ID_CONFLICT'})
+                            self.reply({
+                                'id': identifier,
+                                'type': 'control',
+                                'operation': 'request-rejected',
+                                'errorCode': 'ID_CONFLICT',
+                                'dispatched': False,
+                                'outcomeKnown': True,
+                                'error': {
+                                    'code': 'ID_CONFLICT',
+                                    'message': 'ToolHost 请求标识重复，未派发该请求',
+                                    'dispatched': False,
+                                    'outcomeKnown': True,
+                                },
+                            })
                             continue
                         self.controls[identifier] = control
                 try:
                     self.jobs.put_nowait((line, identifier, control))
                 except queue.Full:
                     self.finish(identifier, control)
-                    self.reply({'id':identifier,'type':'result','ok':False,'error':{'code':'QUEUE_FULL','message':'ToolHost 队列已满，请等待当前操作完成'}})
+                    self.reply({
+                        'id': identifier,
+                        'type': 'result',
+                        'ok': False,
+                        'error': {
+                            'code': 'QUEUE_FULL',
+                            'message': 'ToolHost 队列已满，请等待当前操作完成',
+                            'dispatched': False,
+                            'outcomeKnown': True,
+                        },
+                    })
         except (OSError, UnicodeError):
             self.reply({'id':None,'type':'control','operation':'input-failed','errorCode':'INVALID_REQUEST'})
         finally:

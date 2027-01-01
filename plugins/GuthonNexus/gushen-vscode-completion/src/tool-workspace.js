@@ -59,27 +59,68 @@ function windowToolHome(config, folders = []) {
   return directories.every(belongs) ? home : '';
 }
 
-async function muteWorkspaceSounds(vscode, folders) {
-    if (!folders?.length) return;
+const PRE_MUTE_STATE_KEY = 'guthon.preMuteSoundSettings';
+const VOLUME_KEYS = ['accessibility.signalOptions.volume', 'audioCues.volume'];
+const PROGRESS_KEY = 'accessibility.signals.progress';
+const BELL_SIGNAL = 'accessibility.signals.terminalBell';
+const LEGACY_BELL = 'terminal.integrated.enableBell';
+
+function workspaceSoundKeys(settings) {
+    const volume = VOLUME_KEYS.find(key => typeof settings.inspect(key)?.defaultValue === 'number');
+    const bell = settings.get(BELL_SIGNAL)?.sound !== undefined ? BELL_SIGNAL : LEGACY_BELL;
+    return [volume, PROGRESS_KEY, bell].filter(key => key && settings.get(key) !== undefined);
+}
+
+function isMuted(key, value) {
+    if (VOLUME_KEYS.includes(key)) return value === 0;
+    if (key === LEGACY_BELL) return value === false;
+    return value?.sound === 'off';
+}
+
+async function muteWorkspaceSounds(vscode, folders, context = null) {
+    if (!folders?.length) return false;
     const nexus = vscode.workspace.getConfiguration('gushenCompletion');
+    if (nexus.get('muteWorkspaceSounds', true) === false) return false;
     const home = windowToolHome({ get: () => nexus.get('toolHome', '') }, folders);
-    if (!hasWorkspaceConfiguration(home)) return;
+    if (!hasWorkspaceConfiguration(home)) return false;
 
     const settings = vscode.workspace.getConfiguration(undefined, null);
     const scope = vscode.ConfigurationTarget.Workspace;
-    const volumeKey = ['accessibility.signalOptions.volume', 'audioCues.volume']
-        .find(key => typeof settings.inspect(key)?.defaultValue === 'number');
-    if (volumeKey && settings.get(volumeKey) !== 0) {
-        await settings.update(volumeKey, 0, scope);
+    const keys = workspaceSoundKeys(settings);
+
+    // JSON drops undefined properties. Keep the key even when the original value was inherited.
+    if (context?.workspaceState && !context.workspaceState.get(PRE_MUTE_STATE_KEY)) {
+        const snapshot = Object.fromEntries(keys.map(key => [key, settings.inspect(key)?.workspaceValue ?? null]));
+        await context.workspaceState.update(PRE_MUTE_STATE_KEY, snapshot);
     }
-    const progressKey = 'accessibility.signals.progress';
-    const progress = settings.get(progressKey);
-    if (progress && progress.sound !== 'off') {
-        await settings.update(progressKey, { ...progress, sound: 'off' }, scope);
+
+    for (const key of keys) {
+        const value = settings.get(key);
+        if (isMuted(key, value)) continue;
+        if (VOLUME_KEYS.includes(key)) await settings.update(key, 0, scope);
+        else if (key === LEGACY_BELL) {
+            if (value === true) await settings.update(key, false, scope);
+        } else if (value && typeof value === 'object') {
+            await settings.update(key, { ...value, sound: 'off' }, scope);
+        }
     }
-    if (settings.get('terminal.integrated.enableBell') === true) {
-        await settings.update('terminal.integrated.enableBell', false, scope);
+    return true;
+}
+
+async function restoreWorkspaceSounds(vscode, context) {
+    const settings = vscode.workspace.getConfiguration(undefined, null);
+    const scope = vscode.ConfigurationTarget.Workspace;
+    const snapshot = context?.workspaceState?.get(PRE_MUTE_STATE_KEY);
+    // Old snapshots omitted inherited keys. Only remove matching mute overrides in that case.
+    const keys = workspaceSoundKeys(settings).filter(key =>
+        (snapshot && Object.hasOwn(snapshot, key)) || isMuted(key, settings.inspect(key)?.workspaceValue));
+    for (const key of keys) {
+        await settings.update(key, snapshot?.[key] ?? undefined, scope);
     }
+    if (context?.workspaceState) {
+        await context.workspaceState.update(PRE_MUTE_STATE_KEY, undefined);
+    }
+    return { restoredKeys: keys, hadSnapshot: Boolean(snapshot) };
 }
 
 function workspaceSetupCard(folders, attachedHome) {
@@ -182,7 +223,8 @@ function workspaceActions() {
     ['预览并导入本地修改包','gushenCompletion.importApiChanges','import'],
     ['检查系统菜单结构','gushenCompletion.showApiSystemMenu','list-tree'],
   ],metadata:[
-    ['配置数据库只读目标','gushenCompletion.configureDatabaseDiagnosis','database'],
+    ['数据库查询与验证','gushenCompletion.configureDatabaseDiagnosis','database'],
+    ['使用 DBX MCP 查询','gushenCompletion.queryDatabaseDbx','database'],
     ['导出表结构','gushenCompletion.exportSchema','table'],
     ['导出单据类型','gushenCompletion.exportBillTypes','list-tree'],
     ['导出系统脚本','gushenCompletion.exportSystemScripts','file-code'],
@@ -205,7 +247,7 @@ async function pickWorkspaceSourceMode(window, allowedModes, currentMode) {
   return selected?.sourceMode;
 }
 
-async function promptWorkspaceCreation(window, configuration) {
+async function promptWorkspaceCreation(window, configuration, askEntry) {
   if (configuration?.ok !== true || configuration.initialized !== true) {
     throw new Error('请先设置可用的 GuthonCodeTool 本地数据目录');
   }
@@ -219,13 +261,18 @@ async function promptWorkspaceCreation(window, configuration) {
     throw new Error('当前后端的工作区登记格式无法识别，请检查运行入口和本地数据目录');
   }
 
+  const modes = Array.isArray(configuration.workspaceSourceModes) ? configuration.workspaceSourceModes : ['api'];
+  if (!classified && askEntry) {
+    const supported = WORKSPACE_SOURCE_MODES.filter(item=>modes.includes(item.sourceMode));
+    if (!supported.length) throw new Error('此后端没有可用的同步方式');
+    return askEntry({kind:'create', modes:supported});
+  }
   const name = await window.showInputBox({
     title: '输入项目名称',
     prompt: '该名称用于 Nexus 显示和本地工作区目录。已有项目文件夹时，输入相同的名称。',
     validateInput: value => String(value || '').trim() ? undefined : '名称不能为空',
   });
   if (name === undefined) return undefined;
-  const modes = Array.isArray(configuration.workspaceSourceModes) ? configuration.workspaceSourceModes : ['api'];
   const sourceMode = await pickWorkspaceSourceMode(window, modes);
   if (!sourceMode) return undefined;
   if (!classified) return { name: name.trim(), sourceMode };
@@ -238,19 +285,24 @@ async function promptWorkspaceCreation(window, configuration) {
   return { name: name.trim(), id: 'ws_' + randomUUID().replaceAll('-', ''), kind: type.kind, sourceMode };
 }
 
+function projectIdentity(workspace) {
+  return workspace && JSON.stringify([workspace.workspaceKey,workspace.sourceMode,workspace.root,
+    workspace.checkoutPath,workspace.workspaceBinding?.digest]);
+}
+
 // Keep the running window independent; workspaceState only seeds its next session.
 class WindowWorkspaceSelection {
   constructor({getWorkspaces, getFolders, window, onChange, state, getScope=()=>''}) {
     Object.assign(this,{getWorkspaces,getFolders,window,onChange,state,getScope});
     this.key='';this.diagnosticKey='';this.inferredKey='';this.skipFolderSelection=false;
-    this.revision=0;this.scope=undefined;this.pendingState=Promise.resolve();
+    this.requestId=0;this.revision=0;this.scope=undefined;this.pendingState=Promise.resolve();
   }
   syncScope() {
     const home=this.getScope();
     let scope=home ? path.resolve(home) : '';
     if(process.platform==='win32')scope=scope.toLowerCase();
     if(scope!==this.scope) {
-      this.scope=scope;this.revision++;
+      this.scope=scope;this.revision++;this.selectedIdentity=undefined;
       this.diagnosticKey='';
       this.inferredKey='';this.skipFolderSelection=false;
       this.key=scope && this.state ? this.state.get('guthon.windowWorkspace.'+Buffer.from(scope).toString('base64url'),'') : '';
@@ -272,7 +324,7 @@ class WindowWorkspaceSelection {
     if(scope!==this.syncScope() || revision!==this.revision)return this.current();
     if(this.key) {
       const selected=workspaces.find(item=>item.workspaceKey===this.key);
-      if(selected)return selected;
+      if(selected) {this.selectedIdentity ??= projectIdentity(selected);return selected;}
       const removed=this.key;this.key='';this.diagnosticKey=removed;
       await this.save(scope,'',removed);
       if(scope!==this.syncScope() || revision!==this.revision)return this.current();
@@ -285,30 +337,44 @@ class WindowWorkspaceSelection {
     })));
     const selected=matched.length===1 ? matched[0] : undefined;
     this.inferredKey=selected?.workspaceKey || '';
+    this.selectedIdentity=projectIdentity(selected);
     return selected;
   }
-  async select(key='', {switchWindow=false}={}) {
-    const scope=this.syncScope(),revision=++this.revision,workspaces=await this.getWorkspaces();
-    if(scope!==this.syncScope() || revision!==this.revision)return undefined;
+  async select(key='', {switchWindow=false,created}={}) {
+    // A newer request supersedes an open picker. Only a real change invalidates
+    // the current card, including its in-flight login and project creation form.
+    const scope=this.syncScope(),revision=this.revision,requestId=++this.requestId;
+    const currentRequest=()=>scope===this.syncScope() && revision===this.revision && requestId===this.requestId;
+    const workspaces=await this.getWorkspaces();
+    if(!currentRequest())return undefined;
     let selected;
     if(key) {
       selected=workspaces.find(item=>item.workspaceKey===key);
       if(!selected)throw new Error(`找不到工作区：${key}`);
+      if(created && (created.workspaceKey!==key || created.root!==selected.root ||
+          created.sourceMode!==selected.sourceMode || created.workspaceBinding?.digest!==selected.workspaceBinding?.digest)) {
+        throw new Error('项目登记后来源或目录已变化，请核对后手动选择');
+      }
       if(!switchWindow)return selected;
     } else {
       if(!switchWindow) {
         const current=await this.current();
-        if(scope!==this.syncScope() || revision!==this.revision)return undefined;
+        if(!currentRequest())return undefined;
         if(current)return current;
       }
       const choice=await this.window.showQuickPick(workspaces.map(item=>({label:item.displayName || item.name || item.workspaceKey,description:item.workspaceKey,workspace:item})),{title:'选择当前窗口的工作区'});
-      if(scope!==this.syncScope() || revision!==this.revision || !choice)return undefined;
+      if(!currentRequest() || !choice)return undefined;
       selected=choice.workspace;
     }
+    const identity=projectIdentity(selected);
+    const unchanged=(this.key || this.inferredKey)===selected.workspaceKey && this.selectedIdentity===identity;
+    if(unchanged && this.key)return selected;
     this.key=selected.workspaceKey;this.diagnosticKey='';this.inferredKey='';this.skipFolderSelection=false;
-    this.onChange?.();
+    this.selectedIdentity=identity;
+    if(!unchanged) {this.revision++;this.onChange?.();}
+    const committed=this.revision;
     await this.save(scope,this.key);
-    return selected;
+    return scope===this.syncScope() && committed===this.revision ? selected : undefined;
   }
   async inspectDiagnostic(key) {
     const scope=this.syncScope();this.revision++;this.key='';this.diagnosticKey=key;this.inferredKey='';
@@ -331,6 +397,7 @@ module.exports = {
   prepareWorkspaceSetup,
   windowToolHome,
   muteWorkspaceSounds,
+  restoreWorkspaceSounds,
   parentToolHome,
   workspaceSetupCard,
   promptWorkspaceCreation,

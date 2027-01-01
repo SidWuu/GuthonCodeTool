@@ -250,6 +250,7 @@ def svn_settings(
         "scopeConfigPath": scope_config_path,
         "scopeConfigExplicit": bool(scope_config_value),
         "scopeEntries": scope_entries,
+        "managedScopeSelection": svn.get("managed_scope_selection") is True,
         "scopeManifestConvention": convention_manifest,
         "checkoutScriptPath": checkout_script_path,
         "updatePolicy": update_policy,

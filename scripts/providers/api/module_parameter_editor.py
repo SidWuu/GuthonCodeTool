@@ -6,6 +6,7 @@ from decimal import Decimal
 import json
 import sqlite3
 
+from common.page_comparison import same_database_page_value as same_data_value
 from common.page_projection import _JsonValueLocator
 from common.persistence import file_lock
 from .client import ApiError
@@ -38,10 +39,15 @@ def snapshot(text, metadata):
     return value
 
 
-def extract_data(text, metadata):
-    value = snapshot(text, metadata)
-    if not isinstance(value.get("data"), dict):
+def data_object(text, metadata):
+    data = snapshot(text, metadata).get("data")
+    if not isinstance(data, dict):
         raise ApiError("API_MODULE_DATA_ABSENT", "当前参数没有可编辑的 data 对象，请在平台核对")
+    return data
+
+
+def extract_data(text, metadata):
+    data_object(text, metadata)
     start, end, _ = _JsonValueLocator(text).locate()["/data"]
     return text[start:end] + "\n"
 
@@ -50,7 +56,9 @@ def validate_candidate(before, after, metadata):
     old, new = snapshot(before, metadata), snapshot(after, metadata)
     if not isinstance(new.get("data"), dict):
         raise ApiError("API_MODULE_DATA_INVALID", "模块参数 data 必须为 JSON 对象")
-    if {key:value for key,value in old.items() if key!="data"} != {key:value for key,value in new.items() if key!="data"}:
+    old.pop("data", None)
+    new.pop("data")
+    if not same_data_value(old, new):
         raise ApiError("API_MODULE_PROTECTED_FIELDS", "仅允许修改 data；模板、身份和其他元数据不可修改")
 
 

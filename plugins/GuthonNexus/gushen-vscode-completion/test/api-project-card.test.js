@@ -19,7 +19,7 @@ test('card layout keeps content inside the sidebar view without clipping rows',(
 });
 
 test('project card counts only current scope and escapes project data',()=>{
-  const model=cardModel({workspaceKey:'projects.a',name:'<project>'},{settings:{serverUrl:'https://project.invalid',systemIds:['A'],allSystems:false},
+  const model=cardModel({workspaceKey:'projects.a',name:'<project>',sourceUpload:{enabled:true}},{settings:{serverUrl:'https://project.invalid',systemIds:['A'],allSystems:false},
     lastLogin:{userName:'<user>',mainVersion:'3.0.0',dateVersion:'202611120000'},files:[
       {state:'CLEAN',inScope:true},{state:'MODIFIED',inScope:true},{state:'MODIFIED',inScope:false}]});
   assert.equal(model.sourceCount,2);assert.equal(model.changed,1);assert(model.canUpload);
@@ -316,4 +316,50 @@ test('new DATABASE and SVN projects log in from the card and reveal scope and so
     assert.match(view.webview.html,/data-action="pull"/);
     provider.dispose();
   }
+});
+
+test('early project health waits for the current API summary and survives its first render',async t=>{
+  const workspace={workspaceKey:'projects.a',name:'A',sourceMode:'api'};
+  const started=Promise.withResolvers(),summary=Promise.withResolvers();
+  const provider=new ProjectCardProvider({context:{extensionPath:path.resolve(__dirname,'..')},
+    vscode:{},getWorkspaces:async()=>[workspace],
+    api:{readProjectSummary:()=>{started.resolve();return summary.promise;},run:async()=>({authenticated:true})}});
+  t.after(()=>provider.dispose());
+  provider.view={webview:{html:''}};
+  const refresh=provider.refresh();
+  await started.promise;
+  provider.updateHealth(workspace.workspaceKey,{dialect:{dialect:'2.0'}});
+  assert.equal(provider.view.webview.html,'');
+  summary.resolve({settings:{serverUrl:'https://fixture.invalid',allSystems:true,systemIds:[]}});
+  await refresh;
+  assert.match(provider.view.webview.html,/方言 2\.0/);
+  provider.updateHealth(workspace.workspaceKey,{pendingOperations:{count:2}});
+  assert.match(provider.view.webview.html,/待核验 2/);
+});
+
+test('switching a registered source to API cannot render health against the old SVN summary',async t=>{
+  const key='projects.a';
+  let workspace={workspaceKey:key,name:'A',sourceMode:'svn',executionReady:true};
+  const started=Promise.withResolvers(),summary=Promise.withResolvers();
+  const provider=new ProjectCardProvider({context:{extensionPath:path.resolve(__dirname,'..')},
+    vscode:{},getWorkspaces:async()=>[workspace],
+    api:{readProjectSummary:()=>{started.resolve();return summary.promise;},run:async()=>({authenticated:true})}});
+  t.after(()=>provider.dispose());
+  provider.view={webview:{html:''}};
+  await provider.refresh();
+  const before=provider.view.webview.html;
+  assert.match(before,/SVN/);
+  const previous=workspace;
+  workspace={...workspace,sourceMode:'api'};
+  const refresh=provider.refresh();
+  await started.promise;
+  provider.updateHealth(key,{pendingOperations:{count:3}});
+  assert.equal(provider.view.webview.html,before);
+  summary.resolve({settings:{serverUrl:'https://fixture.invalid',allSystems:true,systemIds:[]}});
+  await refresh;
+  assert.match(provider.view.webview.html,/待核验 3/);
+  const apiCard=provider.view.webview.html;
+  provider.updateLegacyStatus(previous,{changes:[{}]});
+  assert.equal(provider.view.webview.html,apiCard);
+  assert.doesNotMatch(apiCard,/SVN/);
 });

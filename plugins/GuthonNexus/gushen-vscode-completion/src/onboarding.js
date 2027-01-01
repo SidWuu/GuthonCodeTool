@@ -7,7 +7,7 @@ const { spawn } = require('node:child_process');
 const { managedChrome, updateRoot, saveJson, hostSettings } = require('./component-update');
 const { withUpdateLock, compareVersions } = require('./tool-updater');
 const { writeRuntimeDescriptor } = require('./tool-runtime');
-const { checkRepository, publicKey, authorizationCommand } = require('./onboarding-team');
+const { checkRepository, publicKey, authorizationCommand, teamSourceKey, setupRequirements, governanceReady, sameRoot } = require('./onboarding-team');
 
 function readObject(file) {
   try {
@@ -19,18 +19,25 @@ function readObject(file) {
   } catch (error) { if (error.code === 'ENOENT') return {}; throw error; }
 }
 
-function readiness({ report, toolVersion, nexusVersion, governanceBundleId, hook, chrome, clients = [] }) {
+function recordTeamSetup(root, bundleId) {
+  if (!bundleId) return;
+  const file = path.join(root, 'nexus', 'onboarding.json');
+  saveJson(file, { ...readObject(file), schemaVersion: 1, governanceBundleId: bundleId });
+}
+
+function readiness({ report, toolVersion, nexusVersion, governanceBundleId, hook, chrome, clients = [],
+  manualReady = false, requiresTeam = !!report.marketplaceUrl, verifiedGovernance }) {
   const versionReady = (current, required) => {
     try { return compareVersions(current, required) >= 0; } catch { return false; }
   };
-  const tool = report.state === 'environment-ready' && versionReady(toolVersion, report.version)
-    && versionReady(nexusVersion, report.nexusVersion);
-  const governance = Boolean(report.bundleId && governanceBundleId === report.bundleId);
+  const tool = manualReady ? versionReady(toolVersion, toolVersion) && versionReady(nexusVersion, nexusVersion)
+    : report.state === 'environment-ready' && versionReady(toolVersion, report.version) && versionReady(nexusVersion, report.nexusVersion);
+  const governance = verifiedGovernance ?? Boolean(report.bundleId && governanceBundleId === report.bundleId);
   const team = Boolean(hook.schemaVersion === 1 && hook.ready === true && hook.event === 'SessionStart' && versionReady(hook.pluginVersion, report.guardMinimumVersion)
     && Number.isFinite(Date.parse(hook.observedAt)) && Date.parse(hook.observedAt) >= Date.parse(report.installedAt));
   const bridge = Boolean(chrome.installId && clients.some(item => item.installId === chrome.installId
     && item.version === chrome.version && item.protocolVersion === 2));
-  return { tool, governance, team, bridge, complete: tool && (!report.marketplaceUrl || governance) };
+  return { tool, governance, team, bridge, complete: tool && (!requiresTeam || governance) };
 }
 
 function escapeHtml(value) {
@@ -45,7 +52,9 @@ function page(snapshot, nonce) {
       ['governance', '同步团队规则和开发门禁', '先连接公司网络。首次使用需开通内网 Git 仓库权限。使用 SSH 时，将公钥添加到个人账号并核对服务器指纹，随后同步规则、Linter 和 Git pre-commit。', [['gitweb', '打开内网 Git 网站'], ['key', '生成或复制 SSH 公钥'], ['authorize', '首次连接授权'], ['repository', '同步团队规范']]],
       ['team', 'Agent 生命周期检查（可选）', '需要在 CodeBuddy 对话中自动检查时，安装 guthon-guard，重载插件并在新聊天中确认 Hook 运行。', [['team', '打开插件市场'], ['reload', '复制重载插件命令'], ['refresh', '检查 Hook 运行']]],
     ] : [
-      [null, '手动放入部门规则（可选）', '可以先完成基础安装。按部门说明，将规则文件放入开发目录，例如 AGENTS.md 和 rules/。', [['workspace', '打开开发目录']]],
+      ...(snapshot.requiresTeam
+        ? [['governance','核对团队规则和开发门禁','开发目录含团队规范，请先在 Nexus 同步并检查团队规则。',[['refresh','重新检查团队规则']]]]
+        : [[null, '手动放入部门规则（可选）', '可以先完成基础安装。按部门说明，将规则文件放入开发目录，例如 AGENTS.md 和 rules/。', [['workspace', '打开开发目录']]]]),
     ]),
     ['bridge', '浏览器增强：GuthonBridge（可选）', '日常源码同步、编辑和静态检查可以直接在 Nexus 完成。需要网页增强时首次加载：打开扩展管理页，启用开发者模式，点击“加载已解压的扩展”，选择向导提供的目录。然后在 GuthonBridge 的“Bridge 配对设置”粘贴令牌，点击“保存并连接”。', [['hosts', '平台地址规则（按需）'], ['chrome', '打开 Chrome 扩展管理'], ['folder', '定位并复制扩展目录'], ['token', '复制配对令牌'], ['refresh', '检查浏览器连接']]],
   ];
@@ -55,7 +64,7 @@ body{font-family:var(--vscode-font-family);color:var(--vscode-foreground);backgr
 ${source ? `<p class="hint">团队插件来源：${escapeHtml(source)}</p>` : ''}
 ${snapshot.error ? `<p class="error">${escapeHtml(snapshot.error)}</p>` : ''}
 ${cards.map(([id, title, help, buttons]) => `<section><h2>${id ? (snapshot[id] ? '✓ ' : '○ ') : ''}${title}</h2><p>${help}</p>${buttons.map(([action, label]) => `<button data-action="${action}">${label}</button>`).join('')}</section>`).join('')}
-<button data-action="continue">${snapshot.complete ? '重新检查' : '继续下一步'}</button><button data-action="finish">完成配置</button><button data-action="tutorial">查看完整操作教程</button>
+<button data-action="${snapshot.complete ? 'refresh' : 'continue'}">${snapshot.complete ? '重新检查' : '继续下一步'}</button><button data-action="finish"${snapshot.complete?'':' disabled'}>完成配置</button><button data-action="tutorial">查看完整操作教程</button>
 <script nonce="${nonce}">const api=acquireVsCodeApi();document.querySelectorAll('button').forEach(button=>button.addEventListener('click',()=>{document.querySelectorAll('button').forEach(b=>b.disabled=true);api.postMessage({action:button.dataset.action});}));</script></body></html>`;
 }
 
@@ -74,17 +83,32 @@ function nextAction(status) {
   return 'finish';
 }
 
-function createOnboarding({ vscode, context, getTool, client, bridge, spawnProcess = spawn, repositoryCheck = checkRepository }) {
+function createOnboarding({ vscode, context, getTool, client, bridge, runtimeMetadata, spawnProcess = spawn, repositoryCheck = checkRepository }) {
   let panel, timer, busy = false, last = {};
   const stateFile = home => path.join(workspaceRoot(home), 'nexus', 'onboarding.json');
 
-  async function snapshot() {
+  async function snapshot({automatic=false}={}) {
     const tool = getTool();
     if (!tool) throw new Error('请先在 Nexus 设置 GuthonCodeTool 运行入口与本地数据目录');
     if (!vscode.workspace.isTrusted) throw new Error('请先确认工作区信任，再继续配置');
-    writeRuntimeDescriptor(tool);
-    const report = readObject(path.join(workspaceRoot(tool.toolHome), 'nexus', 'setup-result.json'));
+    const root = workspaceRoot(tool.toolHome);
+    const source = context.globalState?.get(teamSourceKey(tool.toolHome)) || process.env.GUTHON_TEAM_MARKETPLACE_URL;
+    const requirements = setupRequirements(root, source);
+    const report = {...requirements.report, marketplaceUrl:requirements.source};
     const version = await client.run('', 'version');
+    let manualReady = false;
+    if (!requirements.report) {
+      const info = await client.run('', 'configuration-info');
+      manualReady = info?.ok === true && info.initialized === true && sameRoot(root,info.workspaceRoot);
+    }
+    const requiresTeam = !requirements.allowLocal;
+    const { governanceBundleId } = readObject(stateFile(tool.toolHome));
+    const checkGovernance = requiresTeam && (!requirements.report || governanceBundleId === report.bundleId);
+    const sameInstall = last.root===root && last.report?.bundleId===report.bundleId && last.report?.marketplaceUrl===report.marketplaceUrl;
+    const verifiedGovernance = checkGovernance && (automatic && sameInstall ? last.governance
+      : governanceReady(root, await client.run('', 'governance-status')));
+    if (getTool()?.toolHome !== tool.toolHome) throw new Error('数据目录已切换，请重新检查当前工作空间');
+    if (manualReady || requirements.report) writeRuntimeDescriptor(tool, runtimeMetadata?.(tool));
     const chrome = managedChrome(updateRoot(tool.toolHome));
     let clients = [];
     if (bridge.isRunning()) {
@@ -92,13 +116,12 @@ function createOnboarding({ vscode, context, getTool, client, bridge, spawnProce
       catch { /* A running process alone does not prove connection. */ }
     }
     const hook = readObject(path.join(workspaceRoot(tool.toolHome), '.guthon', 'hook-runtime.json'));
-    const { governanceBundleId } = readObject(stateFile(tool.toolHome));
     return { ...readiness({ report, toolVersion: version.version, nexusVersion: context.extension.packageJSON.version,
-      governanceBundleId, hook, chrome, clients }), report, chrome };
+      governanceBundleId, hook, chrome, clients, manualReady, requiresTeam, verifiedGovernance }), report, chrome, requiresTeam, root };
   }
 
-  async function refresh() {
-    try { last = await snapshot(); }
+  async function refresh(options) {
+    try { last = await snapshot(options); }
     catch (error) { last = { ...last, complete: false, error: error.message }; }
     if (panel) panel.webview.html = page(last, crypto.randomBytes(16).toString('hex'));
     return last;
@@ -114,19 +137,22 @@ function createOnboarding({ vscode, context, getTool, client, bridge, spawnProce
       if (name === 'continue') {
         await refresh();
         name = nextAction(last);
+        if (name === 'finish' || name === 'refresh') return;
       }
       if (name === 'tutorial') {
         await vscode.env.openExternal(vscode.Uri.parse('https://sidwuu.github.io/GuthonCodeTool/GuthonCodeTool_Windows安装步骤.html'));
       } else if (name === 'workspace') {
         await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(workspaceRoot(tool.toolHome)));
       } else if (name === 'repository') {
+        if (last.root !== workspaceRoot(tool.toolHome)) throw new Error('开发目录已切换，请重新检查');
         const source = last.report?.marketplaceUrl;
         if (!source) throw new Error('工作区未配置团队规则源');
         await repositoryCheck(source, undefined, tool.env);
         const result = await client.run('', 'setup', ['--team-source', source]);
-        if (result.governance !== 'ready') throw new Error('后端未确认团队规范同步完成，请检查运行入口版本');
-        const file = stateFile(tool.toolHome);
-        saveJson(file, { ...readObject(file), schemaVersion: 1, governanceBundleId: last.report.bundleId });
+        if (result.governance !== 'ready' || !governanceReady(last.root, result.governanceDetail)) {
+          throw new Error('后端未确认团队规范同步完成，请检查运行入口版本');
+        }
+        recordTeamSetup(last.root, last.report.bundleId);
         await vscode.window.showInformationMessage('团队规则、Linter 和 Git pre-commit 已就绪。');
       } else if (name === 'gitweb') {
         const file = stateFile(tool.toolHome), saved = readObject(file);
@@ -194,13 +220,14 @@ function createOnboarding({ vscode, context, getTool, client, bridge, spawnProce
         }
       } else if (name === 'finish') {
         const current = await snapshot();
-        if (!current.complete) throw new Error('仍有未通过的运行检查，请继续完成配置');
+        if (!current.complete || current.root !== last.root) throw new Error('仍有未通过的运行检查，请继续完成配置');
         const state = readObject(stateFile(tool.toolHome));
         delete state.workspaceKey; delete state.loginWorkspaceKey;
         saveJson(stateFile(tool.toolHome), { ...state, schemaVersion: 1,
           completedBundleId: current.report.bundleId, completedAt: new Date().toISOString() });
         panel?.dispose();
         await vscode.window.showInformationMessage('安装和基础环境配置已完成。后续可使用 GuthonNexus 添加产品或项目并开展开发。');
+        return;
       } else if (name !== 'refresh') throw new Error('未知的安装配置操作');
       await refresh();
     } catch (error) {
@@ -220,7 +247,7 @@ function createOnboarding({ vscode, context, getTool, client, bridge, spawnProce
     panel.webview.onDidReceiveMessage(message => { if (typeof message?.action === 'string') void action(message.action); });
     panel.onDidDispose(() => { panel = undefined; clearInterval(timer); });
     await refresh();
-    if (panel) timer = setInterval(() => { if (!busy && panel) void refresh(); }, 15000);
+    if (panel) timer = setInterval(() => { if (!busy && panel) void refresh({automatic:true}); }, 15000);
   }
 
   async function openIfNeeded() {
@@ -235,4 +262,4 @@ function createOnboarding({ vscode, context, getTool, client, bridge, spawnProce
   return { open, openIfNeeded, snapshot, action, dispose() { clearInterval(timer); panel?.dispose(); } };
 }
 
-module.exports = { createOnboarding, readiness, page, chromeExecutable, nextAction };
+module.exports = { createOnboarding, recordTeamSetup, readiness, page, chromeExecutable, nextAction };

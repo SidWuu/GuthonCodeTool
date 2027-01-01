@@ -10,13 +10,18 @@ from urllib.parse import quote
 
 from common.persistence import atomic_text, file_lock
 from common.workspace_source_upload import require_enabled
+from .upload_review import check_recovery_target, live_workspace, publish_verified, refresh_index, target_hash
+from .progress import stage, submitted_bytes
 from .client import ApiError
 from .download import records
 from .store import ApiStore, digest
-from .workspace import api_paths
+from .upload_history import (
+    check_pending, interrupted_summary, module_marker, require_verifiable, submitted_text, validate_receipt,
+)
+from .workspace import api_paths, settings
 from .editor_state import assert_writable
 from .module_parameters import BASE, SOURCE_TYPE, fetch_parameter
-from .module_parameter_editor import extract_data, parse_json, validate_candidate
+from .module_parameter_editor import data_object, extract_data, parse_json, same_data_value, validate_candidate
 from .documents import _identifier
 
 _UNCERTAIN = {"API_CONNECTION_FAILED", "API_HTTP_ERROR", "API_RESPONSE_INVALID"}
@@ -46,7 +51,36 @@ def pending_file(workspace, path):
     return directory / "module-upload-pending" / (digest(path) + ".json")
 
 
+def _require_target(workspace, client):
+    if client.root_url != settings(workspace)["serverUrl"]:
+        raise ApiError("API_IDENTITY_MISMATCH", "当前会话与模块参数所属平台地址不一致，请重新连接")
+
+
+def _checked_item(store, item):
+    path = item["path"]
+    current = store.read(path, include_base=True)
+    if (current["readonly"] or current["sourceHash"] != item["localHash"]
+            or current["metadata"] != item["metadata"]
+            or store._conflict_path(path).exists()):
+        raise ApiError("API_SOURCE_STALE", "预览后本地参数、可写状态或基线已变化，请重新预览")
+    return current
+
+
+def _finish(store, operation):
+    paths = operation["paths"]
+    operation["index"] = refresh_index(store.workspace, paths)
+    verified = (len(operation["results"]) == len(paths)
+                and all(item["stage"] in _DONE for item in operation["results"]))
+    operation["stage"] = "REMOTE_READBACK_VERIFIED" if verified else "PARTIAL"
+    operation["complete"] = verified and operation["index"].get("complete") is True
+    store._receipt(operation)
+    return interrupted_summary(operation)
+
+
 def prepare(workspace, client, payload):
+    require_enabled(workspace)
+    _require_target(workspace, client)
+    stage("预检")
     paths = payload.get("paths")
     if not isinstance(paths,list) or not 1<=len(paths)<=50 or any(not isinstance(path,str) for path in paths):
         raise ApiError("API_INPUT_INVALID", "模块参数上传需要 1 至 50 个明确路径")
@@ -64,15 +98,14 @@ def prepare(workspace, client, payload):
     items, diffs = [], []
     for item in current:
         path,m=item["path"],item["metadata"]
-        pending=pending_file(workspace,path)
-        if pending.exists():
-            record=json.loads(pending.read_text())
-            raise ApiError("API_MODULE_UPLOAD_PENDING", "此前上传尚待核对，请先查看操作记录："+record["operationId"])
+        pending = module_marker(pending_file(workspace,path), workspace["workspaceKey"])
+        if pending:
+            raise ApiError("API_MODULE_UPLOAD_PENDING", "此前上传尚待核对，请先查看操作记录："+pending)
         baseline=store.baseline(path)
         validate_candidate(baseline,item["content"],m)
         remote=fetch_parameter(client,m)
         local_data=extract_data(item["content"],m);remote_data=extract_data(remote.content,m)
-        equal=parse_json(local_data)==parse_json(remote_data)
+        equal = same_data_value(parse_json(local_data), parse_json(remote_data))
         if not equal and source_version(baseline)!=source_version(remote.content):
             raise ApiError("API_MODULE_REMOTE_CHANGED", "平台参数或模板已变化，请先同步并核对本地差异")
         owner=owners.get((m["systemId"],m["configId"]),"")
@@ -85,7 +118,8 @@ def prepare(workspace, client, payload):
         diffs.append({"path":path,"systemId":m["systemId"],"configId":m["configId"],"name":m.get("configName",m["configId"]),
                       "checkoutRequired":not equal and not owner,"alreadyRemote":equal,"diff":diff[:12000],"diffTruncated":len(diff)>12000})
     plan_id=uuid.uuid4().hex
-    plan={"workspaceKey":workspace["workspaceKey"],"planId":plan_id,"userId":user_id,"items":items}
+    plan={"workspaceKey":workspace["workspaceKey"],"workspaceBinding":workspace["workspaceBinding"],
+          "planId":plan_id,"userId":user_id,"items":items}
     plan_hash=digest(json.dumps(plan,sort_keys=True,ensure_ascii=False))
     directory,_=api_paths(workspace)
     atomic_text(directory/"module-upload-plans"/(plan_id+".json"),json.dumps({**plan,"planHash":plan_hash},ensure_ascii=False))
@@ -94,12 +128,15 @@ def prepare(workspace, client, payload):
 
 def upload(workspace, client, payload):
     require_enabled(workspace)
+    _require_target(workspace, client)
+    stage("预检")
     plan_id=_identifier(payload.get("planId"));directory,_=api_paths(workspace)
-    plan=json.loads((directory/"module-upload-plans"/(plan_id+".json")).read_text())
+    plan=json.loads((directory/"module-upload-plans"/(plan_id+".json")).read_bytes())
     calculated=digest(json.dumps({key:value for key,value in plan.items() if key!="planHash"},sort_keys=True,ensure_ascii=False))
     if calculated!=plan.get("planHash"):
         raise ApiError("API_MODULE_UPLOAD_PLAN_MISMATCH","上传预览文件内容与绑定哈希不一致")
-    if plan.get("workspaceKey")!=workspace["workspaceKey"] or plan.get("planHash")!=payload.get("planHash") or payload.get("confirm") is not True:
+    if (plan.get("workspaceKey")!=workspace["workspaceKey"] or plan.get("workspaceBinding")!=workspace["workspaceBinding"]
+            or plan.get("planHash")!=payload.get("planHash") or payload.get("confirm") is not True):
         raise ApiError("API_MODULE_UPLOAD_PLAN_MISMATCH", "请确认当前项目的准确上传预览")
     user_id=(client.session or {}).get("userId")
     if user_id!=plan["userId"]:
@@ -108,38 +145,49 @@ def upload(workspace, client, payload):
     with file_lock(directory/"sync.lock"):
         existing=directory/"operations"/plan_id/"record.json"
         if existing.exists():
-            return store.operation(plan_id)
+            record = store.operation(plan_id)
+            validate_receipt(record, plan_id, workspace["workspaceKey"], directory=directory)
+            if record.get("kind") != "module-upload" or record.get("paths") != [item["path"] for item in plan["items"]]:
+                raise ApiError("API_IDENTITY_MISMATCH", "操作编号已绑定其他上传对象")
+            return interrupted_summary(record)
         paths=[item["path"] for item in plan["items"]]
+        check_pending(store,paths)
         assert_writable(workspace,paths)
         identities={(item["metadata"]["systemId"],item["metadata"]["configId"]) for item in plan["items"]}
         owners=checkout_owners(client,identities)
         # Freeze and validate the whole request before the first checkout or save.
         for item in plan["items"]:
-            current=store.read(item["path"]);m=item["metadata"]
-            if current["readonly"] or current["sourceHash"]!=item["localHash"]:
-                raise ApiError("API_SOURCE_STALE", "预览后本地参数已变化，请重新预览")
-            validate_candidate(store.baseline(item["path"]),current["content"],m)
+            current = _checked_item(store, item)
+            m = item["metadata"]
+            validate_candidate(current["baseContent"], current["content"], m)
             remote=fetch_parameter(client,m)
             if source_version(remote.content)!=item["remoteVersion"] or owners.get((m["systemId"],m["configId"]),"")!=item["owner"]:
                 raise ApiError("API_MODULE_REMOTE_CHANGED", "预览后平台参数、模板或签出者已变化")
             if pending_file(workspace,item["path"]).exists():
                 raise ApiError("API_MODULE_UPLOAD_PENDING", "该参数已有待核对的上传")
         operation={"operationId":plan_id,"workspaceKey":workspace["workspaceKey"],"kind":"module-upload",
+                   "serverUrl":client.root_url,
                    "paths":paths,"stage":"PREPARED","results":[],"platformFinalSubmit":"NOT_PERFORMED"}
-        store._receipt(operation)
         for item in plan["items"]:
             path,m=item["path"],item["metadata"]
-            result={"path":path,"stage":"PREPARED","saveAttempted":False,"submittedHash":item["localHash"]}
+            stage("预检")
+            result={"path":path,"stage":"PREPARED","saveAttempted":False,"submittedHash":item["localHash"],
+                    "targetHash":target_hash(operation,path,m)}
             operation["results"].append(result)
-            atomic_text(directory/"operations"/plan_id/("submitted-"+digest(path)+".json"),item["content"])
+            # Even failure of the first snapshot must leave a specific, unsent item to reconcile.
             store._receipt(operation)
+            atomic_text(directory/"operations"/plan_id/("submitted-"+digest(path)+".json"),item["content"])
             try:
                 if item["alreadyRemote"]:
                     remote=fetch_parameter(client,m)
+                    if source_version(remote.content) != item["remoteVersion"]:
+                        raise ApiError("API_MODULE_REMOTE_CHANGED", "核对时平台参数或模板已变化，请重新预览")
                     result["stage"]="ALREADY_REMOTE"
                 else:
                     atomic_text(pending_file(workspace,path),json.dumps({"operationId":plan_id,"workspaceKey":workspace["workspaceKey"]}))
                     if item["checkoutRequired"]:
+                        assert_writable(live_workspace(workspace), [path])
+                        _checked_item(store, item)
                         result["stage"]="CHECKOUT_REQUEST_STARTED";store._receipt(operation)
                         try:
                             client.request(BASE+"version/checkOut.htm",form={"systemId":m["systemId"],"configId":m["configId"]})
@@ -154,85 +202,97 @@ def upload(workspace, client, payload):
                     remote=fetch_parameter(client,m)
                     if source_version(remote.content)!=item["remoteVersion"]:
                         raise ApiError("API_MODULE_REMOTE_CHANGED","签出后平台参数或模板已变化，未保存")
-                    if store.read(path)["sourceHash"]!=item["localHash"]:
-                        raise ApiError("API_SOURCE_STALE","上传前本地参数已变化，未保存")
-                    assert_writable(workspace,[path])
+                    assert_writable(live_workspace(workspace), [path])
+                    _checked_item(store, item)
+                    data = item["data"].encode("utf-8")
                     result.update(stage="SAVE_REQUEST_STARTED",saveAttempted=True);store._receipt(operation)
+                    stage("保存")
+                    submitted_bytes(len(data))
                     response_error=None
                     try:
                         client.request(BASE+"saveConfigContext.htm",form={"systemId":m["systemId"],"configId":m["configId"],"isBase64":1,
-                            "json":quote(base64.b64encode(item["data"].encode("utf-8")).decode(),safe=""),"flag":0})
+                            "json":quote(base64.b64encode(data).decode(),safe=""),"flag":0})
                         result["stage"]="REMOTE_ACKNOWLEDGED";store._receipt(operation)
                     except ApiError as error:
                         if error.code not in _UNCERTAIN:
                             result["stage"]="REMOTE_REJECTED"
                             raise
                         response_error=error
+                    stage("回读")
                     remote=fetch_parameter(client,m)
-                    if parse_json(extract_data(remote.content,m))!=parse_json(item["data"]):
+                    if not same_data_value(data_object(remote.content, m), parse_json(item["data"])):
                         raise ApiError("API_MODULE_UPLOAD_UNKNOWN" if response_error else "API_UPLOAD_READBACK_MISMATCH",
                                        "平台回读未确认提交内容，不自动重发")
                     result["stage"]="REMOTE_READBACK_VERIFIED"
                 result["remoteHash"]=digest(remote.content)
                 result["remoteDataVerified"]=True
-                try:
-                    published=store.publish([remote],uploaded_content={path:item["content"]})
-                except ApiError as error:
-                    result.update(stage="REMOTE_VERIFIED_LOCAL_PENDING",code=error.code,message=str(error))
-                    break
+                published = publish_verified(store, [remote], item["content"], result)
                 if published["conflicts"]:
                     result["stage"]="REMOTE_VERIFIED_LOCAL_CONFLICT"
             except ApiError as error:
+                if error.code == "API_LOCAL_AFTER_UPLOAD_PENDING":
+                    break
                 uncertain=result["stage"] in {"CHECKOUT_REQUEST_STARTED","SAVE_REQUEST_STARTED","REMOTE_ACKNOWLEDGED"}
                 result.update(stage="UNKNOWN" if uncertain else "FAILED",code=error.code,message=str(error))
                 break
             finally:
                 if result["stage"] in _DONE | {"FAILED","REMOTE_VERIFIED_LOCAL_CONFLICT","REMOTE_VERIFIED_LOCAL_PENDING"}:
+                    if result["stage"] != "REMOTE_VERIFIED_LOCAL_PENDING":
+                        result.pop("targetHash", None)
                     pending_file(workspace,path).unlink(missing_ok=True)
                 store._receipt(operation)
-        from .index import update
-        operation["index"]=update(workspace,paths)
-        operation["complete"]=len(operation["results"])==len(paths) and all(item["stage"] in _DONE for item in operation["results"])
-        operation["stage"]="REMOTE_READBACK_VERIFIED" if operation["complete"] else "PARTIAL"
-        store._receipt(operation)
-        return operation
+        return _finish(store, operation)
 
 
 def verify(workspace, client, payload):
-    store=ApiStore(workspace);operation=store.operation(_identifier(payload.get("operationId")))
-    if operation.get("kind")!="module-upload" or operation.get("workspaceKey")!=workspace["workspaceKey"]:
-        raise ApiError("API_IDENTITY_MISMATCH","操作记录不是当前项目的模块参数上传")
+    stage("回读")
+    _require_target(workspace, client)
+    store=ApiStore(workspace)
     directory,_=api_paths(workspace)
     with file_lock(directory/"sync.lock"):
+        operation=store.operation(_identifier(payload.get("operationId")))
+        if (operation.get("kind")!="module-upload" or operation.get("workspaceKey")!=workspace["workspaceKey"]
+                or operation.get("serverUrl") and operation["serverUrl"] != client.root_url):
+            raise ApiError("API_IDENTITY_MISMATCH","操作记录不是当前项目的模块参数上传")
+        require_verifiable(operation, payload["operationId"], workspace["workspaceKey"], directory=directory)
+        if not operation["results"]:
+            raise ApiError("API_OPERATION_INVALID","模块参数上传缺少可核验的明细，请人工核对")
         for result in operation["results"]:
-            if result["stage"] not in {"UNKNOWN","PREPARED","CHECKOUT_REQUEST_STARTED","SAVE_REQUEST_STARTED","REMOTE_ACKNOWLEDGED"}:continue
-            path=result["path"];item=store.read(path);m=item["metadata"]
+            if result["stage"] not in {"UNKNOWN","PREPARED","CHECKOUT_REQUEST_STARTED","SAVE_REQUEST_STARTED","REMOTE_ACKNOWLEDGED","REMOTE_VERIFIED_LOCAL_PENDING"}:continue
+            path=result["path"]
+            if result["stage"] != "PREPARED":
+                m = store.read(path)["metadata"]
+                check_recovery_target(operation, result, m)
             if result["stage"]=="PREPARED":
                 result["stage"]="NOT_PERFORMED"
-            elif not result.get("saveAttempted"):
+            elif result["stage"] != "REMOTE_VERIFIED_LOCAL_PENDING" and not result["saveAttempted"]:
                 owner=checkout_owners(client,{(m["systemId"],m["configId"])})
                 current_owner=owner.get((m["systemId"],m["configId"]),"")
                 result["stage"]=("CHECKOUT_VERIFIED_SAVE_NOT_PERFORMED" if current_owner==(client.session or {}).get("userId")
                                  else "CHECKOUT_ABSENT_SAVE_NOT_PERFORMED" if not current_owner else "CHECKED_OUT_BY_OTHER_SAVE_NOT_PERFORMED")
             else:
-                submitted=(directory/"operations"/operation["operationId"]/("submitted-"+digest(path)+".json")).read_text()
-                if digest(submitted)!=result["submittedHash"]:
-                    raise ApiError("API_MODULE_OPERATION_INVALID","提交快照哈希与原操作不一致")
+                submitted = submitted_text(store, operation, result)
                 remote=fetch_parameter(client,m)
-                if parse_json(extract_data(remote.content,m))!=parse_json(extract_data(submitted,m)):continue
-                published=store.publish([remote],uploaded_content={path:submitted})
+                if not same_data_value(data_object(remote.content, m), data_object(submitted, m)):
+                    continue
+                result.update(remoteDataVerified=True, remoteHash=digest(remote.content))
+                try:
+                    published = publish_verified(store, [remote], submitted, result)
+                except ApiError as error:
+                    if error.code != "API_LOCAL_AFTER_UPLOAD_PENDING":
+                        raise
+                    break
+                stage("回读")
                 result["stage"]="REMOTE_VERIFIED_LOCAL_CONFLICT" if published["conflicts"] else "REMOTE_READBACK_VERIFIED"
-                result["remoteHash"]=digest(remote.content)
+                result.update(localWrite="CONFLICT" if published["conflicts"] else "VERIFIED",
+                              receiptStatus="CONFLICT" if published["conflicts"] else "VERIFIED")
+                result.pop("message",None)
+                result.pop("code",None)
             pending=pending_file(workspace,path)
-            if pending.exists() and json.loads(pending.read_text())["operationId"]==operation["operationId"]:
+            if module_marker(pending, workspace["workspaceKey"]) == operation["operationId"]:
                 pending.unlink()
-        from .index import update
-        operation["index"]=update(workspace,operation["paths"])
-        operation["complete"]=len(operation["results"])==len(operation["paths"]) and all(item["stage"] in _DONE for item in operation["results"])
-        operation["stage"]="REMOTE_READBACK_VERIFIED" if operation["complete"] else "PARTIAL"
         operation["mutationRetried"]=False
-        store._receipt(operation)
-        return operation
+        return _finish(store, operation)
 
 
 def run(workspace, client, payload):

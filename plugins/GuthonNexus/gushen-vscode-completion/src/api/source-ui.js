@@ -1,5 +1,5 @@
 const { limitedResultLines } = require('../output-logging');
-const { UPLOAD_DONE, receiptLines, sourceSyncLines, uploadResultLines, needsUploadVerification, resultError } = require('./source-results');
+const { UPLOAD_DONE, receiptLines, sourceSyncLines, uploadResultLines, resultError } = require('./source-results');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const {isInlineInherited,scriptType}=require('../source/virtual-fs');
@@ -7,7 +7,7 @@ const {sourcePathAllowed}=require('./source-watcher');
 const {selectUploadFiles}=require('./upload-review');
 const {filterChildren}=require('./tree-filter');
 const {SourceDiffProvider}=require('./source-diff');
-const {UPLOAD_DISABLED}=require('../workspace-source-upload');
+const {requireUpload,uploadPermission}=require('../workspace-source-upload');
 const {MODULE_STYLES,SOURCE_CATEGORIES,sourceTreeIcon,sourceTreeIdentity,datasourceTreeName,compareDatasourceIds}=require('../source/tree-styles');
 
 const INHERITED_COMPANION_TYPES=new Set(['page-inherit','procedure-inherit','system-script-inherit']);
@@ -23,7 +23,7 @@ function isLocalModification(change) {
   return change.inScope!==false && change.state==='MODIFIED' && !change.readonly;
 }
 function canStage(change) {
-  return isLocalModification(change) && Object.hasOwn(API_UPLOAD_TYPES,change.sourceType) && !!change.sourceHash;
+  return isLocalModification(change) && !change.uploadPending && Object.hasOwn(API_UPLOAD_TYPES,change.sourceType) && !!change.sourceHash;
 }
 
 function filePath(root, sourcePath) {
@@ -55,6 +55,12 @@ function identity(value, sourcePath) {
     return {key:query.get('workspaceKey') || uri.authority, path:query.get('path')};
   }
   throw new Error('请选择 API 源码');
+}
+
+function failedIndexPublication(index) {
+  // Upload receipts omit the generation even for a published, partially parsed index.
+  return index?.complete===false && !!index.code && index.code!=='API_INDEX_INCOMPLETE'
+    && !index.indexGeneration && !index.diagnosticCount && !index.diagnostics?.length;
 }
 
 function scmFilename({path:sourcePath,sourceType,state,metadata={}}) {
@@ -281,11 +287,19 @@ class ApiSourceUI {
       const key=typeof workspace === 'string' ? workspace : workspace.workspaceKey;
       if (!key || (workspace.sourceMode && workspace.sourceMode !== 'api')) continue;
       keys.add(key);const previous=this.workspaces.get(key),next=typeof workspace === 'string' ? (previous || {workspaceKey:key}) : workspace;
-      if(!previous || previous.checkoutPath!==next.checkoutPath || previous.displayName!==next.displayName) changed=true;
+      if(!previous || previous.checkoutPath!==next.checkoutPath || previous.displayName!==next.displayName
+          || uploadPermission(previous)!==uploadPermission(next)) changed=true;
+      if(previous?.checkoutPath && previous.checkoutPath!==next.checkoutPath)this.indexDiagnostics.delete(key);
       this.workspaces.set(key,next);
+      const control=this.controls.get(key)?.control;
+      if(control)this.configureUploadCommand(control,next);
     }
-    for (const key of this.workspaces.keys()) if (!keys.has(key)) {changed=true;this.workspaces.delete(key);this.invalidate(key);this.menuAttempts.delete(key);this.scmGenerations.set(key,(this.scmGenerations.get(key)||0)+1);this.controls.get(key)?.control.dispose();this.controls.delete(key);this.sourceChanges.delete(key);this.stagedChanges.delete(key);this.scmUploadRequests.delete(key);this.scmUploadDrafts.delete(key);this.watchers.get(key)?.dispose();this.watchers.delete(key);}
+    for (const key of this.workspaces.keys()) if (!keys.has(key)) {changed=true;this.workspaces.delete(key);this.invalidate(key);this.indexDiagnostics.delete(key);this.menuAttempts.delete(key);this.scmGenerations.set(key,(this.scmGenerations.get(key)||0)+1);this.controls.get(key)?.control.dispose();this.controls.delete(key);this.sourceChanges.delete(key);this.stagedChanges.delete(key);this.scmUploadRequests.delete(key);this.scmUploadDrafts.delete(key);this.watchers.get(key)?.dispose();this.watchers.delete(key);}
     if(changed) {this.invalidate();this.rootItems=null;this.emitter?.fire();}
+  }
+  configureUploadCommand(control,workspace) {
+    control.acceptInputCommand=uploadPermission(workspace) ? undefined
+      : {command:'gushenCompletion.uploadStagedApiSources',title:'上传源码',arguments:[workspace.workspaceKey]};
   }
   setSelectedWorkspace(key) {
     if(key && !this.workspaces.has(key)) throw new Error('当前工作区未注册');
@@ -358,6 +372,7 @@ class ApiSourceUI {
     if(pendingPage)tree.contextValue='guthonApi.page';
     if(item.children && item.category==='procedures' && item.sourcePrefix)tree.contextValue='guthonApi.procedureScope';
     if(item.object && ['bill-type','dropdown','system-script','module-parameter'].includes(item.object.sourceType))tree.contextValue='guthonApi.'+item.object.sourceType;
+    if(item.object?.sourceType==='module-parameter')tree.sourceUploadEnabled=!uploadPermission(this.workspaces.get(item.key));
     tree.guthonWorkspaceKey=item.key;
     tree.description=item.description===display.code?undefined:item.description;
     let owner=item;
@@ -460,14 +475,16 @@ class ApiSourceUI {
       const current=replacement();if(current!==undefined)return current;
       if(project) this.scmProjects.set(item.key,{generation,project});
       const root={children:buildCatalogTree(item.key,item,objects,project,{order:treeOrder,procedureLayout})};
-      if(partial && !this.indexDiagnostics.has(item.key)) {
+      const saved=this.indexDiagnostics.get(item.key);
+      if(partial && (!saved || saved.code==='API_INDEX_INCOMPLETE')) {
         const diagnostics=objects.filter(object=>object.diagnostic && object.status!=='OK').map(object=>({path:object.path,code:object.diagnostic}));
         this.indexDiagnostics.set(item.key,{complete:false,diagnosticCount:partial,diagnostics:diagnostics.slice(0,100),truncated:diagnostics.length>100});
       }
       const diagnostic=this.indexDiagnostics.get(item.key);const count=Math.max(partial,diagnostic?.diagnosticCount || 0);
       if(count || diagnostic?.complete===false) root.children.push({
         kind:'message',contextValue:'guthonApi.indexIncomplete',
-        label:`索引不完整${count ? `：${count} 个诊断` : ''}，点击查看`,
+        label:failedIndexPublication(diagnostic) ? '本地索引未更新，点击查看恢复方法'
+          : `索引不完整${count ? `：${count} 个诊断` : ''}，点击查看`,
         key:item.key,parent:item,command:'gushenCompletion.showApiIndexDiagnostics',
       });
       const recovery=this.indexRecovery?.(item.key);if(recovery?.paths.length) root.children.push({kind:'message',label:`${recovery.paths.length} 个源码文件等待索引更新，点击重试`,key:item.key,parent:item,command:'gushenCompletion.retryApiIndexFailures'});
@@ -535,16 +552,29 @@ class ApiSourceUI {
     if(command)return this.vscode.commands.executeCommand(command.command,...(command.arguments || []));
     return openFallback();
   }
-  setIndexResult(key,index) {
+  requiresIndexRebuild(key) {
+    return failedIndexPublication(this.indexDiagnostics.get(key));
+  }
+  setIndexResult(key,index,{reconciled=false}={}) {
     const previous=this.indexDiagnostics.get(key);
-    if(index && (index.complete===false || index.diagnosticCount)) this.indexDiagnostics.set(key,index);
-    else if(index?.complete===true) this.indexDiagnostics.delete(key);
-    const current=this.indexDiagnostics.get(key),signature=value=>JSON.stringify(value ? [value.complete,value.diagnosticCount,value.diagnostics,value.truncated] : null);
+    // A watcher updating one unrelated file cannot clear a failed snapshot publication.
+    if(!failedIndexPublication(previous) || failedIndexPublication(index) || (reconciled && index?.indexGeneration)) {
+      if(index && (index.complete===false || index.diagnosticCount)) this.indexDiagnostics.set(key,index);
+      else if(index?.complete===true) this.indexDiagnostics.delete(key);
+    }
+    const current=this.indexDiagnostics.get(key),signature=value=>JSON.stringify(value ? [value.complete,value.code,value.diagnosticCount,value.diagnostics,value.truncated] : null);
     if((index?.indexGeneration && index.indexGeneration!==this.indexGenerations.get(key)) || signature(previous)!==signature(current)) this.invalidate(key);
     this.refresh();
   }
   async showIndexDiagnostics(key) {
     const index=this.indexDiagnostics.get(key);if(!index) return this.vscode.window.showInformationMessage('当前没有本次操作保留的索引诊断，请检查或重建索引');
+    if(failedIndexPublication(index)) {
+      return showReport(this.vscode,'API 索引诊断',[
+        `工作区：${key}`,`本地索引未更新（${index.code}），搜索结果可能过期。`,
+        index.code==='API_INDEX_IDENTITY_MISMATCH' ? '请核对项目和本地数据目录，勿覆盖其他项目的索引。'
+          : '排除故障后，右键选择“修复索引”从本地源码重建。无需重新下载或上传。',
+      ]);
+    }
     await showReport(this.vscode,'API 索引诊断',[
       `工作区：${key}`, `索引诊断数量：${index.diagnosticCount ?? '未返回'}`, '',
       ...(index.diagnostics || []).map(item => `- ${item.path || '未知文件'}：${resultError(item)}`),
@@ -629,7 +659,11 @@ class ApiSourceUI {
   provideTextDocumentContent(uri) {const query=new URLSearchParams(uri.query || '');return this.readonlyDocuments.get(JSON.stringify([query.get('workspaceKey') || uri.authority,query.get('path') || uri.path.slice(1),query.get('revision') || ''])) || ''; }
   stagedFiles(key, checkoutPath) {
     const stage=this.stagedChanges.get(key);
-    return stage?.checkoutPath===checkoutPath ? stage.files : undefined;
+    return stage && stage.checkoutPath===checkoutPath ? stage.files : undefined;
+  }
+  stagingSummary(key,checkoutPath) {
+    const current=this.controls.get(key);
+    if(current && current.checkoutPath===checkoutPath)return current.staging;
   }
   async updateScm(key, checkedState) {
     const generation=(this.scmGenerations.get(key)||0)+1;this.scmGenerations.set(key,generation);
@@ -671,7 +705,7 @@ class ApiSourceUI {
       control.guthonWorkspaceKey=key;
       control.inputBox.placeholder='上传备注（可选）';
       if(draft) control.inputBox.value=draft;
-      control.acceptInputCommand={command:'gushenCompletion.uploadStagedApiSources',title:'上传源码',arguments:[key]};
+      this.configureUploadCommand(control,workspace);
       if(this.quickDiff) control.quickDiffProvider=this.quickDiff;
       const stagedGroup=control.createResourceGroup('staged','暂存区');stagedGroup.hideWhenEmpty=true;stagedGroup.guthonWorkspaceKey=key;
       const group=control.createResourceGroup('changes','本地变更'); group.hideWhenEmpty=false; group.guthonWorkspaceKey=key;
@@ -682,7 +716,7 @@ class ApiSourceUI {
       const changed=new Set(changes.map(change=>change.path));
       for(const p of staged.keys()) if(!changed.has(p)) staged.delete(p);
     }
-    const signature=JSON.stringify(changes.map(x=>[x.path,resourcePaths.get(x.path),x.state,!!x.readonly,x.sourceType,x.sourceHash,x.baseHash,staged?.get(x.path)]));
+    const signature=JSON.stringify(changes.map(x=>[x.path,resourcePaths.get(x.path),x.state,!!x.readonly,!!x.uploadPending,x.sourceType,x.sourceHash,x.baseHash,staged?.get(x.path)]));
     if(record.signature===signature) return state;
     record.signature=signature;
     const sourceChanges=new Map();
@@ -690,11 +724,19 @@ class ApiSourceUI {
     for(const change of changes) {const parts=change.path.split('/');for(let i=1;i<=parts.length;i++){const p=parts.slice(0,i).join('/');if(!sourceChanges.has(p) || (priority[change.state] || 0)>(priority[sourceChanges.get(p)] || 0)) sourceChanges.set(p,change.state);}}
     this.sourceChanges.set(key,sourceChanges);this.decorationEmitter?.fire();
     const localRows=[],stagedRows=[];
+    let stale=0,available=0,otherUploadable=0;
     for(const change of changes) {
       const stagedHash=staged?.get(change.path);
+      if(stagedHash) {
+        if(!canStage(change) || stagedHash!==change.sourceHash)stale++;
+      } else if(isLocalModification(change) && !change.uploadPending) {
+        otherUploadable++;
+        if(canStage(change))available++;
+      }
       const uri=vscode.Uri.from({scheme:'guthon-api-change',authority:key,path:resourcePaths.get(change.path),query:new URLSearchParams({workspaceKey:key,path:change.path}).toString()});
       const conflict=change.state==='CONFLICT';
       const contextValue=conflict ? 'guthonApi.conflict'
+        : change.uploadPending ? 'guthonApi.pending'
         : change.readonly ? 'guthonApi.readonlyChange'
         : canStage(change) ? 'guthonApi.change.stageable'
         : change.state==='MODIFIED' ? 'guthonApi.change' : 'guthonApi.unavailable';
@@ -703,13 +745,21 @@ class ApiSourceUI {
           title:conflict ? '处理 API 源码冲突' : '查看差异',arguments:[{workspaceKey:key,path:change.path}]},
         decorations:{
           ...(conflict && vscode.ThemeIcon ? {iconPath:new vscode.ThemeIcon('warning',new vscode.ThemeColor('gitDecoration.conflictingResourceForeground'))} : {}),
-          tooltip:[conflict ? `源码冲突 · ${change.path}` : change.state,stagedHash && stagedHash!==change.sourceHash ? '源码已变化，请重新暂存' : ''].filter(Boolean).join(' · '),
+          tooltip:[conflict ? `源码冲突 · ${change.path}` : change.state,change.uploadPending && '待回读核对，不能重发',stagedHash && stagedHash!==change.sourceHash ? '源码已变化，请重新暂存' : ''].filter(Boolean).join(' · '),
         }};
       (stagedHash ? stagedRows : localRows).push(row);
     }
     record.group.resourceStates=localRows;
     record.stagedGroup.resourceStates=stagedRows;
-    record.control.count=changes.length; this.refresh();return state;
+    record.staging={stagedCount:stagedRows.length,staleStagedCount:stale,otherUploadable};
+    record.control.inputBox.placeholder=stale
+      ? `已暂存 ${stagedRows.length} 项，其中 ${stale} 项需重新核对 · 其他可上传 ${available} 项`
+      : stagedRows.length
+      ? `上传已暂存 ${stagedRows.length} 项 · 其他可上传 ${available} 项 · 备注可选`
+      : `上传全部可上传项（${available}）· 备注可选`;
+    record.control.count=changes.length;
+    this.onStagingChanged?.(key);
+    this.refresh();return state;
   }
   provideFileDecoration(uri) {
     if(uri.scheme!=='file')return;
@@ -791,15 +841,15 @@ class ApiSourceUI {
     // the selection, unless a refresh has already requested a newer snapshot.
     await this.updateScm(key,this.scmGenerations.get(key)===scmGeneration ? state : undefined);
   }
-  async uploadScm(key,scmMode='auto') {
+  async uploadScm(key,scmMode='auto',timing) {
     const {scopeGeneration,selectionVersion}=this;
     const pending=this.scmUploadRequests.get(key);
     if(pending && pending.selectionVersion===selectionVersion) return;
     const record=this.controls.get(key);
     const draft=record?.control.inputBox.value;
     const remark=draft?.trim() || '';
-    const request=this.upload(key,undefined,{scmMode,remark}).then(result=>{
-      if(result?.complete===true && draft && (!remark || result.remark===remark) && this.scopeGeneration===scopeGeneration) {
+    const request=this.upload(key,undefined,{scmMode,remark,...(timing && {timing})}).then(result=>{
+      if(result?.complete===true && remark && result.remark===remark && this.scopeGeneration===scopeGeneration) {
         const current=this.controls.get(key);
         if(current?.checkoutPath===record.checkoutPath && current.control.inputBox.value===draft) current.control.inputBox.value='';
         const saved=this.scmUploadDrafts.get(key);
@@ -848,27 +898,39 @@ class ApiSourceUI {
     ]);
     await this.updateScm(key);this.onUpdated?.();if(failure) throw failure;return results;
   }
-  async uploadConfirmed(key, checkoutPath, input, { action = 'upload', checkSelection, onDispatchError } = {}) {
+  async rejectStaleUpload(key,checkoutPath,message,checkedState) {
+    if(this.controls.get(key)?.checkoutPath===checkoutPath && this.workspaces.get(key)?.checkoutPath===checkoutPath) {
+      try {await this.updateScm(key,checkedState);}
+      catch(error) {message+=`。源代码管理刷新失败：${error.message}`;}
+    }
+    throw Object.assign(new Error(message),{code:'API_SOURCE_STALE'});
+  }
+  async uploadConfirmed(key, checkoutPath, input, { action = 'upload-reviewed', checkSelection, onDispatchError, timing } = {}) {
+      timing?.mark('发送前复核');
       const { paths, expectedHashes } = input;
       const scope = this.scopeGeneration;
-      if (this.workspaces.get(key)?.sourceUpload?.enabled === false) throw new Error(UPLOAD_DISABLED);
+      requireUpload(this.workspaces.get(key));
       assertClean(this.vscode, checkoutPath, paths);
       for (const sourcePath of paths) this.editorState?.assertNoConflictingDrafts(key, sourcePath);
       await this.editorState?.flush(key);
       for (const sourcePath of paths) {
-          const current = await this.run(key, 'read', { path: sourcePath, omitEditableContent: true });
-          if (current.sourceHash !== expectedHashes[sourcePath]) {
-              throw Object.assign(new Error(`确认后源码已变化，请重新核对：${sourcePath}`), { code: 'API_SOURCE_STALE' });
+          const current = await this.run(key, 'read', { path: sourcePath, omitEditableContent: true, forUpload: true });
+          if (current.sourceHash !== expectedHashes[sourcePath] ||
+              (input.reviewHashes && current.reviewHash !== input.reviewHashes[sourcePath])) {
+              return this.rejectStaleUpload(key,checkoutPath,`确认后源码已变化，请重新核对：${sourcePath}`);
           }
       }
       if (scope !== this.scopeGeneration || this.workspaces.get(key)?.checkoutPath !== checkoutPath) {
           throw new Error('工作空间或工作区目录已切换，请重试');
       }
       checkSelection?.();
+      requireUpload(this.workspaces.get(key));
+      assertClean(this.vscode, checkoutPath, paths);
+      for (const sourcePath of paths) this.editorState?.assertNoConflictingDrafts(key, sourcePath);
       this.assertUploadIdle(checkoutPath);
       this.activeUploads.add(checkoutPath);
       try {
-          return await this.run(key, action, input);
+          return await this.run(key, action, input, timing);
       } catch (error) {
           onDispatchError?.(error);
           throw error;
@@ -876,37 +938,58 @@ class ApiSourceUI {
           this.activeUploads.delete(checkoutPath);
       }
   }
-  async upload(key, paths, {scmMode,remark=''}={}) {
-    if (this.workspaces.get(key)?.sourceUpload?.enabled === false) throw new Error(UPLOAD_DISABLED);
+  async upload(key, paths, {scmMode,remark='',timing}={}) {
+    timing?.mark('状态检查');
+    requireUpload(this.workspaces.get(key));
     const {selectionVersion,scopeGeneration}=this;
+    const checkout=this.workspaces.get(key).checkoutPath;
+    const staged=new Map(this.stagedFiles(key,checkout));
+    const selectedRows=scmMode==='selected';
+    const group=!!scmMode && !selectedRows;
+    if(selectedRows && !paths?.length)throw new Error('请重新选择要上传的源码');
+    const generation=this.scmGenerations.get(key);
     const state=await this.status(key);
     const files=state.files || [];
-    const staged=scmMode ? new Map(this.stagedFiles(key,state.checkoutPath)) : undefined;
-    const useStaged=scmMode==='auto' && staged.size>0;
+    if(checkout && state.checkoutPath!==checkout)throw new Error('工作区目录已切换，请重新选择 API 源码');
+    if(scmMode)this.scmScope(key,state.checkoutPath,selectionVersion,scopeGeneration);
+    const useStaged=scmMode==='staged' || (scmMode==='auto' && staged.size>0);
+    const changes=new Map(files.map(change=>[change.path,change]));
     let chosen;
-    if(staged) {
-      this.scmScope(key,state.checkoutPath,selectionVersion,scopeGeneration);
+    if(group) {
       const uploadable=files.filter(canStage);
       chosen=useStaged ? [...staged.keys()] : uploadable.filter(change=>!staged.has(change.path)).map(change=>change.path);
-      if(!chosen.length) return this.vscode.window.showInformationMessage('没有可上传的未暂存 API 源码');
-      if(chosen.length>200) throw new Error('一次最多上传 200 个源码，请分批选择需要上传的文件');
-      if(useStaged) {
-        const current=new Map(uploadable.map(change=>[change.path,change.sourceHash]));
-        const outdated=chosen.find(p=>current.get(p)!==staged.get(p));
-        if(outdated) throw new Error(`暂存源码已变化或不可上传，请检查并重新暂存：${outdated}`);
-      }
+      if(!chosen.length) return this.vscode.window.showInformationMessage(useStaged?'暂存区已清空，请重新选择':'没有可上传的未暂存 API 源码');
     } else {
-      chosen=paths?.length ? [...new Set(paths)] : files.filter(isLocalModification).map(change=>change.path);
+      chosen=paths ? [...new Set(paths)] : files.filter(change=>isLocalModification(change) && !change.uploadPending).map(change=>change.path);
     }
     if (!chosen.length) {await this.vscode.window.showInformationMessage('没有可上传的源码修改');return;}
+    const single=!!paths && chosen.length===1;
+    if(scmMode && chosen.length>200) throw new Error('一次最多上传 200 个源码，请分批选择需要上传的文件');
+    if(chosen.some(p=>changes.get(p)?.uploadPending)) throw new Error('所选源码有待回读的原操作，请先核对，不能重复上传');
+    const outdated=new Set();
+    const rejectStage=(p,checked)=>this.rejectStaleUpload(key,state.checkoutPath,
+      `暂存源码已变化或不可上传，请检查并重新暂存：${p}`,checked);
+    for(const p of chosen) {
+      const change=changes.get(p);
+      if(staged.has(p) && (!change || !canStage(change) || change.sourceHash!==staged.get(p)))outdated.add(p);
+    }
+    if(outdated.size && (scmMode || single)) {
+      return rejectStage(outdated.values().next().value,generation===this.scmGenerations.get(key)?state:undefined);
+    }
+    if(selectedRows) {
+      const unavailable=chosen.find(p=>!changes.has(p) || !isLocalModification(changes.get(p)));
+      if(unavailable)throw new Error(`所选源码已变化或不可上传，请刷新后重新选择：${unavailable}`);
+    }
+    if(single)assertClean(this.vscode,state.checkoutPath,chosen);
+    timing?.mark('读取候选');
     const sources=new Map();
-    for(const p of chosen) sources.set(p,await this.run(key,'read',{path:p,omitEditableContent:true}));
-    const modules=staged ? [] : chosen.filter(p=>sources.get(p).metadata?.sourceType==='module-parameter');
+    for(const p of chosen) sources.set(p,await this.run(key,'read',{path:p,omitEditableContent:true,forUpload:true}));
+    const modules=group ? [] : chosen.filter(p=>sources.get(p).metadata?.sourceType==='module-parameter');
     if(modules.length) {
       if(modules.length<chosen.length) {
         const choice=await this.vscode.window.showQuickPick([{label:`模块参数 (${modules.length})`,module:true},{label:`其他源码 (${chosen.length-modules.length})`,module:false}],{title:'选择本次上传范围'});
         if(!choice)return;
-        if(!choice.module)return this.upload(key,chosen.filter(path=>!modules.includes(path)));
+        if(!choice.module)return this.upload(key,chosen.filter(path=>!modules.includes(path)),{timing,scmMode});
       }
       if(!this.onModuleUpload)throw new Error('模块参数上传入口尚未就绪');
       return this.onModuleUpload(key,modules);
@@ -915,72 +998,135 @@ class ApiSourceUI {
     for (const p of chosen) {
       const result=sources.get(p);
       if(result.readonly) throw new Error(`只读源码不能上传：${p}`);
-      if(staged && !Object.hasOwn(API_UPLOAD_TYPES,result.metadata?.sourceType)) throw new Error(`当前源码不可通过源代码管理批量上传：${p}`);
-      if(useStaged && result.sourceHash!==staged.get(p)) {
-        throw new Error(`暂存源码已变化或不可上传，请检查并重新暂存：${p}`);
-      }
+      if(scmMode && !Object.hasOwn(API_UPLOAD_TYPES,result.metadata?.sourceType)) throw new Error(`当前源码不可通过源代码管理批量上传：${p}`);
+      if(staged.has(p) && result.sourceHash!==staged.get(p))outdated.add(p);
       snapshots.set(p,result.sourceHash);
-      entries.push({path:p,name:result.name || p,type:API_UPLOAD_TYPES[result.metadata?.sourceType] || '源码',state:'本地修改'});
+      entries.push({path:p,name:result.name || p,type:API_UPLOAD_TYPES[result.metadata?.sourceType] || '源码',
+        state:outdated.has(p)?'需重新暂存':staged.has(p)?'已暂存':'未暂存'});
     }
-    if(!staged) {
-      const reviewed=await this.reviewUpload(this.vscode,entries,p=>this.diff(key,p,snapshots.get(p)));
+    timing?.mark('审阅');
+    if(!single && !scmMode) {
+      const stagedCount=entries.filter(item=>staged.has(item.path)).length;
+      const reviewed=await this.reviewUpload(this.vscode,entries,p=>this.diff(key,p,snapshots.get(p)),{
+        scopeLabel:paths ? `指定 ${entries.length} 项` : stagedCount
+          ? `默认全选 · 已暂存 ${stagedCount}，其他 ${entries.length-stagedCount}` : `全部可上传项（${entries.length}）`,
+      });
       if(!reviewed?.length) return;
       if(reviewed.some(p=>!snapshots.has(p))) throw new Error('上传选择不属于本次审阅清单');
       chosen=[...new Set(reviewed)];
     }
+    const stale=chosen.find(p=>outdated.has(p));
+    if(stale)return rejectStage(stale);
+    if(single) {
+      const p=chosen[0], source=sources.get(p);
+      if(source.path!==p || !source.baseHash || !source.sourceHash || !source.reviewHash)throw new Error('无法核对指定文件的上传版本，请刷新并重试');
+      await this.diffProvider.open(key,p,{view:'raw',expectedSourceHash:source.sourceHash,expectedBaseHash:source.baseHash});
+    }
     assertClean(this.vscode,state.checkoutPath,chosen);
     for(const p of chosen) this.editorState?.assertNoConflictingDrafts(key,p);
     const expectedHashes=Object.fromEntries(chosen.map(p=>[p,snapshots.get(p)]));
+    const reviewHashes=Object.fromEntries(chosen.map(p=>[p,sources.get(p).reviewHash]));
+    if (chosen.some(p=>!reviewHashes[p])) throw new Error('后端未提供上传审阅绑定，请检查配套工具版本后重试');
     const project=this.workspaces.get(key);
     const projectName=project?.displayName || project?.name || key;
+    const stagedCount=chosen.filter(p=>staged.has(p)).length;
     const target=useStaged ? `${projectName} 暂存区中的全部 ${chosen.length} 个文件`
-      : staged ? `${projectName} 全部 ${chosen.length} 个可上传的未暂存文件` : `${chosen.length} 个已审阅的源码文件`;
+      : group ? `${projectName} 全部 ${chosen.length} 个可上传的未暂存文件`
+      : single ? `${projectName} 的指定文件 ${chosen[0]}${stagedCount?'（已暂存）':''}`
+      : selectedRows ? `${projectName} 指定的 ${chosen.length} 个文件（已暂存 ${stagedCount}，未暂存 ${chosen.length-stagedCount}）`
+      : `${projectName} 已审阅的 ${chosen.length} 个源码文件`;
     const detail=chosen.join('\n')+(remark ? `\n\n上传备注（本地操作记录）\n${remark}` : '');
-    const answer=await this.vscode.window.showWarningMessage(`上传 ${target} 到谷神？`,{modal:true,detail},'上传');
+    const question=`上传 ${target} 到谷神？`;
+    let answer;
+    if(single) {
+      const source=sources.get(chosen[0]);
+      const page=source.metadata?.sourceType==='page';
+      answer=await this.vscode.window.showWarningMessage(question,'上传',...(page?['查看 PAGE 可读差异']:[]),'取消');
+      if(answer==='查看 PAGE 可读差异') {
+        await this.diffProvider.open(key,chosen[0],{expectedSourceHash:source.sourceHash,expectedBaseHash:source.baseHash});
+        answer=await this.vscode.window.showWarningMessage(question,'上传','取消');
+      }
+    } else answer=await this.vscode.window.showWarningMessage(question,{modal:true,detail},'上传');
     if (answer !== '上传') return;
-    const checkSelection = staged ? () => {
-      this.scmScope(key,state.checkoutPath,selectionVersion,scopeGeneration);
+    const checkSelection = () => {
+      if(selectionVersion!==this.selectionVersion || scopeGeneration!==this.scopeGeneration) throw new Error('项目选择已变化，请重新确认');
+      if(scmMode)this.scmScope(key,state.checkoutPath,selectionVersion,scopeGeneration);
       const latest=this.stagedFiles(key,state.checkoutPath);
-      if((latest?.size || 0)!==staged.size || [...staged].some(([p,hash])=>latest?.get(p)!==hash)) throw new Error('暂存区已变化，请重新确认');
-    } : undefined;
+      const changed=group ? (latest?.size || 0)!==staged.size || [...staged].some(([p,hash])=>latest?.get(p)!==hash)
+        : chosen.some(p=>latest?.get(p)!==staged.get(p));
+      if(changed)throw new Error('暂存区已变化，请重新确认');
+    };
+    const operationId=crypto.randomBytes(16).toString('hex');
     const result = await this.uploadConfirmed(key, state.checkoutPath, {
-        paths: chosen, confirm: true, expectedHashes, ...(remark ? { remark } : {}),
+        paths: chosen, confirm: true, expectedHashes, reviewHashes, operationId, ...(remark ? { remark } : {}),
     }, {
-        checkSelection,
+        checkSelection,timing,
         onDispatchError: error => this.showResult(key, 'API 上传结果', [
-            '待核对 · 请查看操作历史和平台状态，避免重复上传', resultError(error),
+            `操作编号：${operationId}`, '待核对 · 请查看操作历史和平台状态，避免重复上传', resultError(error),
         ]),
     });
-    const results=result.results || [];
-    if(useStaged) {
+    const completed=new Set((result.results || []).filter(item=>Object.hasOwn(expectedHashes,item.path) && UPLOAD_DONE.has(item.stage)).map(item=>item.path));
+    if(stagedCount && scopeGeneration===this.scopeGeneration) {
       const latest=this.stagedFiles(key,state.checkoutPath);
-      for(const {path:p,stage} of results) {
-        if(latest && latest.get(p)===staged.get(p) && staged.has(p) && UPLOAD_DONE.has(stage)) latest.delete(p);
+      for(const p of completed) {
+        if(staged.has(p) && latest?.get(p)===staged.get(p))latest.delete(p);
       }
     }
     this.showResult(key,'API 上传结果',[
       ...uploadResultLines(result,chosen),
       remark && !result.remark && '备注未记录，已保留输入',
     ]);
-    await this.updateScm(key);this.onUpdated?.();return result;
-  }
-  async history(key) {
-    const result=await this.run(key,'history',{limit:50});
-    await showReport(this.vscode,'API 操作历史',[
-      `工作区：${key}`, '', '以下是本地持久化的操作回执；UNKNOWN 或已应答但未回读的上传需要核对平台实际状态。', '',
-      '```json',JSON.stringify(result.operations || [],null,2),'```']);
-    const unknown=(result.operations || []).filter(needsUploadVerification);
-    if(unknown.length && await this.vscode.window.showInformationMessage('发现上传结果尚未完成回读的操作，可通过平台核对。','选择核对')==='选择核对') await this.verifyUpload(key,unknown);
+    timing?.mark('SCM');
+    if(scopeGeneration!==this.scopeGeneration || this.workspaces.get(key)?.checkoutPath!==state.checkoutPath)return result;
+    await this.refreshAfterUpload(key,state.checkoutPath,completed,result,operationId,timing);
     return result;
   }
-  async verifyUpload(key,operations) {
-    if(!operations) {const history=await this.run(key,'history',{limit:50});operations=(history.operations || []).filter(needsUploadVerification);}
-    if(!operations.length) return this.vscode.window.showInformationMessage('最近操作中没有需要核对的上传');
+  async refreshAfterUpload(key,checkoutPath,completed,result,operationId,timing) {
+    const refresh=this.updateScm(key);
+    const generation=this.scmGenerations.get(key);
+    try {
+      await refresh;
+      this.onUpdated?.();
+    } catch(error) {
+      // The receipt is final. Do not turn a failed scan into another upload.
+      const record=this.controls.get(key);
+      if(record?.checkoutPath===checkoutPath && this.scmGenerations.get(key)===generation) {
+        record.signature=undefined;
+        record.staging={summaryComplete:false};
+        for(const group of [record.stagedGroup,record.group]) {
+          group.resourceStates=group.resourceStates.filter(row=>!completed.has(identity(row).path));
+        }
+        record.control.count=undefined;
+        record.control.inputBox.placeholder='状态待核对，请刷新源代码管理';
+        this.onStagingChanged?.(key);
+      }
+      if(timing)timing.outcome='SCM刷新失败';
+      const outcome=result.complete===true?'上传已完成':'已收到上传回执';
+      void this.vscode.window.showWarningMessage(`${outcome}，源代码管理刷新失败：${error.message}。请刷新状态并按操作编号 ${result.operationId || operationId} 核对，勿重复上传。`);
+    }
+  }
+  async history(key) {
+    const result=await this.run(key,'history',{limit:50,includePending:true});
+    const unknown=result.pendingUploads;
+    await showReport(this.vscode,'API 操作历史',[
+      `工作区：${key}`, '', '待核对的上传（所有历史）',
+      ...(Array.isArray(unknown) ? [JSON.stringify(unknown,null,2)] : ['无法确认全部未决记录，请检查后端版本。']),
+      '', '近期操作回执（最多 50 条）', '',
+      '```json',JSON.stringify(result.operations || [],null,2),'```']);
+    if(unknown?.length && await this.vscode.window.showInformationMessage('发现待核对的上传或不完整回执。','选择核对')==='选择核对') await this.verifyUpload(key,unknown);
+    return result;
+  }
+  async verifyUpload(key,operations,timing) {
+    if(!operations) operations=(await this.run(key,'history',{pendingOnly:true})).pendingUploads;
+    if(!Array.isArray(operations)) throw new Error('无法取得完整的未决上传记录，请检查配套后端版本，切勿重发');
+    if(!operations.length) return this.vscode.window.showInformationMessage('当前项目没有需要核对的上传');
     const selected=await this.vscode.window.showQuickPick(operations.map(item=>({label:item.operationId,description:item.stage,detail:(item.paths || []).join('、'),operation:item})),{title:'选择要回读核对的上传'});
     if(!selected) return;
     const operation=selected.operation;
-    const result=await this.run(key,operation.kind==='module-upload'?'module-upload':'verify-upload',{...(operation.kind==='module-upload'?{action:'verify'}:{}),operationId:operation.operationId});
+    if(!['upload','module-upload'].includes(operation.kind)) throw new Error(`操作 ${operation.operationId} 回执不完整，请核对原记录，切勿重发`);
+    const result=await this.run(key,operation.kind==='module-upload'?'module-upload':'verify-upload',{...(operation.kind==='module-upload'?{action:'verify'}:{}),operationId:operation.operationId},timing);
     this.showResult(key,'上传回读核对',uploadResultLines({...result,operationId:result.operationId || operation.operationId},result.paths || operation.paths));
+    timing?.mark('SCM');
     await this.updateScm(key);this.onUpdated?.();return result;
   }
   async exportChanges(key) {
@@ -1020,7 +1166,7 @@ class ApiSourceUI {
     this.pagePreparations.set(identity,operation);
     return operation;
   }
-  async refreshScope(value, {showResult=true,waitForPresentation=true}={}) {
+  async refreshScope(value, {showResult=true,waitForPresentation=true,timing}={}) {
     const {key,path:sourcePath}=identity(value);
     if(!key) throw new Error('请选择 API 项目');
     const prefixes=value?.refreshPrefixes ? [...value.refreshPrefixes] : [];
@@ -1043,10 +1189,13 @@ class ApiSourceUI {
       .filter(p=>selectedPrefixes.some(prefix=>p.startsWith(prefix+'/')));
     assertClean(this.vscode,state.checkoutPath,dirtyPaths);
     await this.editorState?.flush(key);
-    const result=await this.run(key,action,selector);this.invalidate(key);this.setIndexResult(key,result.index);
+    const result=await this.run(key,action,selector,timing);this.invalidate(key);
+    this.setIndexResult(key,result.index,{reconciled:action==='refresh' && selectedPrefixes.length>0});
+    timing?.mark('SCM');
     const presentation=this.updateScm(key).then(()=>this.onUpdated?.());
     if(waitForPresentation)await presentation;
     else void presentation.catch(error=>this.vscode.window.showWarningMessage(`源码状态刷新失败：${error.message}`));
+    timing?.mark('呈现');
     if(showResult) this.showResult(key,'API 源码更新结果',sourceSyncLines(result));
     return result;
   }
@@ -1082,16 +1231,16 @@ class ApiSourceUI {
     return result;
   }
   async resolveConflict(key,sourcePath) {
-    const scope=this.scopeGeneration;
+    const scope=this.scopeGeneration,selection=this.selectionVersion;
     const {checkoutPath}=await this.ensureWorkspace(key);
-    const assertCurrentSource=()=>{
-      if(scope!==this.scopeGeneration || this.workspaces.get(key)?.checkoutPath!==checkoutPath) throw new Error('工作空间或工作区目录已切换，请重试');
+    const assertCurrentSource=ownDraft=>{
+      if(scope!==this.scopeGeneration || selection!==this.selectionVersion || this.workspaces.get(key)?.checkoutPath!==checkoutPath) throw new Error('工作空间或工作区目录已切换，请重试');
       if(this.editorState) {
-        this.editorState.assertNoConflictingDrafts(key,sourcePath);
+        this.editorState.assertNoConflictingDrafts(key,sourcePath,[],ownDraft);
         this.editorState.assertNoDirtyDocumentsExcept(key,sourcePath);
       } else assertClean(this.vscode,checkoutPath,[sourcePath]);
     };
-    assertCurrentSource();
+    assertCurrentSource(this.mergeEditor?.find(key,sourcePath)?.uri.toString());
     const conflictTarget={path:sourcePath,summaryOnly:true};
     let inspection=await this.run(key,'conflict',conflictTarget);
     if(inspection.path===sourcePath && inspection.metadata?.pageSource==='batch-export') {
@@ -1114,6 +1263,33 @@ class ApiSourceUI {
     if(current.sourceHash!==inspection.sourceHash) throw new Error('冲突源码已变化，请重新比较');
     const readonly=current.readonly || inspection.readonly;
     const expectedVersions={expectedSourceHash:inspection.sourceHash,expectedRemoteHash:inspection.remoteHash};
+    const apply=async(input,check)=>{
+      await this.editorState?.flush(key);
+      const latest=await this.run(key,'conflict',conflictTarget);
+      assertCurrentSource();
+      check?.();
+      if(latest.sourceHash!==inspection.sourceHash || latest.remoteHash!==inspection.remoteHash ||
+          latest.reviewHash!==inspection.reviewHash || latest.draftHash!==input.expectedDraftHash) {
+        throw new Error('确认期间冲突内容已变化，请重新比较');
+      }
+      const result=await this.run(key,'resolve-conflict',input);
+      if(input.expectedReviewHash && (result.afterHash!==input.expectedCandidateHash ||
+          result.reviewHash!==input.expectedReviewHash || result.uploadState!=='NOT_PERFORMED')) {
+        throw new Error('本地解决回执不完整，请先核对原文件与操作记录，不要重复处理');
+      }
+      this.setIndexResult(key,result.index);
+      const needsIndex=result.index?.complete===false;
+      this.showResult(key,'API 冲突处理结果',[`对象：${sourcePath}`,...receiptLines(result),
+        '本地冲突已处理，未上传',needsIndex && '源码已更新，索引尚未完成，请核对索引诊断并修复']);
+      if(needsIndex)void this.vscode.window.showWarningMessage('本地冲突已处理，索引尚未完成，请核对索引诊断并修复。');
+      await this.updateScm(key);this.onUpdated?.();return result;
+    };
+    if(!readonly && current.metadata?.sourceType!=='module-parameter' && inspection.reviewHash &&
+        this.vscode.workspace.registerFileSystemProvider && this.vscode.workspace.onDidSaveTextDocument) {
+      const {MergeEditor}=require('./merge-editor');
+      this.mergeEditor ||= new MergeEditor(this.vscode,(...args)=>this.run(...args),this.diffProvider,this.editorState);
+      return this.mergeEditor.open(key,inspection,assertCurrentSource,apply);
+    }
     const comparison=await this.diffProvider.open(key,sourcePath,expectedVersions);
     if(comparison.message) void this.vscode.window.showWarningMessage(comparison.message);
     const choices=[
@@ -1138,18 +1314,13 @@ class ApiSourceUI {
       return this.openOriginalSources(key,sourcePath);
     }
     if(await this.vscode.window.showWarningMessage(`确认对 ${sourcePath} 执行“${choice.label}”？`,{modal:true},'确认解决')!=='确认解决') return;
-    await this.editorState?.flush(key);
-    const latest=await this.run(key,'conflict',conflictTarget);
-    assertCurrentSource();
-    if(latest.sourceHash!==inspection.sourceHash || latest.remoteHash!==inspection.remoteHash) throw new Error('确认期间冲突内容已变化，请重新比较');
-    const result=await this.run(key,'resolve-conflict',{
+    return apply({
       path:sourcePath,choice:choice.choice,expectedHash:inspection.sourceHash,expectedRemoteHash:inspection.remoteHash,
+      ...(inspection.reviewHash && {expectedReviewHash:inspection.reviewHash,expectedDraftHash:inspection.draftHash,
+        expectedCandidateHash:choice.choice==='remote'?inspection.remoteHash:inspection.sourceHash}),
     });
-    this.setIndexResult(key,result.index);
-    this.showResult(key,'API 冲突处理结果',[`对象：${sourcePath}`,...receiptLines(result),'本地冲突已处理']);
-    await this.updateScm(key);this.onUpdated?.();return result;
   }
   clear(){this.treeView?.setScope?.(undefined);this.scopeGeneration++;for(const [key,generation] of this.scmGenerations)this.scmGenerations.set(key,generation+1);this.invalidate();this.treeCache.clear();this.treeLoads.clear();this.indexGenerations.clear();this.rootItems=null;for(const {control,refreshTimer} of this.controls.values()) {clearTimeout(refreshTimer);control.dispose();}this.controls.clear();this.sourceChanges.clear();this.stagedChanges.clear();this.scmUploadRequests.clear();this.scmUploadDrafts.clear();this.scmProjects.clear();for(const watcher of this.watchers.values()) watcher.dispose();this.watchers.clear();this.readonlyDocuments.clear();this.indexDiagnostics.clear();this.menuAttempts.clear();this.workspaces.clear();this.sourceNames.clear();this.filters.clear();this.decorationEmitter?.fire();this.refresh();}
-  dispose(){if(this.disposed)return;this.disposed=true;this.clear();this.diffProvider.dispose();this.configurationListener?.dispose();this.emitter?.dispose();this.decorationEmitter?.dispose();}
+  dispose(){if(this.disposed)return;this.disposed=true;this.clear();this.mergeEditor?.dispose();this.diffProvider.dispose();this.configurationListener?.dispose();this.emitter?.dispose();this.decorationEmitter?.dispose();}
 }
 module.exports={ApiSourceUI,READONLY_SCHEME,assertClean,buildCatalogTree,dirtyDocuments,filePath,identity,isStructuredPage,sourceLabel};

@@ -1,4 +1,3 @@
-const path=require('node:path');
 const {showWorkspaceSearch}=require('../workspace-search');
 const {procedureTargetAt,serviceComponentTargetAt,localFunctionDefinitionAt,localFunctionAt,inheritCallAt}=require('../definition');
 const {apiContext,exportAiContext,MAX_CONTEXT_BYTES}=require('../ai-context-export');
@@ -6,7 +5,7 @@ const {registerEditorAssistance}=require('../source/editor-assistance');
 const {decodeIdentity,SCHEME,scriptType}=require('../source/virtual-fs');
 const {SCHEME:DATABASE_SCHEME}=require('../database-source-editor');
 const {SCHEME:SVN_SCHEME}=require('../svn/virtual-fs');
-const {createDocumentSelector}=require('../selector');
+const {createDocumentSelector,sourceFileWorkspace,virtualSourceIdentity}=require('../selector');
 const {navigateInBrowser}=require('../source/browser-navigation');
 const {isWorkspaceKey}=require('../workspace-identity');
 const {workspaceKeyFrom}=require('./project-actions');
@@ -61,21 +60,14 @@ function createApiNavigation({vscode,context,api,selectWorkspace,getWorkspaces,g
     return undefined;
   }
   async function workspaceForDefinition(document,home) {
-    const {scheme,authority,query,fsPath}=document.uri;
+    const {scheme,query,fsPath}=document.uri;
     if (scheme==='file') {
       if (!getWorkspaces) return workspaceForDocument(document);
-      const matches=(await getWorkspaces()).filter(workspace=>workspace.sourceRoots?.some(root=>{
-        if (!root.path) return false;
-        const relative=path.relative(root.path,fsPath);
-        return relative && relative!=='..' && !relative.startsWith('..'+path.sep) && !path.isAbsolute(relative);
-      }));
-      return matches.length===1 ? matches[0] : undefined;
+      return sourceFileWorkspace(await getWorkspaces(),fsPath);
     }
-    const params=new URLSearchParams(query);
-    if (scheme===DATABASE_SCHEME && params.get('home')!==home) return;
-    const mode=scheme===SCHEME ? 'api' : scheme===DATABASE_SCHEME ? 'database' : scheme===SVN_SCHEME ? 'svn' : '';
-    const key=scheme===SCHEME ? decodeIdentity(document.uri).workspaceKey
-      : scheme===READONLY_SCHEME ? params.get('workspaceKey') : mode ? authority : '';
+    const identity=virtualSourceIdentity(document.uri,home);
+    const key=scheme===READONLY_SCHEME ? new URLSearchParams(query).get('workspaceKey') : identity?.workspaceKey;
+    const mode=identity?.sourceMode;
     if (!isWorkspaceKey(key)) return;
     const workspace=getWorkspaces ? (await getWorkspaces()).find(item=>item.workspaceKey===key) : await selectWorkspace(key);
     if (workspace && (!mode || (workspace.sourceMode || 'api')===mode)) return workspace;
@@ -314,6 +306,22 @@ function createApiNavigation({vscode,context,api,selectWorkspace,getWorkspaces,g
     ui.setFilter(workspace.workspaceKey,text,scope);
     if(scope && text.trim() && ui.treeView?.selection?.[0]===value)await ui.treeView.setExpanded?.(true);
   }
+  async function updateIndex(key,{rebuild}) {
+    const result=rebuild ? await run(key,'index',{}) : await run(key,'index-repair');
+    if(result?.workspaceKey!==key || !result.indexGeneration || typeof result.complete!=='boolean'
+        || (!rebuild && !Array.isArray(result.updatedPaths))) {
+      throw new Error('索引结果不完整或项目不匹配，请核对当前项目的索引状态');
+    }
+    ui.setIndexResult(key,result,{reconciled:rebuild});
+    if(!rebuild) {
+      const attempted=result.updatedPaths.length;
+      return vscode.window.showInformationMessage(attempted
+        ? `已检查 ${attempted} 个索引项，剩余 ${result.diagnosticCount} 项诊断`
+        : '当前索引没有待修复项');
+    }
+    if(result.complete===true)await api.markIndexed(key,result.indexGeneration);
+    return vscode.window.showInformationMessage(`索引已更新：${result.objects ?? result.updatedPaths?.length ?? 0} 个对象${result.complete===false?'，存在待处理项':''}`);
+  }
   const commands={
     filterApiSources:value=>filterSourceTree(value),
     filterSourceNode:value=>filterSourceTree(value,true),
@@ -340,22 +348,16 @@ function createApiNavigation({vscode,context,api,selectWorkspace,getWorkspaces,g
       const workspace=await selectWorkspace(key);
       if(!workspace)return;
       if(workspace.sourceMode && workspace.sourceMode!=='api' && legacyAction)return legacyAction(workspace,'reindex');
-      const result=await run(workspace.workspaceKey,'index',{});
-      ui.setIndexResult(workspace.workspaceKey,result);
-      if(result.complete===true)await api.markIndexed(workspace.workspaceKey,result.indexGeneration);
-      return vscode.window.showInformationMessage(`索引已更新：${result.objects ?? result.updatedPaths?.length ?? 0} 个对象${result.complete===false?'，存在待处理项':''}`);
+      if(key && workspace.workspaceKey!==key)throw new Error('当前项目已切换，请重新选择项目');
+      return updateIndex(workspace.workspaceKey,{rebuild:true});
     },
     repairApiIndex:async value=>{
       const {key}=fromElement(value);
       const workspace=await selectWorkspace(key);
       if(!workspace)return;
       if(workspace.sourceMode!=='api')throw new Error('请从 API 项目的索引诊断行执行修复');
-      const result=await run(workspace.workspaceKey,'index-repair');
-      ui.setIndexResult(workspace.workspaceKey,result);
-      const attempted=result.updatedPaths.length;
-      return vscode.window.showInformationMessage(attempted
-        ? `已检查 ${attempted} 个索引项，剩余 ${result.diagnosticCount} 项诊断`
-        : '当前索引没有待修复项');
+      if(workspace.workspaceKey!==key)throw new Error('当前项目已切换，请重新选择索引诊断行');
+      return updateIndex(key,{rebuild:ui.requiresIndexRebuild(key)});
     },
     showApiInheritance:async value=>{
       if(isLegacySource(value))return legacySourceAction('inheritance',value);

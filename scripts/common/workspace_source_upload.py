@@ -35,8 +35,23 @@ def resolve_setting(value, mode, origins):
 
 
 def require_enabled(workspace):
-    if workspace.get("sourceUpload", {}).get("enabled") is False:
+    setting = workspace.get("sourceUpload")
+    if not isinstance(setting, dict) or type(setting.get("enabled")) is not bool:
+        raise CommandError("SOURCE_UPLOAD_UNAVAILABLE", "上传权限待检查，请刷新项目后重试")
+    if not setting["enabled"] or workspace.get("sourceMode") == "database" and not setting.get("origin"):
         raise CommandError("SOURCE_UPLOAD_DISABLED", UPLOAD_DISABLED)
+
+
+def require_live_upload(workspace):
+    """Re-read the registered target and its independent upload switch before dispatch."""
+    from common.workspace_registry import require_workspace_binding
+
+    try:
+        current = require_workspace_binding(workspace, workspace.get("workspaceBinding"))
+    except (ValueError, SystemExit, OSError) as error:
+        raise CommandError("WORKSPACE_BINDING_STALE", "项目绑定已变化或不可用，请刷新后重新审阅") from error
+    require_enabled(current)
+    return current
 
 
 def configure(home, key, payload, hub):

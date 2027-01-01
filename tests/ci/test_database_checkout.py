@@ -101,6 +101,423 @@ class DatabaseCheckoutTest(WorkspaceCase):
         self.sync(pages=[self.page_version("v1", **fields)])
         return self.workspace["checkoutPath"] / self.identity("page")["sourcePath"]
 
+    def save_procedure_for_recovery(self, content="after"):
+        self.sync(procedures=[dict(self.procedure, source_content="before", version_mac="v1")])
+        identity = self.identity("procedure")
+        original = self.local("edit-read", identity)
+        saved = self.local("edit-save", identity, sourceHash=original["sourceHash"], content=content)
+        return identity, self.workspace["workcopyDir"] / identity["sourcePath"], original, saved
+
+    def test_undo_rechecks_content_inside_both_locks(self):
+        identity, target, _, _ = self.save_procedure_for_recovery()
+        held = []
+        lock = legacy_source.file_lock
+
+        @contextmanager
+        def concurrent_change(path, *args, **kwargs):
+            with lock(path, *args, **kwargs):
+                held.append(path.name)
+                if path.name == ".workcopy.lock":
+                    target.write_bytes(b"newer")
+                yield
+
+        with patch.object(legacy_source, "file_lock", concurrent_change):
+            with self.assertRaisesRegex(ValueError, "再次修改"):
+                database_workcopy_edit.undo_last_workcopy_edit(self.workspace, identity["sourcePath"])
+        self.assertEqual(target.read_bytes(), b"newer")
+        self.assertEqual(held[:2], [".source-write.lock", ".workcopy.lock"])
+
+    def test_undo_checks_snapshot_against_operation_and_checkout_target(self):
+        identity, target, _, saved = self.save_procedure_for_recovery()
+        folder = database_workcopy_edit._workcopy_operations_dir(self.workspace)
+        snapshot, = folder.glob("undo-*.json")
+        original = json.loads(snapshot.read_bytes())
+        other = self.workspace["root"] / "notes.txt"
+        after = target.read_bytes()
+        other.write_bytes(after)
+        for change in ({"workspaceKey": "another"}, {"sourcePath": "notes.txt"}, {"sourceId": "other"},
+                       {"operationId": "9" * 32}, {"path": str(other)}, {"beforeBase64": "YWJj",
+                        "beforeHash": hashlib.sha256(b"abc").hexdigest()}):
+            with self.subTest(change=change):
+                snapshot.write_text(json.dumps({**original, **change}), encoding="utf-8")
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    database_workcopy_edit.undo_last_workcopy_edit(self.workspace, identity["sourcePath"])
+                self.assertEqual(target.read_bytes(), after)
+                self.assertEqual(other.read_bytes(), after)
+        with self.assertRaises(ValueError):
+            database_workcopy_edit.get_workcopy_operation(self.workspace, snapshot.stem)
+        self.assertEqual(original["operationId"], saved["operationId"])
+
+    def test_receipt_failure_reports_saved_bytes_without_advertising_an_unavailable_undo(self):
+        atomic = database_workcopy_edit.atomic_text
+
+        def no_snapshot(path, text):
+            if path.name.startswith("undo-"):
+                raise PermissionError("private driver detail")
+            return atomic(path, text)
+
+        with patch.object(database_workcopy_edit, "atomic_text", side_effect=no_snapshot):
+            identity, target, _, saved = self.save_procedure_for_recovery()
+        self.assertEqual(saved["sourceHash"], hashlib.sha256(target.read_bytes()).hexdigest())
+        self.assertEqual((saved["localWrite"], saved["receiptStatus"]), ("VERIFIED", "PARTIAL"))
+        self.assertIn("撤销快照", saved["receiptWarning"])
+        self.assertNotIn("private driver detail", json.dumps(saved))
+        journal = database_workcopy_edit.get_workcopy_operation(self.workspace, saved["operationId"])
+        self.assertEqual(journal["receiptStatus"], "PARTIAL")
+        self.assertEqual([step["action"] for step in saved["recoveryActions"]], ["inspect-workcopy-operation"])
+        with patch.object(database_workcopy_edit, "atomic_text", side_effect=OSError("disk full")):
+            last = self.local("edit-save", identity, sourceHash=saved["sourceHash"], content="last")
+        self.assertEqual(target.read_bytes(), b"last")
+        self.assertEqual((last["localWrite"], last["receiptStatus"]), ("VERIFIED", "PARTIAL"))
+        self.assertIn("操作回执", last["receiptWarning"])
+        self.assertEqual(last["recoveryActions"], [])
+        self.assertNotIn("disk full", str(last))
+
+    def test_recovery_commands_verify_original_operation_and_only_preview_undo(self):
+        identity, target, original, saved = self.save_procedure_for_recovery()
+        before_preview = target.read_bytes()
+        inspect, preview = saved["recoveryActions"]
+        self.assertEqual(inspect["command"], "legacy-source workcopy-operation")
+        self.assertEqual(preview["command"], "legacy-source workcopy-undo-preview")
+        self.assertEqual(preview["args"]["operationId"], saved["operationId"])
+        record = self.local("workcopy-operation", inspect["args"])
+        self.assertTrue(record["matchesAfter"])
+        self.assertNotIn("beforeBase64", record)
+        self.assertEqual(record["operationId"], saved["operationId"])
+        with self.assertRaises(ValueError):
+            self.local("workcopy-operation", {**inspect["args"], "workspaceKey": "another"})
+        undo = self.local("workcopy-undo-preview", preview["args"])
+        self.assertEqual(target.read_bytes(), before_preview)
+        self.assertEqual(undo["candidateSourceHash"], original["sourceHash"])
+        self.assertEqual(undo["candidate"]["content"], original["content"])
+        self.assertEqual(undo["candidate"]["sourceHash"], saved["sourceHash"])
+        # The restoration goes through the normal provider preview and checked save.
+        verified = self.local("edit-preview", undo["candidate"])
+        self.assertEqual(verified["candidateSourceHash"], original["sourceHash"])
+        self.local("edit-save", undo["candidate"], candidateSourceHash=verified["candidateSourceHash"])
+        self.assertEqual(self.local("edit-read", identity)["sourceHash"], original["sourceHash"])
+        self.assertFalse(self.local("workcopy-operation", inspect["args"])["matchesAfter"])
+        with self.assertRaises(ValueError):
+            self.local("workcopy-undo-preview", preview["args"])
+
+    def test_public_undo_binds_latest_operation_even_if_content_returns_to_same_hash(self):
+        identity, target, original, first = self.save_procedure_for_recovery()
+        undo = self.local("workcopy-undo-preview", first["recoveryActions"][1]["args"])
+        approved = self.local("edit-preview", undo["candidate"])
+        later = self.local("edit-save", identity, content="intermediate", sourceHash=first["sourceHash"])
+        newest = self.local("edit-save", identity, content="after", sourceHash=later["sourceHash"])
+        self.assertEqual(newest["sourceHash"], first["sourceHash"])
+        self.assertNotEqual(newest["operationId"], first["operationId"])
+        with self.assertRaisesRegex(ValueError, "最近一次操作"):
+            self.local("edit-save", undo["candidate"], candidateSourceHash=approved["candidateSourceHash"])
+        with self.assertRaisesRegex(ValueError, "最近一次操作"):
+            self.local("edit-preview", undo["candidate"])
+        self.assertEqual(target.read_bytes(), b"after")
+        self.assertEqual(undo["candidate"]["undoOperationId"], first["operationId"])
+        latest = self.local("workcopy-undo-preview", newest["recoveryActions"][1]["args"])
+        self.assertEqual(latest["candidate"]["content"], "intermediate")
+        result = self.local("edit-save", latest["candidate"], candidateSourceHash=latest["candidateSourceHash"])
+        self.assertEqual(result["undoneOperationId"], newest["operationId"])
+        self.assertEqual(target.read_bytes(), b"intermediate")
+        self.assertNotEqual(result["sourceHash"], original["sourceHash"])
+
+    def test_recovery_preview_and_save_reject_wrong_project_even_with_identical_source(self):
+        identity, target, _, saved = self.save_procedure_for_recovery()
+        undo = self.local("workcopy-undo-preview", saved["recoveryActions"][1]["args"])
+        self.tool("workspace-create", payload={"sourceMode": "database", "name": "Other", "id": "other"})
+        self.workspace = gusen_hub.resolve_workspace(gusen_hub.load_config(), "other")
+        self.conn = self.enterContext(closing(legacy_source.connect_index_for_workspace(self.workspace)))
+        self.key = "other"
+        other_identity, other_target, _, matching = self.save_procedure_for_recovery()
+        self.assertEqual(identity, other_identity)
+        self.assertEqual(saved["sourceHash"], matching["sourceHash"])
+        self.assertNotEqual(target, other_target)
+        for command in ["edit-preview", "edit-save"]:
+            for candidate in (undo["candidate"], {**identity, "workspaceKey": "fixture-database",
+                              "sourceHash": saved["sourceHash"], "content": "before"}):
+                with self.subTest(command=command, fields=sorted(candidate)):
+                    with self.assertRaisesRegex(ValueError, "工作区"):
+                        self.local(command, candidate, candidateSourceHash=undo["candidateSourceHash"])
+                    self.assertEqual(other_target.read_bytes(), b"after")
+                    self.assertEqual(target.read_bytes(), b"after")
+
+    def test_partial_receipts_cannot_reactivate_an_old_undo_after_same_content_is_saved_again(self):
+        identity, target, _, saved = self.save_procedure_for_recovery()
+        args = saved["recoveryActions"][1]["args"]
+        undo = self.local("workcopy-undo-preview", args)
+        atomic = database_workcopy_edit.atomic_text
+
+        def missing_slot(path, text):
+            if path.name.startswith("undo-"):
+                raise PermissionError("cannot replace undo")
+            return atomic(path, text)
+
+        with patch.object(database_workcopy_edit, "atomic_text", side_effect=missing_slot):
+            changed = self.local("edit-save", identity, content="middle", sourceHash=saved["sourceHash"])
+            latest = self.local("edit-save", identity, content="after", sourceHash=changed["sourceHash"])
+        for result in (changed, latest):
+            self.assertEqual(result["receiptStatus"], "PARTIAL")
+            self.assertEqual([item["action"] for item in result["recoveryActions"]], ["inspect-workcopy-operation"])
+        self.assertEqual(latest["sourceHash"], saved["sourceHash"])
+        # The original operation still describes the same bytes but no longer owns the undo slot.
+        self.assertTrue(self.local("workcopy-operation", saved["recoveryActions"][0]["args"])["matchesAfter"])
+        for command, body in (("workcopy-undo-preview", args), ("edit-preview", undo["candidate"]),
+                              ("edit-save", {**undo["candidate"], "candidateSourceHash": undo["candidateSourceHash"]})):
+            with self.subTest(command=command), self.assertRaisesRegex(ValueError, "再次修改|文件版本"):
+                self.local(command, body)
+            self.assertEqual(target.read_bytes(), b"after")
+        with self.assertRaisesRegex(ValueError, "再次修改|文件版本"):
+            database_workcopy_edit.undo_last_workcopy_edit(self.workspace, identity["sourcePath"])
+        self.assertEqual(target.read_bytes(), b"after")
+
+    def test_replacing_file_with_identical_content_invalidates_undo_even_if_mtime_is_preserved(self):
+        identity, target, _, saved = self.save_procedure_for_recovery()
+        stat = target.stat()
+        other = target.with_name("replacement")
+        other.write_bytes(target.read_bytes())
+        os.utime(other, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        os.replace(other, target)
+        self.assertNotEqual(file_stamp(stat), file_stamp(target.stat()))
+        with self.assertRaisesRegex(ValueError, "再次修改|文件版本"):
+            self.local("workcopy-undo-preview", saved["recoveryActions"][1]["args"])
+        self.assertEqual(self.local("edit-read", identity)["content"], "after")
+
+    def test_undo_rejects_substituted_text_or_missing_evidence_before_any_write(self):
+        _, target, _, saved = self.save_procedure_for_recovery()
+        undo = self.local("workcopy-undo-preview", saved["recoveryActions"][1]["args"])
+        for payload in ({**undo["candidate"], "content": "replacement",
+                         "candidateSourceHash": hashlib.sha256(b"replacement").hexdigest()},
+                        undo["candidate"], {**undo["candidate"], "undoOperationId": None,
+                                            "candidateSourceHash": undo["candidateSourceHash"]},
+                        {**undo["candidate"], "candidateSourceHash": undo["candidateSourceHash"],
+                         "workspaceKey": ""}):
+            with self.subTest(fields=sorted(payload)):
+                with self.assertRaises(ValueError):
+                    self.local("edit-save", payload)
+                self.assertEqual(target.read_bytes(), b"after")
+        self.assertEqual(self.local("workcopy-undo-preview", saved["recoveryActions"][1]["args"]), undo)
+
+    def test_public_undo_of_expansion_reactivates_only_the_reviewed_marker(self):
+        row = {**self.procedure, "source_content": "return @inherit();\n", "version_mac": "v1",
+               "product_source_content": "#return('product');"}
+        self.sync(procedures=[row])
+        identity = self.identity("procedure")
+        baseline = lambda: database_checkout.require(self.workspace, row)
+        target = self.workspace["checkoutPath"] / identity["sourcePath"]
+        changed = "local();\nreturn @inherit();\n"
+        self.local("edit-save", identity, sourceHash=self.local("edit-read", identity)["sourceHash"], content=changed)
+        expansion = self.local("edit-read", identity, materializeInheritedProcedure=True)
+        saved = self.local("edit-save", identity, sourceHash=expansion["sourceHash"], content="edited_body();",
+                           materializeInheritedProcedure=True, controlFlowConfirmed=True,
+                           expectedProductHash=expansion["productHash"])
+        args = saved["recoveryActions"][1]["args"]
+        with self.assertRaisesRegex(ValueError, "控制流"):
+            self.local("workcopy-undo-preview", args)
+        undo = self.local("workcopy-undo-preview", args, controlFlowConfirmed=True)
+        self.assertEqual(undo["candidate"]["content"], changed)
+        with self.assertRaisesRegex(ValueError, "继承标记"):
+            self.local("edit-preview", identity, sourceHash=saved["sourceHash"], content=changed)
+        with self.assertRaises(ValueError):
+            self.local("edit-preview", undo["candidate"], content="return @inherit();")
+        verified = self.local("edit-preview", undo["candidate"])
+        restored = self.local("edit-save", undo["candidate"], candidateSourceHash=verified["candidateSourceHash"])
+        self.assertEqual(target.read_bytes(), changed.encode())
+        self.assertIsNone(baseline().materialized_from)
+        self.assertEqual("preserve", self.local("publish-preview", identity, compareMirror=True)["procedureInheritance"]["mode"])
+        redo = self.local("workcopy-undo-preview", restored["recoveryActions"][1]["args"], controlFlowConfirmed=True)
+        repeated = self.local("edit-save", redo["candidate"], candidateSourceHash=redo["candidateSourceHash"])
+        self.assertEqual(target.read_bytes(), b"edited_body();")
+        self.assertEqual("materialize", self.local("publish-preview", identity, compareMirror=True)["procedureInheritance"]["mode"])
+        stale = self.local("workcopy-undo-preview", repeated["recoveryActions"][1]["args"], controlFlowConfirmed=True)
+        self.sync(procedures=[{**row, "product_source_content": "#return('changed');"}])
+        with self.assertRaisesRegex(ValueError, "继承依据|产品源码"):
+            self.local("edit-save", stale["candidate"], candidateSourceHash=stale["candidateSourceHash"])
+        self.assertEqual(target.read_bytes(), b"edited_body();")
+
+    def test_public_undo_of_revert_rechecks_both_layers_when_restoring_expanded_procedure(self):
+        row = {**self.procedure, "source_content": "@inherit();", "version_mac": "v1",
+               "product_source_content": "product_body();"}
+        self.sync(procedures=[row])
+        identity = self.identity("procedure")
+        expansion = self.local("edit-read", identity, materializeInheritedProcedure=True)
+        self.local("edit-save", identity, sourceHash=expansion["sourceHash"], content="edited_body();",
+                   materializeInheritedProcedure=True, expectedProductHash=expansion["productHash"])
+        preview = self.local("revert-preview", identity)
+        result = self.local("revert-confirm", identity, reviewId=preview["reviewId"])
+        undo = self.local("workcopy-undo-preview", result["recoveryActions"][1]["args"])
+        verified = self.local("edit-preview", undo["candidate"])
+        self.local("edit-save", undo["candidate"], candidateSourceHash=verified["candidateSourceHash"])
+        self.assertEqual(self.local("edit-read", identity)["content"], "edited_body();")
+        self.assertEqual(self.local("publish-preview", identity, compareMirror=True)["procedureInheritance"],
+                         {"mode": "materialize", "productHash": expansion["productHash"]})
+
+    def test_inheritance_transition_cannot_change_only_the_file_or_only_the_basis_on_write_error(self):
+        row = {**self.procedure, "source_content": "@inherit();", "version_mac": "v1",
+               "product_source_content": "product_body();"}
+        self.sync(procedures=[row])
+        identity = self.identity("procedure")
+        expansion = self.local("edit-read", identity, materializeInheritedProcedure=True)
+        target = self.workspace["checkoutPath"] / identity["sourcePath"]
+        payload = {**identity, "materializeInheritedProcedure": True, "expectedProductHash": expansion["productHash"],
+                   "sourceHash": expansion["sourceHash"], "content": "edited_body();"}
+
+        def check_io_failure(candidate):
+            before = target.read_bytes()
+            basis = database_checkout.require(self.workspace, row)
+            replace = os.replace
+
+            def fail_replacement(source, dest):
+                if dest == target:
+                    raise OSError("disk failure")
+                return replace(source, dest)
+
+            for name, fault in (("basis", patch.object(database_checkout, "write", side_effect=OSError("disk failure"))),
+                                ("source", patch("os.replace", side_effect=fail_replacement))):
+                with self.subTest(failure=name), fault:
+                    with self.assertRaisesRegex(OSError, "disk failure"):
+                        self.local("edit-save", candidate)
+                self.assertEqual(target.read_bytes(), before)
+                self.assertEqual(database_checkout.require(self.workspace, row), basis)
+
+        check_io_failure(payload)
+        result = self.local("edit-save", payload)
+        undo = self.local("workcopy-undo-preview", result["recoveryActions"][1]["args"])
+        candidate = {**undo["candidate"], "candidateSourceHash": undo["candidateSourceHash"]}
+        check_io_failure(candidate)
+        self.local("edit-save", candidate)
+        self.assertEqual(target.read_bytes(), row["source_content"].encode())
+
+    def prepare_expanded_revert(self):
+        row = {**self.procedure, "source_content": "@inherit();", "version_mac": "v1",
+               "product_source_content": "product_body();"}
+        self.sync(procedures=[row])
+        identity = self.identity("procedure")
+        expansion = self.local("edit-read", identity, materializeInheritedProcedure=True)
+        saved = self.local("edit-save", identity, sourceHash=expansion["sourceHash"], content="edited_body();",
+                           materializeInheritedProcedure=True, expectedProductHash=expansion["productHash"])
+        revert = self.local("revert-preview", identity)
+        return row, identity, Path(saved["path"]), revert["reviewId"], saved["recoveryActions"][1]["args"]
+
+    def test_revert_requires_successful_basis_change_and_preserves_previous_undo_on_error(self):
+        row, identity, target, review_id, args = self.prepare_expanded_revert()
+        baseline = database_checkout.require(self.workspace, row)
+        self.assertIsNotNone(baseline.materialized_from)
+        for operation in ("basis", "index"):
+            with self.subTest(operation=operation):
+                fail = (patch.object(database_checkout, "write", side_effect=OSError("basis"))
+                        if operation == "basis" else patch.object(legacy_source, "_index_database_details",
+                                                                side_effect=OSError("index")))
+                with fail, self.assertRaisesRegex(OSError, operation):
+                    self.local("revert-confirm", identity, reviewId=review_id)
+                self.assertEqual(target.read_bytes(), b"edited_body();")
+                self.assertEqual(database_checkout.require(self.workspace, row), baseline)
+                self.assertEqual(self.local("publish-preview", identity, compareMirror=True)["procedureInheritance"]["mode"],
+                                 "materialize")
+                if operation == "basis":
+                    self.assertEqual(self.local("workcopy-undo-preview", args)["candidate"]["content"], "@inherit();")
+        saved = self.local("revert-confirm", identity, reviewId=review_id)
+        self.assertEqual(target.read_bytes(), b"@inherit();")
+        self.assertIsNone(database_checkout.require(self.workspace, row).materialized_from)
+        self.assertEqual(self.local("workcopy-undo-preview", saved["recoveryActions"][1]["args"])["candidate"]["content"],
+                         "edited_body();")
+
+    def test_inheritance_rollback_interruption_preserves_backup_blocks_next_edit_and_can_recover(self):
+        from common import source_store
+
+        row, identity, target, review_id, args = self.prepare_expanded_revert()
+        before = database_checkout.require(self.workspace, row)
+        replace = os.replace
+
+        def blocked(source, dest):
+            if dest == target:
+                raise PermissionError("source busy")
+            if Path(source).name.startswith("backup-") and dest == database_checkout._path(self.workspace, row):
+                raise PermissionError("baseline busy")
+            return replace(source, dest)
+
+        with patch("os.replace", side_effect=blocked), self.assertRaisesRegex(OSError, "尚未恢复") as error:
+            self.local("revert-confirm", identity, reviewId=review_id)
+        self.assertEqual(target.read_bytes(), b"edited_body();")
+        self.assertTrue(database_checkout._path(self.workspace, row).is_file())
+        causes = []
+        failure = error.exception
+        while failure is not None:
+            causes.append(str(failure))
+            failure = failure.__context__
+        self.assertIn("source busy", causes)
+        self.assertIn("baseline busy", causes)
+        with self.assertRaisesRegex(ValueError, "尚未恢复"):
+            self.local("edit-save", identity, sourceHash=hashlib.sha256(target.read_bytes()).hexdigest(), content="new")
+        with self.assertRaisesRegex(ValueError, "尚未恢复"):
+            self.local("workcopy-undo-preview", args)
+        self.assertEqual(target.read_bytes(), b"edited_body();")
+        with legacy_source.file_lock(self.workspace["contextDir"] / ".source-write.lock"):
+            source_store.recover(self.conn, self.workspace)
+        self.assertEqual(database_checkout.require(self.workspace, row), before)
+        self.assertEqual(target.read_bytes(), b"edited_body();")
+        self.assertEqual(self.local("workcopy-undo-preview", args)["candidate"]["content"], "@inherit();")
+        self.assertFalse(list((self.workspace["indexPath"].parent / "source-transactions").iterdir()))
+
+    def test_checkout_files_save_failure_at_index_rolls_back_canonical_source_and_preserves_index(self):
+        identity, target, _, saved = self.save_procedure_for_recovery()
+        def versions():
+            return [tuple(row) for row in self.conn.execute(
+                "SELECT source_record_id, source_hash FROM source_body_content ORDER BY source_record_id, source_hash"
+            )]
+        before = versions()
+        self.assertIn((identity["recordId"], saved["sourceHash"]), before)
+        with patch.object(legacy_source, "_index_database_details", side_effect=OSError("index unavailable")):
+            with self.assertRaisesRegex(OSError, "index unavailable"):
+                self.local("edit-save", identity, sourceHash=saved["sourceHash"], content="pending")
+        self.assertEqual(target.read_bytes(), b"after")
+        self.assertEqual(versions(), before)
+        self.assertEqual(self.conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertFalse(list((self.workspace["indexPath"].parent / "source-transactions").iterdir()))
+        result = self.local("edit-save", identity, sourceHash=saved["sourceHash"], content="retry")
+        self.assertIn((identity["recordId"], result["sourceHash"]), versions())
+
+    def test_checkout_files_save_rechecks_external_edit_while_windows_replace_waits(self):
+        identity, target, _, saved = self.save_procedure_for_recovery()
+        replace = os.replace
+
+        def later_edit(source, dest):
+            if dest == target:
+                target.write_bytes(b"unrelated later work")
+                error = PermissionError("in use")
+                error.winerror = 32
+                raise error
+            return replace(source, dest)
+
+        with patch("os.replace", side_effect=later_edit), patch("common.persistence.time.sleep") as wait:
+            with self.assertRaisesRegex(ValueError, "本地源码已变化"):
+                self.local("edit-save", identity, sourceHash=saved["sourceHash"], content="pending")
+        wait.assert_called_once()
+        self.assertEqual(target.read_bytes(), b"unrelated later work")
+        self.assertFalse(list((self.workspace["indexPath"].parent / "source-transactions").iterdir()))
+
+    def test_damaged_history_aborts_sync_preserving_local_edit_baselines_and_index(self):
+        row = {**self.procedure, "source_content": "remote();", "version_mac": "v1"}
+        self.sync(pages=[self.page_version("v1")], procedures=[row])
+        identity = self.identity("procedure")
+        target = self.workspace["checkoutPath"] / identity["sourcePath"]
+        self.local("edit-save", identity, sourceHash=self.local("edit-read", identity)["sourceHash"], content="local();")
+        baseline = database_checkout._path(self.workspace, row)
+        baseline.write_bytes(baseline.read_bytes() + b"broken history")
+
+        def state():
+            files = {str(f): f.read_bytes() for root in (self.workspace["checkoutPath"],
+                     database_checkout.baseline_root(self.workspace)) for f in root.rglob("*") if f.is_file()}
+            records = [tuple(r) for r in self.conn.execute("SELECT * FROM gusen_source_record ORDER BY record_id")]
+            sync = [tuple(r) for r in self.conn.execute("SELECT * FROM gusen_sync_state ORDER BY state_key")]
+            return files, records, sync
+
+        before = state()
+        with self.assertRaisesRegex(ValueError, "历史损坏"):
+            self.sync(pages=[self.page_version("v2")], procedures=[{**row, "source_content": "changed();", "version_mac": "v2"}])
+        self.assertEqual(state(), before)
+        self.assertEqual(target.read_bytes(), b"local();")
+        self.assertEqual(self.conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
     def test_checkout_files_unchanged_projection_and_unmanaged_files_survive(self):
         raw = self.prepare_page(sql="select 1")
         script = raw.parent / "scripts" / "compScript.vm"
@@ -116,6 +533,81 @@ class DatabaseCheckoutTest(WorkspaceCase):
         self.assertEqual(b"unmanaged", other.read_bytes())
         self.assertFalse(obsolete.exists())
         self.assertEqual("v2", json.loads(raw.read_bytes())["title"])
+
+    def test_checkout_files_retires_only_verified_scripts_missing_from_local_model(self):
+        raw = self.prepare_page(sql="select 1")
+        script = raw.parent / "scripts" / "sql.sql"
+        note = script.with_name("notes.sql")
+        note.write_text("keep", encoding="utf-8")
+        draft = json.loads(raw.read_bytes())
+        del draft["sql"]
+        raw.write_text(json.dumps(draft), encoding="utf-8")
+        self.sync(pages=[self.page_version("v2")])
+        self.assertFalse(script.exists())
+        self.assertEqual("keep", note.read_text(encoding="utf-8"))
+
+    def test_checkout_files_case_only_projection_change_keeps_output(self):
+        raw = self.prepare_page(tabs=[{"id": "Foo", "sql": "select 1"}])
+        self.sync(pages=[self.page_version("v2", tabs=[{"id": "foo", "sql": "select 2"}])])
+        script = raw.parent / "scripts" / "foo.sql.sql"
+        self.assertEqual("select 2", script.read_text(encoding="utf-8"))
+        self.assertEqual(1, len(list(script.parent.glob("*.sql"))))
+
+    def test_checkout_files_later_save_does_not_get_sync_receipt(self):
+        from common.database_sync_receipts import verify_versions
+        raw = self.prepare_page()
+        draft = self.page_version("later save")["source_content"].encode()
+        update = legacy_source.update_checkout_file
+
+        def save_after_update(path, content, **kwargs):
+            result = update(path, content, **kwargs)
+            if path == raw:
+                raw.write_bytes(draft)
+            return result
+
+        with patch.object(legacy_source, "update_checkout_file", side_effect=save_after_update):
+            self.sync(pages=[self.page_version("v2")])
+        self.assertEqual(draft, raw.read_bytes())
+        proof = {"path": str(raw), "sourceHash": hashlib.sha256(draft).hexdigest()}
+        self.assertEqual([], verify_versions(self.workspace, [proof], {}))
+        self.assertEqual(1, len(self.changes()))
+
+    def test_checkout_files_index_read_denied_rolls_back_instead_of_publishing_empty_index(self):
+        raw = self.prepare_page()
+        before = raw.read_bytes()
+        index = legacy_source._database_index_payload
+
+        def locked_index(*args):
+            denied = PermissionError("busy")
+            denied.winerror = 32
+            with patch.object(Path, "read_bytes", side_effect=denied), patch("common.persistence.time.sleep"):
+                return index(*args)
+
+        with patch.object(legacy_source, "_database_index_payload", side_effect=locked_index):
+            with self.assertRaisesRegex(PermissionError, "读取本地源码"):
+                self.sync(pages=[self.page_version("v2")])
+        self.assertEqual(before, raw.read_bytes())
+        self.assertEqual("v1", database_checkout.read(self.workspace, self.page).version)
+
+    def test_checkout_files_recovery_conflict_does_not_block_independent_rollback(self):
+        from common import source_store
+        raw = self.prepare_page()
+        script = raw.parent / "scripts" / "compScript.vm"
+        before = raw.read_bytes()
+        with self.assertRaisesRegex(ValueError, "新的本地修改"):
+            with source_store.source_transaction(self.conn, self.workspace):
+                source_store.update_checkout_file(raw, b"pending")
+                source_store.update_checkout_file(script, b"generated")
+                script.write_bytes(b"later edit")
+                raise RuntimeError("index failed")
+        self.assertEqual(before, raw.read_bytes())
+        self.assertEqual(b"later edit", script.read_bytes())
+        with self.assertRaisesRegex(ValueError, "尚未恢复"):
+            legacy_source_read.local_changes(self.workspace)
+        script.write_bytes(b"generated")
+        source_store.recover(self.conn, self.workspace)
+        self.assertEqual(b"return 1;", script.read_bytes())
+        self.assertEqual([], self.changes())
 
     def test_checkout_files_rollback_handles_removed_changed_and_added_projections(self):
         raw = self.prepare_page(sql="select 1")
@@ -191,6 +683,25 @@ class DatabaseCheckoutTest(WorkspaceCase):
         self.assertEqual(b"edited", script.read_bytes())
         self.assertEqual("v2", database_checkout.read(self.workspace, self.page).version)
 
+    def test_baseline_deletion_receipt_requires_original_version_and_absent_file(self):
+        from common.database_sync_receipts import verify_versions
+
+        self.prepare_page()
+        baseline = database_checkout._path(self.workspace, self.page)
+        previous = file_stamp(baseline.lstat())
+        self.sync(pages=[self.page_version("v2")])
+        stamp = file_stamp(baseline.lstat())
+        content = baseline.read_bytes()
+        self.assertNotEqual(previous, stamp)
+        self.sync()
+        self.assertFalse(baseline.exists())
+        entry = {"path": str(baseline), "sourceHash": None, "before": stamp}
+        self.assertEqual([str(baseline)], verify_versions(self.workspace, [entry], {}))
+        for invalid in (previous, None):
+            self.assertEqual([], verify_versions(self.workspace, [{**entry, "before": invalid}], {}))
+        baseline.write_bytes(content)
+        self.assertEqual([], verify_versions(self.workspace, [entry], {}))
+
     def test_checkout_files_scope_removal_keeps_unregistered_files(self):
         raw = self.prepare_page()
         other = raw.parent / "scripts" / "notes.js"
@@ -199,6 +710,44 @@ class DatabaseCheckoutTest(WorkspaceCase):
         self.assertFalse(raw.exists())
         self.assertEqual(b"keep", other.read_bytes())
         self.assertEqual([], self.changes())
+
+    def test_checkout_files_scope_removal_preserves_edit_during_projection_cleanup(self):
+        raw = self.prepare_page()
+        script = raw.parent / "scripts" / "compScript.vm"
+        draft = self.page_version("late edit")["source_content"].encode()
+        update = legacy_source.update_checkout_file
+
+        def save_after_projection(path, content, **kwargs):
+            result = update(path, content, **kwargs)
+            if path == script and content is None:
+                raw.write_bytes(draft)
+            return result
+
+        with patch.object(legacy_source, "update_checkout_file", side_effect=save_after_projection):
+            with self.assertRaisesRegex(ValueError, "本地源码已变化"):
+                self.sync()
+        self.assertEqual(draft, raw.read_bytes())
+        self.assertEqual(b"return 1;", script.read_bytes())
+        self.assertEqual("v1", database_checkout.read(self.workspace, self.page).version)
+        self.assertEqual(1, len(self.changes()))
+
+    def test_checkout_files_move_preserves_edit_at_old_path(self):
+        raw = self.prepare_page()
+        draft = self.page_version("late edit")["source_content"].encode()
+        write = legacy_source.write_source
+
+        def save_after_move(*args, **kwargs):
+            result = write(*args, **kwargs)
+            raw.write_bytes(draft)
+            return result
+
+        moved = dict(self.page_version("v2"), source_name="Moved page")
+        with patch.object(legacy_source, "write_source", side_effect=save_after_move):
+            with self.assertRaisesRegex(ValueError, "本地源码已变化"):
+                self.sync(pages=[moved])
+        self.assertEqual(draft, raw.read_bytes())
+        self.assertEqual([raw], list(self.workspace["checkoutPath"].rglob("raw.json")))
+        self.assertEqual("v1", database_checkout.read(self.workspace, self.page).version)
 
     def test_checkout_files_recovery_keeps_later_edits_and_backup(self):
         from common import source_store
@@ -288,6 +837,27 @@ class DatabaseCheckoutTest(WorkspaceCase):
         self.assertEqual(b"return 1;", script.read_bytes())
         self.assertEqual("v1", database_checkout.read(self.workspace, self.page).version)
         self.assertEqual("v1", self.conn.execute("SELECT version_mac FROM gusen_source_record").fetchone()[0])
+
+    def test_checkout_files_discard_rechecks_draft_after_confirmation(self):
+        raw = self.prepare_page()
+        identity = self.identity("page")
+        raw.write_text(self.page_version("draft")["source_content"], encoding="utf-8")
+        self.sync()
+        change, = self.changes()
+        request = {**identity, "sourceHash": change["sourceHash"]}
+        cleanup = legacy_source.remove_source_path
+        later = self.page_version("saved after confirmation")["source_content"].encode()
+
+        def save_before_cleanup(*args, **kwargs):
+            raw.write_bytes(later)
+            return cleanup(*args, **kwargs)
+
+        with patch.object(legacy_source, "remove_source_path", side_effect=save_before_cleanup):
+            with self.assertRaisesRegex(ValueError, "本地源码已变化"):
+                database_workcopy_edit.run(self.workspace, self.config, "excluded-discard", request)
+        self.assertEqual(later, raw.read_bytes())
+        self.assertEqual("v1", database_checkout.read(self.workspace, self.page).version)
+        self.assertTrue(self.changes()[0]["outOfScope"])
 
     def test_excluded_page_review_export_and_transactional_discard(self):
         original = '{"pageId":"PG","pageType":1}'
@@ -471,6 +1041,23 @@ class DatabaseCheckoutTest(WorkspaceCase):
             (journal / f"{key}.json.{suffix}").write_text(json.dumps(evidence), encoding="utf-8")
         return operation_id
 
+    def test_checkout_does_not_duplicate_repeated_procedure_statements(self):
+        self.sync(procedures=[dict(self.procedure, source_content="a();\na();\na();\n\n", version_mac="1")])
+        path = self.workspace["checkoutPath"] / self.identity("procedure")["sourcePath"]
+        path.write_bytes(b"local();\na();\na();\n\n")
+        self.sync(procedures=[dict(self.procedure, source_content="a();\nremote();\na();\n\n", version_mac="2")])
+        self.assertFalse(self.changes()[0]["needsMerge"])
+        self.assertEqual(path.read_text(encoding="utf-8").rstrip("\n"), "local();\nremote();\na();")
+
+    def test_checkout_keeps_conflict_for_overlapping_insertions_next_to_repeated_lines(self):
+        self.sync(procedures=[dict(self.procedure, source_content="a();\nend();\n", version_mac="1")])
+        path = self.workspace["checkoutPath"] / self.identity("procedure")["sourcePath"]
+        local = b"a();\nb();\nend();\n"
+        path.write_bytes(local)
+        self.sync(procedures=[dict(self.procedure, source_content="a();\na();\nb();\nend();\n", version_mac="2")])
+        self.assertTrue(self.changes()[0]["needsMerge"])
+        self.assertEqual(path.read_bytes(), local)
+
     def test_first_sync_ignores_legacy_layout_then_merges_or_retains_overlapping_edits(self):
         root = self.workspace["root"]
         old = root / "source/workcopy" / "draft.vm"
@@ -625,9 +1212,10 @@ class DatabaseCheckoutTest(WorkspaceCase):
 
         capabilities = call("get_workspace_source_capabilities")["data"]
         self.assertEqual("database", capabilities["sourceMode"])
+        self.assertIn("procedureReview", capabilities["procedureGuide"])
         self.assertFalse(capabilities["platformTools"])
         self.assertIn("当前项目 → 上传源码", capabilities["platformUploadGuidance"])
-        rejected = call("api_list_sources")
+        rejected = call("source_search", action="list_sources")
         self.assertEqual("SOURCE_MODE_MISMATCH", rejected["error"]["code"])
         self.assertIn("当前项目 → 上传源码", rejected["error"]["message"])
         fact, = call("database_find_sources", keyword="fixture-marker")["data"]["items"]
@@ -638,9 +1226,27 @@ class DatabaseCheckoutTest(WorkspaceCase):
             with self.subTest(category=category):
                 identity = self.identity(category)
                 hit, = call("database_find_sources", keyword=source_id)["data"]["items"]
-                context = call("database_get_source_context", sourceId=source_id)["data"]["source"]
-                raw = call("database_read_source", recordId=identity["recordId"])["data"]
+                context = call("source_read", action="get_source_context", args={"sourceId": source_id})["data"]["source"]
+                raw = call("source_read", action="read_source", args={"recordId": identity["recordId"]})["data"]
                 original = call("database_read_workcopy", recordId=identity["recordId"], sourceId=source_id)["data"]
+                if category == "procedure":
+                    exact = {"dataSourceId": "DS", "procedure": "PROC", "funId": "sample"}
+                    for package in ("PROC", "fixture.proc"):
+                        result = call("source_read", action="read_procedure", args={**exact, "procedure": package})
+                        self.assertEqual(original, result["data"])
+                    for invalid in ({"dataSourceId": "other"}, {"procedure": "PG"}, {"funId": "missing"},
+                                    {"recordId": identity["recordId"]}, {"sourcePath": identity["sourcePath"]}):
+                        self.assertFalse(call("source_read", action="read_procedure", args={**exact, **invalid})["ok"])
+                    self.assertEqual(original["procedureReview"], {
+                        "dataSourceId": "DS", "funId": "sample", "matchesBaseline": True,
+                        "conflict": False, "inheritance": "INACTIVE",
+                        "indexedCalls": {"incoming": False, "outgoing": False, "dynamic": False},
+                    })
+                    sliced = call("database_read_workcopy", **identity, offset=1, maxChars=3)["data"]
+                    self.assertNotIn("procedureReview", sliced)
+                    self.assertFalse(sliced["complete"])
+                else:
+                    self.assertNotIn("procedureReview", original)
                 for result in (hit["identity"], context, raw, original):
                     self.assertEqual(identity, {key: result[key] for key in identity})
                 self.assertEqual(self.workspace["checkoutPath"] / identity["sourcePath"],
@@ -652,13 +1258,42 @@ class DatabaseCheckoutTest(WorkspaceCase):
                              "content": (json.dumps({**json.loads(original["content"]), "label": "edited"})
                                          if category == "page" else "#return('edited')")}
                 preview = call("database_preview_workcopy", **candidate)["data"]
+                self.assertNotIn("procedureReview", preview)
                 self.assertFalse(call("database_save_workcopy", **{**candidate, **wrong},
                                       candidateSourceHash=preview["candidateSourceHash"])["ok"])
                 saved = call("database_save_workcopy", **candidate, candidateSourceHash=preview["candidateSourceHash"])["data"]
                 self.assertTrue(saved["matchesAfter"])
                 self.assertTrue(saved["changed"])
                 self.assertIn("当前项目 → 上传源码", saved["nextStep"])
-                self.assertEqual(saved["sourceHash"], call("database_read_workcopy", **identity)["data"]["sourceHash"])
+                self.assertNotIn("procedureReview", saved)
+                readback = call("database_read_workcopy", **identity)["data"]
+                self.assertEqual(saved["sourceHash"], readback["sourceHash"])
+                if category == "procedure":
+                    self.assertFalse(readback["procedureReview"]["matchesBaseline"])
+                    self.assertEqual(original["procedureReview"]["indexedCalls"], readback["procedureReview"]["indexedCalls"])
+
+    def test_checkout_review_reports_local_edges_and_never_treats_unknown_as_empty(self):
+        content = "$vs.proc.invoke('fixture.proc','sample');\n$vs.proc.invoke($target,'run');"
+        self.sync(procedures=[{**self.procedure, "source_content": content, "version_mac": "v1"}])
+        identity = self.identity("procedure")
+        path = self.workspace["checkoutPath"] / identity["sourcePath"]
+
+        def review():
+            return database_workcopy_edit.run(self.workspace, self.config, "edit-read", identity,
+                                              include_procedure_review=True)["procedureReview"]
+
+        self.assertNotIn("procedureReview", self.local("edit-read", identity))
+        context = legacy_source.query_source_context(self.conn, self.workspace["scopeId"], "PROC", "sample")
+        self.assertTrue(all(context[key] for key in ("outgoing", "incoming", "dynamic")))
+        self.assertEqual(review()["indexedCalls"], {"incoming": True, "outgoing": True, "dynamic": True})
+        path.write_text("#return('unsynchronized')", encoding="utf-8")
+        stale = review()
+        self.assertFalse(stale["matchesBaseline"])
+        self.assertIsNone(stale["indexedCalls"])
+        path.write_text(content, encoding="utf-8")
+        self.conn.execute("DELETE FROM source_body_content WHERE source_record_id=?", (identity["recordId"],))
+        self.conn.commit()
+        self.assertIsNone(review()["indexedCalls"])
 
     def test_first_page_upload_requires_a_synchronized_body_separate_from_the_local_edit(self):
         model = {"pageId": "PG", "pageType": 1, "label": "original"}
@@ -798,6 +1433,13 @@ class DatabaseCheckoutTest(WorkspaceCase):
         with self.assertRaisesRegex(ValueError, "请保留继承标记"):
             database_workcopy_edit.run(self.workspace, self.config, "edit-save", candidate)
         expanded = self.local("edit-read", identity, materializeInheritedProcedure=True)
+        project = database_workcopy_edit.run(self.workspace, self.config, "edit-read", identity,
+                                             include_procedure_review=True)
+        self.assertEqual(project["procedureReview"]["inheritance"], "ACTIVE")
+        product = database_workcopy_edit.run(self.workspace, self.config, "edit-read",
+                                             {**identity, "procedureSourceView": "product"},
+                                             include_procedure_review=True)
+        self.assertNotIn("procedureReview", product)
         self.assertEqual(row["product_source_content"] + "\n", expanded["content"])
         self.assertTrue(expanded["controlFlowReviewRequired"])
         candidate.update(materializeInheritedProcedure=True, expectedProductHash=expanded["productHash"])
@@ -816,6 +1458,54 @@ class DatabaseCheckoutTest(WorkspaceCase):
         revert = self.local("revert-preview", identity)
         self.local("revert-confirm", identity, reviewId=revert["reviewId"])
         self.assertEqual(source["content"], target.read_text(encoding="utf-8"))
+
+    def test_revert_undo_retains_only_verified_materialization_evidence(self):
+        row = {**self.procedure, "source_content": "return @inherit();\n", "version_mac": "v1",
+               "product_source_content": "#return('product');"}
+        self.sync(procedures=[row])
+        identity = self.identity("procedure")
+        expanded = self.local("edit-read", identity, materializeInheritedProcedure=True)
+        body = "edited_body();"
+        self.local("edit-save", identity, sourceHash=expanded["sourceHash"], content=body,
+                   materializeInheritedProcedure=True, expectedProductHash=expanded["productHash"],
+                   controlFlowConfirmed=True)
+        review = self.local("publish-preview", identity, compareMirror=True)
+        revert = self.local("revert-preview", identity)
+        result = self.local("revert-confirm", identity, reviewId=revert["reviewId"])
+        args = result["recoveryActions"][1]["args"]
+        with self.assertRaisesRegex(ValueError, "核对项目控制流"):
+            self.local("workcopy-undo-preview", args)
+        preview = self.local("workcopy-undo-preview", args, controlFlowConfirmed=True)
+        self.assertEqual(preview["candidate"]["content"], body)
+        self.assertEqual(preview["candidate"]["expectedProductHash"], expanded["productHash"])
+        self.assertEqual(self.local("edit-read", identity)["content"], row["source_content"])
+        database_workcopy_edit.undo_last_workcopy_edit(self.workspace, identity["sourcePath"])
+        self.assertEqual(self.local("edit-read", identity)["content"], body)
+        self.assertEqual(self.local("publish-preview", identity, compareMirror=True)["procedureInheritance"],
+                         review["procedureInheritance"])
+        revert = self.local("revert-preview", identity)
+        result = self.local("revert-confirm", identity, reviewId=revert["reviewId"])
+        self.sync(procedures=[{**row, "product_source_content": "#return('changed');"}])
+        with self.assertRaisesRegex(ValueError, "继承依据"):
+            self.local("workcopy-undo-preview", result["recoveryActions"][1]["args"], controlFlowConfirmed=True)
+        with self.assertRaisesRegex(ValueError, "继承依据"):
+            database_workcopy_edit.undo_last_workcopy_edit(self.workspace, identity["sourcePath"])
+        self.assertEqual(self.local("edit-read", identity)["content"], row["source_content"])
+
+    def test_workcopy_undo_preview_for_page_rechecks_layout_and_preserves_file(self):
+        target = self.prepare_page()
+        identity = self.identity("page")
+        original = self.local("edit-read", identity)
+        draft = json.loads(original["content"])
+        draft["title"] = "after"
+        changed = self.local("edit-save", identity, sourceHash=original["sourceHash"], content=json.dumps(draft))
+        after = target.read_bytes()
+        preview = self.local("workcopy-undo-preview", changed["recoveryActions"][1]["args"])
+        self.assertEqual(after, target.read_bytes())
+        self.assertEqual(preview["candidateSourceHash"], original["sourceHash"])
+        self.assertEqual(preview["candidate"]["content"], original["content"])
+        self.local("edit-save", preview["candidate"], candidateSourceHash=preview["candidateSourceHash"])
+        self.assertEqual(self.local("edit-read", identity)["sourceHash"], original["sourceHash"])
 
     def test_upgrading_expanded_procedure_baseline_preserves_old_draft_as_conflict(self):
         row = {**self.procedure, "source_content": "@inherit();", "version_mac": "v1",
@@ -836,6 +1526,10 @@ class DatabaseCheckoutTest(WorkspaceCase):
         self.assertEqual("old_local_edit();", target.read_text(encoding="utf-8"))
         self.assertTrue(self.changes()[0]["needsMerge"])
         self.assertEqual(b"@inherit();", database_checkout.require(self.workspace, indexed).content)
+        state = database_workcopy_edit.run(self.workspace, self.config, "edit-read", identity,
+                                           include_procedure_review=True)
+        self.assertTrue(state["procedureReview"]["conflict"])
+        self.assertFalse(state["procedureReview"]["matchesBaseline"])
         with self.assertRaisesRegex(ValueError, "解决继承过程函数的本地源码冲突"):
             self.local("publish-preview", identity, compareMirror=True)
 
@@ -889,3 +1583,190 @@ class DatabaseCheckoutTest(WorkspaceCase):
         with patch("common.database_sync_receipts.os.fstat", side_effect=[handle, changed]):
             with self.assertRaisesRegex(ValueError, "生成同步回执期间发生变化"):
                 file_version(path)
+
+    def test_checkout_files_first_sync_recovery_preserves_new_draft_and_unmanaged_file(self):
+        from common import source_store
+
+        with (patch.object(legacy_source, "_database_index_payload", side_effect=RuntimeError("index failed")),
+              patch.object(source_store, "_restore", side_effect=RuntimeError("interrupted"))):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.sync(pages=[self.page_version("v1")])
+        raw, = self.workspace["checkoutPath"].rglob("raw.json")
+        generated = raw.read_bytes()
+        draft = self.page_version("later edit")["source_content"].encode()
+        raw.write_bytes(draft)
+        note = raw.parent / "scripts" / "notes.js"
+        note.write_bytes(b"keep")
+        with self.assertRaisesRegex(ValueError, "新的本地修改"):
+            source_store.recover(self.conn, self.workspace)
+        self.assertEqual(draft, raw.read_bytes())
+        self.assertEqual(b"keep", note.read_bytes())
+        self.assertFalse((raw.parent / "meta.json").exists())
+        self.assertFalse((note.parent / "compScript.vm").exists())
+        self.assertIsNone(database_checkout.read(self.workspace, self.page))
+        self.assertEqual(0, self.conn.execute("SELECT count(*) FROM gusen_source_record").fetchone()[0])
+        raw.write_bytes(generated)
+        source_store.recover(self.conn, self.workspace)
+        self.assertFalse(raw.exists())
+        self.assertEqual(b"keep", note.read_bytes())
+        self.sync(pages=[self.page_version("v2")])
+        self.assertEqual("v2", json.loads(raw.read_bytes())["title"])
+        self.assertEqual(b"keep", note.read_bytes())
+
+    def _interrupt_first_page_write(self, name):
+        update = legacy_source.update_checkout_file
+        captured = []
+
+        def occupy(path, content, **kwargs):
+            if path.name == name:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"local draft")
+                captured.append(path)
+            return update(path, content, **kwargs)
+
+        with patch.object(legacy_source, "update_checkout_file", side_effect=occupy):
+            with self.assertRaisesRegex(ValueError, "本地源码已变化"):
+                self.sync(pages=[self.page_version("v1")])
+        target, = captured
+        self.assertEqual(b"local draft", target.read_bytes())
+        return target
+
+    def test_checkout_files_first_page_retry_preserves_occupied_script(self):
+        script = self._interrupt_first_page_write("compScript.vm")
+        note = script.with_name("notes.js")
+        note.write_bytes(b"keep")
+        with self.assertRaisesRegex(ValueError, "本地源码已变化"):
+            self.sync(pages=[self.page_version("v1")])
+        self.assertEqual(b"local draft", script.read_bytes())
+        self.assertFalse((script.parent.parent / "raw.json").exists())
+        self.assertIsNone(database_checkout.read(self.workspace, self.page))
+        self.assertEqual(0, self.conn.execute("SELECT count(*) FROM gusen_source_record").fetchone()[0])
+        script.rename(self.home / "saved.vm")
+        self.sync(pages=[self.page_version("v2")])
+        self.assertEqual(b"local draft", (self.home / "saved.vm").read_bytes())
+        self.assertEqual(b"return 1;", script.read_bytes())
+        self.assertEqual(b"keep", note.read_bytes())
+        self.assertEqual("v2", database_checkout.read(self.workspace, self.page).version)
+
+    def test_checkout_files_first_page_retry_preserves_occupied_metadata(self):
+        meta = self._interrupt_first_page_write("meta.json")
+        with self.assertRaisesRegex(ValueError, "本地源码已变化"):
+            self.sync(pages=[self.page_version("v1")])
+        self.assertEqual(b"local draft", meta.read_bytes())
+        self.assertFalse((meta.parent / "scripts" / "compScript.vm").exists())
+        self.assertFalse((meta.parent / "raw.json").exists())
+        self.assertIsNone(database_checkout.read(self.workspace, self.page))
+
+    def test_checkout_files_first_page_retry_does_not_retire_an_unregistered_script(self):
+        script = self._interrupt_first_page_write("compScript.vm")
+        page = dict(self.page, version_mac="v2", source_content='{"pageId":"PG","pageType":1}')
+        self.sync(pages=[page])
+        self.assertEqual(b"local draft", script.read_bytes())
+        self.assertEqual("v2", database_checkout.read(self.workspace, self.page).version)
+
+    def test_checkout_files_returning_script_preserves_unregistered_draft(self):
+        script = self._interrupt_first_page_write("compScript.vm")
+        page = dict(self.page, version_mac="v2", source_content='{"pageId":"PG","pageType":1,"title":"v2"}')
+        self.sync(pages=[page])
+        raw = script.parent.parent / "raw.json"
+        before = database_checkout.read(self.workspace, self.page)
+        returning = self.page_version("v3", compScript="return 3;")
+        with self.assertRaisesRegex(ValueError, "本地源码已变化"):
+            self.sync(pages=[returning])
+        self.assertEqual(b"local draft", script.read_bytes())
+        self.assertEqual(page["source_content"].encode(), raw.read_bytes())
+        self.assertEqual(before, database_checkout.read(self.workspace, self.page))
+        self.assertEqual("v2", self.conn.execute("SELECT version_mac FROM gusen_source_record").fetchone()[0])
+        script.rename(self.home / "saved.vm")
+        self.sync(pages=[returning])
+        self.assertEqual(b"local draft", (self.home / "saved.vm").read_bytes())
+        self.assertEqual(b"return 3;", script.read_bytes())
+        self.assertEqual("v3", database_checkout.read(self.workspace, self.page).version)
+
+    def test_checkout_files_new_script_rechecks_absence_before_writing(self):
+        self.sync(pages=[dict(self.page, version_mac="v1", source_content='{"pageId":"PG","pageType":1}')])
+        raw, = self.workspace["checkoutPath"].rglob("raw.json")
+        script = raw.parent / "scripts" / "compScript.vm"
+        update = legacy_source.update_checkout_file
+
+        def occupy(path, content, **kwargs):
+            if path == script:
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(b"late draft")
+            return update(path, content, **kwargs)
+
+        with patch.object(legacy_source, "update_checkout_file", side_effect=occupy):
+            with self.assertRaisesRegex(ValueError, "本地源码已变化"):
+                self.sync(pages=[self.page_version("v2")])
+        self.assertEqual(b"late draft", script.read_bytes())
+        self.assertEqual("v1", database_checkout.read(self.workspace, self.page).version)
+
+    def test_checkout_files_legacy_scripts_and_new_outputs_without_receipts(self):
+        with patch("common.database_sync_receipts.record_versions"):
+            raw = self.prepare_page(tabs=[{"id": "Foo", "sql": "select 1"}])
+            scripts = raw.parent / "scripts"
+            self.sync(pages=[self.page_version("v2", compScript="return 2;", sql="select 2",
+                                               tabs=[{"id": "foo", "sql": "select 3"}])])
+            self.assertEqual(b"return 2;", (scripts / "compScript.vm").read_bytes())
+            self.assertEqual(b"select 2", (scripts / "sql.sql").read_bytes())
+            self.assertEqual(b"select 3", (scripts / "foo.sql.sql").read_bytes())
+            self.sync(pages=[self.page_version("v3", tabs=[{"id": "Foo", "sql": "select 4"}])])
+            self.assertEqual(b"select 4", (scripts / "Foo.sql.sql").read_bytes())
+            self.assertEqual(1, len(list(scripts.glob("*.sql"))))
+
+    def test_checkout_files_new_target_requires_current_projection_receipt(self):
+        from common.database_sync_receipts import record_versions
+
+        raw = self.prepare_page()
+        script = raw.parent / "scripts" / "sql.sql"
+        script.write_bytes(b"select 1")
+        record_versions(self.workspace, {script: file_version(script)})
+        self.sync(pages=[self.page_version("v2", sql="select 2")])
+        self.assertEqual(b"select 2", script.read_bytes())
+
+    def test_checkout_files_legacy_first_sync_stops_before_replacing_unverified_scripts(self):
+        from common import source_store
+
+        raw = self.prepare_page()
+        script = raw.parent / "scripts" / "compScript.vm"
+        script.write_bytes(b"later local script")
+        # A pre-0.5.0 interrupted creation recorded only the directory. There
+        # is no per-file hash to prove what is safe to discard on retry.
+        journal = self.workspace["indexPath"].parent / "source-transactions" / "earlier"
+        journal.mkdir(parents=True)
+        (journal / "journal.json").write_text(json.dumps({
+            "workspaceKey": self.key, "id": journal.name,
+            "paths": [{"target": str(raw.parent), "backup": "backup-0", "existed": False}],
+        }), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "人工核对"):
+            self.sync(pages=[self.page_version("v2")])
+        self.assertTrue(journal.is_dir())
+        self.assertEqual(b"later local script", script.read_bytes())
+        self.assertEqual("v1", database_checkout.read(self.workspace, self.page).version)
+        saved = self.home / "saved-page"
+        raw.parent.rename(saved)
+        source_store.recover(self.conn, self.workspace)
+        self.assertFalse(journal.exists())
+        self.assertEqual(b"later local script", (saved / "scripts" / script.name).read_bytes())
+
+    def test_checkout_files_new_directory_is_recoverable_by_a_file_only_reader(self):
+        from common import source_store
+
+        with (patch.object(legacy_source, "_database_index_payload", side_effect=RuntimeError("index failed")),
+              patch.object(source_store, "_restore", side_effect=RuntimeError("interrupted"))):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.sync(procedures=[dict(self.procedure, source_content="first();", version_mac="v1")])
+        raw, = self.workspace["checkoutPath"].rglob("source.vm")
+        entries, = (self.workspace["indexPath"].parent / "source-transactions").glob("*/paths.jsonl")
+        records = [json.loads(line) for line in entries.read_bytes().splitlines()]
+        # Older releases recursively remove directory targets. Write only
+        # individually verifiable checkout files, even on the first update.
+        targets = [r for r in records if not r.get("regularFile")]
+        self.assertEqual({raw, raw.parent / "meta.json"}, {Path(r["target"]) for r in targets})
+        self.assertTrue(all(r.get("checkoutFile") and not r["existed"] for r in targets))
+        note = raw.parent / "notes.txt"
+        note.write_bytes(b"keep")
+        source_store.recover(self.conn, self.workspace)
+        self.assertFalse(raw.exists())
+        self.assertEqual(b"keep", note.read_bytes())
+        self.assertIsNone(database_checkout.read(self.workspace, self.procedure))

@@ -51,12 +51,14 @@ print(json.dumps({'version':list(sys.version_info[:3]),'bits':struct.calcsize('P
     await runProcess(runtime.toolPath, [runtime.toolEntry, 'self-test', '--home', home]);
     const response = await client.request({ ...runtime, toolHome: home }, 'version');
     if (response.version !== version.version) throw new Error('ToolHost 与脚本版本不一致');
+    if (response.buildId !== version.buildId) throw new Error('ToolHost 与脚本构建标识不一致');
   } finally {
     await client.stop();
     fs.rmSync(home, { recursive: true, force: true });
   }
   return {
     version: version.version,
+    buildId: version.buildId,
     missingProviders: [...PROVIDERS, 'certifi', 'yaml']
       .filter((name) => environment.modules[name] !== 'ok')
       .map((name) => `${name}: ${environment.modules[name]}`),
@@ -168,7 +170,7 @@ async function prepareScriptRuntime(scriptPath, { storageRoot, pythonPath, onPro
       if (result.version !== signature.version) throw new Error('调试脚本与发行签名的版本不一致');
       if (result.missingProviders.length) throw new Error('调试环境缺少依赖：' + result.missingProviders.join('；'));
       if (!reused) fs.writeFileSync(ready, signature.version + '\n', { flag: 'wx', mode: 0o600 });
-      return { runtime, version: result.version };
+      return { runtime, version: result.version, buildId: result.buildId };
     } catch (error) {
       if (!reused) fs.rmSync(venv, { recursive: true, force: true });
       throw error;

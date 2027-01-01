@@ -1,6 +1,6 @@
 """DATABASE MCP: project-scoped local index queries and operation history."""
 from common.runtime_paths import runtime_home_context, workspace_root
-from providers.api.mcp_server import ApiMcpServer, ApiError, W, PATH, _tool
+from providers.api.mcp_server import ApiMcpServer, ApiError, W, PATH, PROCEDURE_READ, _tool
 from providers.api.mcp_server import serve_stdio as serve_protocol
 
 DATABASE_UPLOAD_GUIDANCE = "需要保存到谷神平台时，请在 Nexus「当前项目 → 上传源码」审阅并确认。"
@@ -39,7 +39,8 @@ TOOLS = [
           {**W, "limit": LIMIT}, ["workspaceKey"]),
 ]
 WORKCOPY_TOOLS = [
-    _tool("read_workcopy", "Read exact DATABASE source. Omit sourcePath on first read to resolve it. Reuse the returned recordId, sourceId and sourcePath unchanged. Check sourceHash between slices. For a project event with inherit(), pass its pointer and materializeInheritedEvent to verify both layers, including a confirmed empty product event.",
+    PROCEDURE_READ,
+    _tool("read_workcopy", "Read exact DATABASE source. Checkout procedures include procedureReview on the first slice: baseline comparison, inheritance and local call flags. Omit sourcePath to resolve it. Reuse returned recordId, sourceId and sourcePath unchanged. Check sourceHash between slices. For an inherited project event pass pointer and materializeInheritedEvent to verify both layers, including an empty product event.",
           {**IDENTITY, **READ_BOUNDS, **INHERITED_EVENT, **INHERITED_PROCEDURE,
            "procedureSourceView": {"type": "string", "enum": ["product", "effective"]}},
           ["workspaceKey", "recordId", "sourceId"]),
@@ -53,11 +54,13 @@ WORKCOPY_TOOLS = [
           {**CANDIDATE, "candidateSourceHash": PATH}, [*CANDIDATE_FIELDS, "candidateSourceHash"],
           write=True, destructive=True),
 ]
-WORKCOPY_ACTIONS = {"read_workcopy": "edit-read", "create_workcopy": "create",
+WORKCOPY_ACTIONS = {"read_procedure": "edit-read", "read_workcopy": "edit-read", "create_workcopy": "create",
                     "preview_workcopy": "edit-preview", "save_workcopy": "edit-save"}
 
 
 class DatabaseMcpServer(ApiMcpServer):
+    provider_mode = "database"
+
     def __init__(self, home, version, *, enable_writes=False):
         super().__init__(home, version, enable_writes=False)
         self.tools = TOOLS
@@ -74,9 +77,14 @@ class DatabaseMcpServer(ApiMcpServer):
 
                 if not workspace["capabilities"].get("workcopy.open"):
                     raise ApiError("DATABASE_WORKCOPY_UNAVAILABLE", "当前工作区未开放 Workcopy 编辑")
+                identity = None
+                if name == "read_procedure":
+                    identity = (args["dataSourceId"], args["procedure"], args["funId"])
+                reading = WORKCOPY_ACTIONS[name] == "edit-read"
                 result = run(workspace, config, WORKCOPY_ACTIONS[name], args,
-                             include_write_artifacts=name == "save_workcopy")
-                if name == "read_workcopy":
+                             include_write_artifacts=name == "save_workcopy",
+                             include_procedure_review=reading, procedure_identity=identity)
+                if reading:
                     content = result["content"]
                     offset = args.get("offset", 0)
                     end = offset + args.get("maxChars", 12_000)

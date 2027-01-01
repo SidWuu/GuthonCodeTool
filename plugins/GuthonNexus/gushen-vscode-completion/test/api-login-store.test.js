@@ -18,7 +18,13 @@ test('credentials are isolated by home, exact project, and platform URL',t=>{
 });
 test('tampered ciphertext cannot be read or mistaken for missing credentials',t=>{
   const {root,store}=fixture(t);store.save(scope,{userId:'a',password:'one'});
-  const file=path.join(root,'api-login',credentialScope(scope)+'.json'),data=JSON.parse(fs.readFileSync(file,'utf8'));data.content='00'+data.content.slice(2);fs.writeFileSync(file,JSON.stringify(data));
+  const file=path.join(root,'api-login',credentialScope(scope)+'.json');
+  const data=JSON.parse(fs.readFileSync(file,'utf8'));
+  const bytes=Buffer.from(data.content,'hex');
+  bytes[0]^=1;
+  const changed=bytes.toString('hex');
+  assert.notEqual(changed,data.content);
+  fs.writeFileSync(file,JSON.stringify({...data,content:changed}));
   assert.throws(()=>store.read(scope),/无法解密/);
 });
 test('separate instances reuse one key and logout forgets only the selected project',t=>{

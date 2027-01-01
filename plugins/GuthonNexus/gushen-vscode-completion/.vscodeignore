@@ -4,4 +4,7 @@ test/**
 data/java.json
 data/javascript.json
 data/sql.json
+node_modules/jsonc-parser/lib/esm/**
+node_modules/jsonc-parser/lib/umd/*.d.ts
+node_modules/jsonc-parser/CHANGELOG.md
 *.vsix

@@ -885,6 +885,48 @@ def replace_workspace_bill_routes(conn, values: list[object]) -> int:
     )
 
 
+def checkout_rule_files(workspace, source):
+    """List only rule filenames on this file's checkout ancestry. Unknown is not empty."""
+    root = workspace.get("checkoutPath")
+    path = Path(source)
+    if not root or root not in path.parents or ".." in path.parts:
+        return None
+    try:
+        if path.resolve(strict=True) != path:
+            return None
+        files = []
+        for directory in path.parents:
+            for name in ("AGENTS.override.md", "AGENTS.md", "CODEBUDDY.md", "CLAUDE.md"):
+                candidate = directory / name
+                try:
+                    candidate.lstat()
+                except FileNotFoundError:
+                    continue
+                files.append(candidate.relative_to(root).as_posix())
+                if len(files) > 32:
+                    return None
+            if directory == root:
+                return files
+    except (OSError, RuntimeError):
+        return None
+
+
+def exact_procedure(conn, scope, provider, data_source_id, procedure, fun_id):
+    """Resolve an ID or alias only if it denotes one active indexed function."""
+    if not all(isinstance(v, str) and v.strip() for v in (data_source_id, procedure, fun_id)):
+        raise ValueError("需要明确的数据源、过程包和函数 ID")
+    rows = conn.execute(
+        """SELECT * FROM gusen_source_record
+           WHERE scope_id=? AND provider=? AND source_table='procedure'
+             AND data_source_id=? AND (source_id=? OR source_alias_id=?) AND fun_id=?
+             AND status<>'OUT_OF_SCOPE' LIMIT 2""",
+        (scope, provider, data_source_id, procedure, procedure, fun_id),
+    ).fetchall()
+    if len(rows) != 1:
+        raise ValueError("未命中唯一过程函数，请按当前工作区索引核对数据源、包 ID 或别名和函数 ID")
+    return rows[0]
+
+
 def index_source_details(
     conn,
     source_record_id: int,

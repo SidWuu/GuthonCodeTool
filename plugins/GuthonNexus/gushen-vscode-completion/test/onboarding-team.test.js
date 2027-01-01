@@ -5,6 +5,39 @@ const os = require('node:os');
 const path = require('node:path');
 const { checkRepository, publicKey, authorizationCommand, repositoryUrl, openTeamSyncTerminal } = require('../src/onboarding-team');
 
+test('local setup needs an explicit choice and is unavailable with a team source or managed files', async t=>{
+  const {setupRequirements,workspaceTeamSource}=require('../src/onboarding-team');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'nexus-team-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const standalone=setupRequirements(root);
+  assert.equal(standalone.allowLocal,true);
+  assert.equal(setupRequirements(root,'https://example.test/team.git').allowLocal,false);
+  const window={showQuickPick:async rows=>rows.find(row=>row.local),showInputBox:async()=>undefined};
+  assert.deepEqual(await workspaceTeamSource(window,undefined,false,standalone),{local:true});
+  window.showQuickPick=async()=>undefined;
+  assert.equal(await workspaceTeamSource(window,undefined,false,standalone),undefined);
+  fs.mkdirSync(path.join(root,'.guthon'));
+  fs.writeFileSync(path.join(root,'.guthon/standards-lock.json'),'{}');
+  assert.equal(setupRequirements(root).allowLocal,false);
+  fs.mkdirSync(path.join(root,'nexus'));
+  fs.writeFileSync(path.join(root,'nexus/setup-result.json'),'{');
+  assert.throws(()=>setupRequirements(root),/安装/);
+});
+
+test('terminal completion verifies the original root, installed governance, linter and Git hook',async()=>{
+  const {verifyTeamSetup}=require('../src/onboarding-team');
+  const root=path.resolve('development');
+  const info={ok:true,initialized:true,workspaceRoot:root};
+  const status={ok:true,workspaceRoot:root,installed:true,status:'ready',linter:{valid:true},gitHook:{isGitRepo:true,ready:true}};
+  for(const [config,team,expected] of [[info,status,true],[{...info,workspaceRoot:root+'-other'},status,false],
+    [info,{...status,gitHook:{ready:false}},false],[info,{...status,status:'conflict'},false],[info,{...status,linter:{valid:false}},false]]) {
+    const commands=[];
+    const result=await verifyTeamSetup(root,async command=>{commands.push(command);return command==='configuration-info'?config:team;});
+    assert.equal(result,expected);
+    assert.ok(commands.every(cmd=>['configuration-info','governance-status'].includes(cmd)));
+  }
+});
+
 test('repository access uses an argument array and never stores command output', async () => {
   let args;
   await checkRepository('ssh://git@example.test:2222/team/guthon-team.git', async (...call) => { args = call; return { stdout: 'a'.repeat(40) + '\tHEAD\n' }; });

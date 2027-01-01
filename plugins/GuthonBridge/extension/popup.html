@@ -12,6 +12,8 @@
         <button id="closeBtn" title="关闭" type="button">×</button>
       </div>
 
+      <div id="componentBanner" class="component-banner" role="alert" hidden></div>
+
       <details class="popup-section pairing-settings" open>
         <summary>Bridge 配对设置</summary>
         <div class="section-content">
@@ -21,6 +23,41 @@
                 <label>本机端口<input id="bridgePort" type="number" value="17361" min="1" max="65535" /></label>
                 <button id="pairBridgeBtn" type="button">保存并连接</button>
                 <button id="resumeBridgeJobsBtn" class="action-secondary" type="button">查询待恢复任务</button>
+            </div>
+        </div>
+      </details>
+
+      <details class="popup-section capacity-panel" id="capacityPanel">
+        <summary>容量与任务历史</summary>
+        <div class="section-content">
+            <div id="capacitySummary" class="capacity-summary">未连接 Bridge</div>
+            <div id="capacityWorkspaces" class="capacity-workspaces"></div>
+            <div id="historyCounts" class="history-counts"></div>
+            <div class="history-filters">
+                <select id="historyWorkspaceFilter" aria-label="按工作区筛选任务历史">
+                    <option value="">全部工作区</option>
+                </select>
+                <select id="historyStateFilter" aria-label="按状态筛选任务历史">
+                    <option value="">全部状态</option>
+                    <option value="COMPLETED">已完成 (COMPLETED)</option>
+                    <option value="FAILED">失败 (FAILED)</option>
+                    <option value="UNKNOWN">未知 (UNKNOWN)</option>
+                    <option value="INVALID">损坏 (INVALID)</option>
+                    <option value="RUNNING">运行中 (RUNNING)</option>
+                    <option value="QUEUED">排队中 (QUEUED)</option>
+                </select>
+                <button id="refreshBridgeHistoryBtn" class="action-secondary" type="button">刷新</button>
+            </div>
+            <div class="history-cleanup-actions">
+                <button id="cleanupCompletedBtn" class="action-secondary" type="button">清理已完成</button>
+                <button id="cleanupFailedBtn" class="action-secondary" type="button">清理失败/损坏</button>
+                <button id="cleanupUnknownBtn" class="action-secondary" type="button">清理未知</button>
+            </div>
+            <div id="bridgeHistoryList" class="bridge-history-list"></div>
+            <div class="history-pagination">
+                <button id="historyPrevBtn" class="action-secondary" type="button" disabled>上一页</button>
+                <span id="historyPageInfo">0 / 0</span>
+                <button id="historyNextBtn" class="action-secondary" type="button" disabled>下一页</button>
             </div>
         </div>
       </details>
@@ -55,7 +92,13 @@
             <label hidden>导出目录<input id="outputDir" readonly placeholder="连接后显示导出目录" /></label>
             <details class="recent-pulls">
                 <summary>最近拉取对象</summary>
-                <button id="refreshRecentPullsBtn" type="button">刷新历史</button>
+                <div class="recent-pulls-controls">
+                    <select id="recentWorkspaceFilter" aria-label="按工作区筛选最近拉取">
+                        <option value="">全部工作区</option>
+                    </select>
+                    <button id="refreshRecentPullsBtn" type="button">刷新历史</button>
+                    <button id="clearLocalHistoryBtn" class="action-secondary" type="button">清理本地</button>
+                </div>
                 <div id="recentPulls"></div>
             </details>
         </div>

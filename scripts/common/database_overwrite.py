@@ -12,16 +12,16 @@ def signed_versions(workspace, config, identity):
     """Read only the exact registered object. Custom source schemas have no assumed history."""
     from common import legacy_source as hub
 
-    page = identity["source_table"] == "page"
-    tables = config["source_tables"]["source_tables"]
-    table = tables[identity["source_table"]]
-    standard = "gd_module_page" if page else "gd_procedure_script"
-    if table["source_table_name"].lower() != standard or (
-        not page and table.get("procedure_table_name", "gd_procedure").lower() != "gd_procedure"
-    ):
-        return [], "仅核对本地历史（自定义源码表）"
-    if not workspace["datasourceName"]:
+    if not workspace.get("datasourceName"):
         return [], ""
+    page = identity["source_table"] == "page"
+    section = config.get("source_tables")
+    tables = section.get("source_tables") if isinstance(section, dict) else None
+    table = tables.get(identity["source_table"]) if isinstance(tables, dict) else None
+    standard = "gd_module_page" if page else "gd_procedure_script"
+    if (not isinstance(table, dict) or str(table.get("source_table_name")).lower() != standard
+            or not page and str(table.get("procedure_table_name", "gd_procedure")).lower() != "gd_procedure"):
+        return [], "仅核对本地历史（源码表配置不完整或使用自定义表）"
 
     # Use the same identity/scope as the approved checkout. No table or column
     # names come from the browser. Limit both number and size of historical texts.
@@ -96,6 +96,7 @@ def _reversals(edits, previous):
     risks = edits.intersection(previous)
     touched = set()
     old_lines = {}
+    old_insertions = {}
     for path, start, end, values in previous:
         parent = path
         while parent and parent not in touched:
@@ -104,6 +105,8 @@ def _reversals(edits, previous):
         if start:
             # One large replacement can combine a restored line with other local edits.
             lines = frozenset(line for line in values if line.strip())
+            if start > end:
+                old_insertions[path, start] = lines
             for i in range(start, end + 1):
                 old_lines[path, i] = lines
     for edit in edits - risks:
@@ -113,6 +116,12 @@ def _reversals(edits, previous):
                 risks.add(edit)
             continue
         lines = frozenset(values)
+        # A replacement can absorb a restored insertion at either edge or inside the block.
+        # A pure insertion has start == end + 1 and occupies just that one gap.
+        if old_insertions and lines and any((prior := old_insertions.get((path, gap))) and not prior.isdisjoint(lines)
+                                            for gap in range(start, end + 2)):
+            risks.add(edit)
+            continue
         last = None
         for i in range(start, end + 1):
             prior = old_lines.get((path, i))
@@ -194,7 +203,15 @@ def review(workspace, config, candidate, remote, history, manual):
         if covered != risks:
             continue
         protected = model(restored)
-        if not same_database_page_value(protected, live) and not risks.intersection(_changes(live, protected, page)):
+        if same_database_page_value(protected, live):
+            continue
+        proposed_edits = set(_changes(live, protected, page))
+        # Each edit is checked in live coordinates independently. Reuse the review above
+        # for unchanged edits and recheck only changes introduced by the merge itself.
+        if not proposed_edits.isdisjoint(risks):
+            continue
+        introduced = proposed_edits - edits
+        if not introduced or not any(_reversals(introduced, set(_changes(live, model(text), page))) for text in seen):
             result["protectedContent"] = restored
             break
     merge["overwrite"] = result

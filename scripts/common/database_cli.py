@@ -32,21 +32,39 @@ def save_config(path, config):
     atomic_text(path, text)
 
 
+def target_revision(config, workspace_key):
+    """Detect changed targets, identities or default selections during a Nexus prompt."""
+    workspace = config.get("databaseTests", {}).get(workspace_key, {})
+    targets = workspace.get("targets", [])
+    return artifacts.digest({
+        "workspaceKey": workspace_key, "workspace": workspace,
+        "identities": [config["expectedIdentities"][item["expectedIdentityRef"]] for item in targets],
+        "connections": [config["connections"][item["connectionRef"]] for item in targets if item.get("connectionRef")],
+    })
+
+
+def check_revision(config, workspace_key, revision):
+    if revision != target_revision(config, workspace_key):
+        raise readonly.DatabaseReadonlyError("CONFIG_CHANGED", "项目数据库目标已变化，请重新选择，不会覆盖其他窗口的配置")
+
+
 def configure(path, workspace, payload):
     if not isinstance(payload, dict):
         raise readonly.DatabaseReadonlyError("CONFIG_INVALID", "数据库配置输入必须是 JSON 对象")
     with file_lock(path.parent / ".configuration.lock"):
         from common import config_store
         current = artifacts.load_yaml(path) if path.is_file() or config_store.is_default_database_path(path) else {}
+        payload = dict(payload)
+        if "expectedRevision" in payload:
+            check_revision(current, workspace["workspaceKey"], payload.pop("expectedRevision"))
         updated, ref = readonly.build_diagnosis_config(current, workspace["workspaceKey"], payload)
         previous = None
         if ref:
-            keyring = readonly._keyring()
-            previous = keyring.get_password(readonly.CREDENTIAL_SERVICE, ref)
+            previous = readonly.previous_password(ref)
             readonly.set_password(ref, str(payload["password"]))
         stage = "connect"
         try:
-            target, _ = artifacts.resolve_diagnosis_target(updated, workspace["workspaceKey"], target_id=payload["targetId"])
+            target, _ = artifacts.resolve_diagnosis_target(updated, workspace["workspaceKey"], target_id=payload["targetId"], environment=payload.get("environment", ""))
             evidence = readonly.probe(readonly.connection_for_target(updated, target, workspace_key=workspace["workspaceKey"]), target)
             stage = "save"
             save_config(path, updated)
@@ -63,6 +81,40 @@ def configure(path, workspace, payload):
             raise
     return {"ok": True, "workspaceKey": workspace["workspaceKey"], "targetId": target["id"],
             "environment": target["environment"], "connector": "builtin-readonly", "probe": evidence}
+
+
+def dbx_readonly(path, workspace_key, parsed, target_id):
+    from common import config_store, database_dbx_mcp as mcp
+
+    def load():
+        if path.is_file() or config_store.is_default_database_path(path):
+            return artifacts.validate_config(artifacts.load_yaml(path))
+        return {}
+
+    action = parsed.dbx_action
+    if action == "list" and (target_id or parsed.environment):
+        raise readonly.DatabaseReadonlyError("CONFIG_INVALID", "DBX 连接清单不接受目标或环境参数")
+    payload = {} if action == "list" or (action == "probe" and target_id) else json.load(sys.stdin)
+    if not isinstance(payload, dict):
+        raise readonly.DatabaseReadonlyError("CONFIG_INVALID", "DBX 参数必须为 JSON 对象")
+    config = load()
+    revision = payload.pop("expectedRevision", None)
+    if action == "save" or revision is not None:
+        check_revision(config, workspace_key, revision)
+
+    result = mcp.run_local(lambda client: mcp.execute(
+        client, config, workspace_key, action=action, environment=parsed.environment,
+        target_id=target_id, payload=payload,
+    ))
+    if action == "save":
+        row, definition, source = result.pop("binding")
+        with file_lock(path.parent / ".configuration.lock"):
+            current = load()
+            check_revision(current, workspace_key, revision)
+            updated = dbx.import_target(current, workspace_key, [row], definition, source_ref=source)
+            save_config(path, updated)
+        result["saved"] = True
+    return {"ok": True, "workspaceKey": workspace_key, **result}
 
 
 def _sql_payload(parsed, *, required):
@@ -196,6 +248,8 @@ def run(command, parsed, hub, tool_config, workspace=None):
                 result = operations.history_list(resolved['root'], limit=parsed.limit, target_id=target_id)
             else:
                 result = operations.history_show(resolved['root'], parsed.id)
+        elif command == 'database-dbx-readonly':
+            result = dbx_readonly(path, resolved['workspaceKey'], parsed, target_id)
         elif command == 'database-dbx-import':
             payload = json.load(sys.stdin)
             if not isinstance(payload, dict):
@@ -223,14 +277,17 @@ def run(command, parsed, hub, tool_config, workspace=None):
                 raise readonly.DatabaseReadonlyError("CONFIG_INVALID", "--target-id 与 JSON targetId 不一致")
             if target_id:
                 payload["targetId"] = target_id
-            if parsed.environment and not payload.get("environment"):
+            if parsed.environment:
+                if payload.get("environment") not in (None, "", parsed.environment):
+                    raise readonly.DatabaseReadonlyError("ENVIRONMENT_MISMATCH", "--environment 与配置 environment 不一致")
                 payload["environment"] = parsed.environment
             result = configure(path, resolved, payload)
         else:
             from common import config_store
             if command == 'database-target-list' and not path.exists() and not config_store.is_default_database_path(path):
                 emit({'ok':True,'workspaceKey':resolved['workspaceKey'],'targets':[], 'configured':False,
-                      'selectionSource':'unconfigured','nextAction':'配置此工作区的数据库排查目标'},parsed)
+                      'selectionSource':'unconfigured','revision':target_revision({}, resolved['workspaceKey']),
+                      'nextAction':'配置此工作区的数据库排查目标'},parsed)
                 return 0
             database_config = profile_config or artifacts.load_yaml(path)
             if command == 'database-compare':
@@ -241,6 +298,7 @@ def run(command, parsed, hub, tool_config, workspace=None):
                           'selectionSource':'unconfigured'} if resolved['workspaceKey'] not in database_config['databaseTests'] else {
                     "ok": True, "workspaceKey": resolved["workspaceKey"], 'configured':True, **readonly.list_targets(
                     database_config, resolved["workspaceKey"], environment=parsed.environment, target_id=target_id)}
+                result["revision"] = target_revision(database_config, resolved["workspaceKey"])
             elif command == "database-target-remove":
                 if not target_id:
                     raise readonly.DatabaseReadonlyError("CONFIG_INVALID", "删除目标必须传 --target-id")
@@ -259,6 +317,8 @@ def run(command, parsed, hub, tool_config, workspace=None):
                         except readonly.DatabaseReadonlyError as error:
                             raise readonly.DatabaseReadonlyError("CONFIG_SAVED_CREDENTIAL_CLEANUP_FAILED", "目标配置已删除，但凭据清理失败；请检查系统凭据库", detail=error.code) from error
             else:
+                if getattr(parsed, "expected_revision", None) is not None:
+                    check_revision(database_config, resolved["workspaceKey"], parsed.expected_revision)
                 target, selection = artifacts.resolve_diagnosis_target(
                     database_config, resolved["workspaceKey"], environment=parsed.environment, target_id=target_id, profile=profile)
                 target_id = target["id"]
@@ -271,8 +331,10 @@ def run(command, parsed, hub, tool_config, workspace=None):
                     sql, max_rows = _sql_payload(parsed, required=False)
                     result['handoff'] = dbx.handoff(database_config, resolved['workspaceKey'], target, sql=sql, table=parsed.table or '', max_rows=max_rows)
                 elif command == "database-target-resolve":
+                    result.update(builtinAvailable=bool(target.get("connectionRef")),
+                                  dbxBound=bool(target.get("connectionId")),
+                                  revision=target_revision(database_config, resolved["workspaceKey"]))
                     if not target.get("connectionRef"):
-                        result["builtinAvailable"] = False
                         result["nextAction"] = "此目标仅绑定 DBX；内置命令需要通过 configure 添加 connectionRef，或使用已连接的 DBX。"
                 else:
                     stage = "connect"

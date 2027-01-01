@@ -1,27 +1,34 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
+const os=require('node:os');
 const path=require('node:path');
 const vm=require('node:vm');
 const {createRequire}=require('node:module');
-const {WorkspaceRegistry}=require('../src/workspace-registry');
+const {WorkspaceRegistry,workspaceSnapshot,refreshDiscoveredRuntime}=require('../src/workspace-registry');
 const {WindowWorkspaceSelection,windowToolHome,workspaceSetupCard}=require('../src/tool-workspace');
 const {ApiSourceUI}=require('../src/api/source-ui');
 const {ApiEditorState}=require('../src/api/editor-state');
+const {escapeHtml}=require('../src/api/project-card');
 const {ToolProcessClient}=require('../src/tool-process-client');
 
 function fixture(t) {
+  // Keep path resolution away from host mount points such as macOS /home.
+  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'guthon-view-fixture-'));
+  t.after(()=>fs.rmdirSync(temp));
+  const home=path.join(temp,'home'),root=path.join(home,'var');
+  const checkout=key=>path.join(root,key,'checkout');
   const extension=path.resolve(__dirname,'../src/extension.js'),requireFromExtension=createRequire(extension);
   const source=fs.readFileSync(extension,'utf8'),activate=fs.readFileSync(path.resolve(__dirname,'../src/api/activate.js'),'utf8');
   const requests=[],commands=[],state=new Map();let registryReads=0;let cardProvider,failedKey,statusError,summaryError;let response={ok:true,workspaces:[
-    {workspaceKey:'a',name:'甲',sourceMode:'api',root:'/home/var/a',checkoutPath:'/home/var/a/checkout'},
-    {workspaceKey:'b',name:'乙',sourceMode:'api',root:'/home/var/b',checkoutPath:'/home/var/b/checkout'},
-    {workspaceKey:'old',name:'旧项目',sourceMode:'svn',root:'/home/var/old',executionReady:false}],configErrors:[]};
+    {workspaceKey:'a',name:'甲',sourceMode:'api',root:path.join(root,'a'),checkoutPath:checkout('a')},
+    {workspaceKey:'b',name:'乙',sourceMode:'api',root:path.join(root,'b'),checkoutPath:checkout('b')},
+    {workspaceKey:'old',name:'旧项目',sourceMode:'svn',root:path.join(root,'old'),executionReady:false}],configErrors:[]};
   class EventEmitter {constructor(){this.event=()=>({dispose(){}});}fire(){}dispose(){}}
   class TreeItem {constructor(label){this.label=label;}}
-  const document={uri:{scheme:'file',fsPath:'/home/var/a/checkout/unsaved.gss'},isDirty:true,version:2};
+  const document={uri:{scheme:'file',fsPath:path.join(checkout('a'),'unsaved.gss')},isDirty:true,version:2};
   const vscode={EventEmitter,TreeItem,TreeItemCollapsibleState:{None:0},
-    workspace:{workspaceFolders:[{uri:{scheme:'file',fsPath:'/home/var'}}],textDocuments:[document],getConfiguration:()=>({get:(key,fallback)=>key==='toolHome'?'/home':fallback})},
+    workspace:{workspaceFolders:[{uri:{scheme:'file',fsPath:root}}],textDocuments:[document],getConfiguration:()=>({get:(key,fallback)=>key==='toolHome'?home:fallback})},
     commands:{executeCommand:async(...args)=>commands.push(args)},
     window:{createTreeView:()=>({dispose(){}}),registerWebviewViewProvider:(_id,provider)=>{cardProvider=provider;return {dispose(){}};},showErrorMessage:message=>{throw new Error(message);}}};
   const context={extensionPath:path.resolve(__dirname,'..'),workspaceState:{get:(key,fallback)=>state.get(key)??fallback,update:async(key,value)=>state.set(key,value)}};
@@ -31,12 +38,12 @@ function fixture(t) {
     if(action==='editor-state')return {editorToken:'token-'+key};
     if(action==='session')return {authenticated:true,session:{userName:'Fixture'}};
     if(action==='catalog')return {objects:[{path:'test.gss',sourceType:'procedure'}]};
-    return {checkoutPath:`/home/var/${key}/checkout`,settings:{serverUrl:'https://fixture.invalid',systemIds:['A'],allSystems:false},
+    return {checkoutPath:checkout(key),settings:{serverUrl:'https://fixture.invalid',systemIds:['A'],allSystems:false},
       summary:{sourceCount:1,changedCount:key==='a'?1:0,uploadableCount:key==='a'?1:0},files:[]};
   };
   const editorState=new ApiEditorState({vscode,run});
   const ui=new ApiSourceUI({vscode,run,editorState});
-  const tool={toolPath:'/tool',toolHome:'/home'};
+  const tool={toolPath:'/tool',toolHome:home};
   const syncStart=activate.indexOf('  async function syncWorkspaces('),syncEnd=activate.indexOf('  return {run,readProjectSummary',syncStart);
   const syncContext=vm.createContext({ui,path,getTool:async()=>tool,mcpSessionHost:{sync:async()=>{}},workspaceSyncGeneration:0});
   vm.runInContext(activate.slice(syncStart,syncEnd)+';globalThis.synchronize=syncWorkspaces;',syncContext);
@@ -46,6 +53,7 @@ function fixture(t) {
   }};
   const localWorkspaceFolders=()=>vscode.workspace.workspaceFolders.map(item=>item.uri.fsPath);
   const sandbox=vm.createContext({path,vscode,context,WorkspaceRegistry,WindowWorkspaceSelection,ToolProcessClient,
+    workspaceSnapshot,refreshDiscoveredRuntime,extensionDisposed:false,
     localWorkspaceFolders,windowToolHome,workspaceSetupCard,
     configuredToolFromSettings:()=>windowToolHome(vscode.workspace.getConfiguration(),localWorkspaceFolders())?tool:undefined,
     processClient:{request:async()=>{registryReads++;if(response instanceof Error)throw response;return response;}},
@@ -64,7 +72,7 @@ function fixture(t) {
   const cardView={webview:{onDidReceiveMessage:callback=>{cardView.receive=callback;return {dispose(){}};},postMessage:async()=>{}}};
   views.cardProvider.resolveWebviewView(cardView);
   t.after(async()=>{views.projectCard.dispose();views.projectOverview.dispose();ui.dispose();await editorState.close();});
-  return {views,ui,api,requests,commands,state,document,editorState,cardView,
+  return {views,ui,api,requests,commands,state,document,editorState,cardView,home,
     setFolder(directory){vscode.workspace.workspaceFolders=[{uri:{scheme:'file',fsPath:directory}}];},
     get registryReads(){return registryReads;},setResponse(value,{invalidate=true}={}){response=value;if(invalidate)views.workspaceRegistry.invalidate();},
     failStatus(key,error){failedKey=key;statusError=error;},failSummary(error){summaryError=error;},get response(){return response;}};
@@ -160,7 +168,7 @@ test('global configuration failure clears stale targets and recovers after a val
   const valid=f.response;f.setResponse(new Error('CONFIG_AUTHORITY_CONFLICT'));await f.views.refresh();
   assert.equal(f.views.projectOverview.provider.getChildren()[0].kind,'global');
   assert.equal(f.views.cardProvider.currentKey,undefined);assert.match(f.cardView.webview.html,/CONFIG_AUTHORITY_CONFLICT/);
-  assert.match(f.cardView.webview.html,/title="\/home"/);
+  assert.ok(f.cardView.webview.html.includes(`title="${escapeHtml(f.home)}"`));
   assert.equal(f.ui.selectedWorkspaceKey,'');assert.equal(f.document.isDirty,true);
   f.setResponse(valid);await f.views.refresh();
   assert.equal(f.views.cardProvider.currentKey,'a');assert.equal(f.ui.selectedWorkspaceKey,'a');
@@ -302,7 +310,8 @@ test('SVN submission lists selected paths without opening differences and retain
   const { registerLegacyProjects } = require('../src/legacy-project');
   class EventEmitter { constructor() { this.event = () => ({ dispose() {} }); } fire() {} dispose() {} }
   const subscriptions = [], requests = [], picks = [], confirmations = [], diffTabs = [], output = [];
-  const workspace = { workspaceKey: 'projects.demo', displayName: 'Demo', checkoutLayout: 'manifest-working-copies' };
+  const workspace = { workspaceKey: 'projects.demo', displayName: 'Demo', checkoutLayout: 'manifest-working-copies',
+    sourceMode:'svn',capabilities:{'svn.platform_save':true},sourceUpload:{enabled:true} };
   const candidates = [
     { id: 'target', path: 'pages/target.json', workingCopyId: 'trade' },
     { id: 'nearby', path: 'pages/nearby.json', workingCopyId: 'trade' },
@@ -326,6 +335,7 @@ test('SVN submission lists selected paths without opening differences and retain
       },
     },
     context: { subscriptions }, getTool: () => ({ toolHome: '/fixture' }), sourceTree: { refresh() {} },
+    getWorkspaces:async()=>[workspace],
     refreshProjects: async () => {},
     getOutput: () => ({showResult:(title, lines) => output.push([title,...lines].join('\n'))}),
     processClient: { async request(_tool, command, args, key, input) {
@@ -422,6 +432,7 @@ test('DATABASE upload shows one approval and rechecks the reviewed mirror before
     const {registerLegacyProjects} = require('../src/legacy-project');
     const {createHash} = require('node:crypto');
     const workspace = {workspaceKey:'projects.db', sourceMode:'database', root:'/fixture/project',
+        sourceUpload:{enabled:true,origin:'https://platform.test'},
         workcopyDir:'/fixture/project/source/workcopy', displayName:'Fixture'};
     const record = {recordId:4, sourceId:'FN-1', sourceType:'procedure', sourcePath:'proc/source.vm',
         name:'Example', trustedBaseline:false, needsMerge:true};
@@ -573,6 +584,7 @@ test('DATABASE SCM releases completed uploads and reverts while their notificati
     const { registerLegacyProjects } = require('../src/legacy-project');
     const { group, scm } = databaseScmFixture();
     const workspace = { workspaceKey:'projects.db', sourceMode:'database', displayName:'Fixture',
+        sourceUpload:{enabled:true,origin:'https://platform.test'},
         root:'/fixture/project', databaseCheckout:true, checkoutPath:'/fixture/project/checkout', capabilities:{'workcopy.open':true} };
     const records = new Map(['upload', 'next', 'revert-one', 'revert-two'].map((name, index) => {
         const sourcePath = `${name}/source.vm`;
@@ -783,6 +795,7 @@ test('DATABASE SCM uploads the intended group without a picker and binds staged 
     const {registerLegacyProjects} = require('../src/legacy-project');
     const {control, group, stagedGroup, scm} = databaseScmFixture();
     const workspace = {workspaceKey:'projects.db', sourceMode:'database', displayName:'Fixture',
+        sourceUpload:{enabled:true,origin:'https://platform.test'},
         root:'/fixture/db', workcopyDir:'/fixture/db/workcopy', capabilities:{'workcopy.open':true}};
     const records = new Map(['first','second','third'].map((name, index) => [name, {
         recordId:index + 1, sourceId:name, sourceType:'procedure', sourcePath:`${name}/source.vm`,
@@ -885,6 +898,7 @@ test('DATABASE SCM batches selected PAGE and procedure uploads with one confirma
     const {createHash} = require('node:crypto');
     const { group, scm } = databaseScmFixture();
     const workspace = {workspaceKey:'projects.db', sourceMode:'database', root:'/fixture/db', displayName:'Fixture',
+        sourceUpload:{enabled:true,origin:'https://platform.test'},
         capabilities: {'workcopy.open':true}};
     const origin = 'https://platform.test';
     const page = {recordId:1, sourceType:'page', sourceId:'PG-FORM', sourcePath:'form/raw.json', name:'Form'};
@@ -1508,10 +1522,10 @@ test('SVN scope picker shows one flat choice for a shared datasource and its sub
       return [rows[0]];
     },showInformationMessage(){},
   }},request:async payload=>{
-    if(payload.action==='scope-save')calls.push([payload.selected,payload.grouped]);
-    return {workspaceKey:'ws-svn',sourceMode:'svn',revision:'v1',scopePaths:['.'],scopeConfigured:false,options:choices};
+    if(payload.action==='scope-save')calls.push([payload.selected,payload.optionsRevision]);
+    return {workspaceKey:'ws-svn',sourceMode:'svn',revision:'v1',scopePaths:['.'],scopeConfigured:false,options:choices,optionsRevision:'catalog'};
   },refreshProjects:async()=>{}});
-  assert.deepEqual(calls,[[['datasources/trade'],true]]);
+  assert.deepEqual(calls,[[choices[0].paths,'catalog']]);
 });
 
 test('inline DATABASE and SVN logins use the configured backend and preserve the exact project identity', async()=>{

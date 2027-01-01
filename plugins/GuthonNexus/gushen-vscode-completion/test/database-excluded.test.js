@@ -74,6 +74,7 @@ test('excluded source view, comparison, export and confirmed cleanup use the sel
 test('DATABASE local changes route excluded records to cleanup without platform preview', async t => {
     const {registerLegacyProjects} = require('../src/legacy-project');
     const workspace = {workspaceKey:'projects.fixture', sourceMode:'database', databaseCheckout:true,
+        sourceUpload:{enabled:true,origin:'https://example.test'},
         root:'/fixture/project', checkoutPath:'/fixture/project/checkout', displayName:'Fixture'};
     const subscriptions = [], calls = [];
     const legacy = registerLegacyProjects({

@@ -24,7 +24,7 @@ from common.command_errors import CommandError
 from common.directory_links import create_directory_link, is_directory_link
 from common.persistence import file_lock
 from common.operation_control import OperationCancelled, checkpoint, publication_barrier
-from common.source_store import source_transaction, prepare_path, read_checkout_file, update_checkout_file
+from common.source_store import checkout_stamp, source_transaction, prepare_path, read_checkout_file, update_checkout_file
 from common.inheritance import SOURCE_CATALOG_VERSION
 from common.source_format import decode_source
 from providers.svn import checkout as svn_checkout
@@ -896,6 +896,28 @@ def find_source_candidates(conn, scope_id, keyword, limit=10, include_paths=Fals
     ).fetchall()
 
 
+def procedure_call_flags(conn, row):
+    """Probe the same local edges as query_source_context, without loading caller lists."""
+    if not row["source_alias_id"] or not row["fun_id"] or row["status"] != "OK":
+        return None
+    if conn.execute(
+        """SELECT count(*) FROM sqlite_master WHERE name IN
+           ('source_body_content','gusen_invoke_call_detail','gusen_invoke_call','gusen_dynamic_call')"""
+    ).fetchone()[0] != 4:
+        return None  # Older read-only catalogs may not contain the derived indexes.
+    return conn.execute(
+        """SELECT source_hash,
+                  EXISTS(SELECT 1 FROM gusen_invoke_call_detail
+                         WHERE scope_id=? AND target_alias_id=? AND target_fun_id=?) AS incoming,
+                  EXISTS(SELECT 1 FROM gusen_invoke_call WHERE source_record_id=?) AS outgoing,
+                  EXISTS(SELECT 1 FROM gusen_dynamic_call WHERE source_record_id=?) AS dynamic
+           FROM source_body_content
+           WHERE source_record_id=? AND json_pointer='' AND indexed_chars=total_chars""",
+        (row["scope_id"], row["source_alias_id"], row["fun_id"],
+         row["record_id"], row["record_id"], row["record_id"]),
+    ).fetchone()
+
+
 def query_source_context(conn, scope_id, source_id, fun_id="", limit=20, source_namespace=""):
     limit = max(1, min(int(limit), 20))
     filters = ["scope_id=?", "source_id=?", "source_table NOT IN ('procedure-inherit','page-inherit')"]
@@ -980,293 +1002,23 @@ def query_incoming_callers(conn, scope_id, target_alias_id, target_fun_id, limit
 
 
 
-def _source_available_sql(alias: str, cfg: dict, rules: dict | None):
-    check_in = f"{_field(alias, cfg['check_in_date_field'])} IS NOT NULL"
-    users = (rules or {}).get("allow_unchecked_check_out_user_ids") or []
-    check_out_field = cfg.get("check_out_user_id_field")
-    if not users or not check_out_field:
-        return check_in
-    quoted = ", ".join(_sql_quote(str(user)) for user in users)
-    return f"({check_in} OR {_field(alias, check_out_field)} IN ({quoted}))"
-
-
-def _sql_quote(value: str):
-    return "'" + value.replace("'", "''") + "'"
-
-
-def _page_select(table_cfg: dict):
-    cfg = _source_table_cfg(table_cfg, PAGE_SOURCE_TYPE)
-    module_table = cfg.get("module_table_name")
-    mk_name = "NULL"
-    mk_order_no = "NULL"
-    model_id = "NULL"
-    model_name = "NULL"
-    model_order_no = "NULL"
-    join = ""
-    if module_table:
-        mk_name = _field("m", cfg["module_name_field"])
-        join = f"LEFT JOIN {_name(module_table)} m ON {_field('p', cfg['module_join_field'])} = {_field('m', cfg['module_join_field'])}"
-        mk_order_no = _field("m", cfg.get("module_order_field"))
-        model_id = _field("m", cfg.get("module_model_field"))
-        if cfg.get("model_table_name") and cfg.get("module_model_field") and cfg.get("model_id_field"):
-            join += f"\nLEFT JOIN {_name(cfg['model_table_name'])} md ON {model_id} = {_field('md', cfg['model_id_field'])}"
-            model_name = _field("md", cfg.get("model_name_field"))
-            model_order_no = _field("md", cfg.get("model_order_field"))
-    return cfg, f"""
-SELECT
-    '{PAGE_SOURCE_TYPE}' AS source_table,
-    {_field('p', cfg['id_field'])} AS source_id,
-    {_field('p', cfg['alias_field'])} AS source_alias_id,
-    '' AS fun_id,
-    {_field('p', cfg['name_field'])} AS source_name,
-    {_field('p', cfg['content_field'])} AS source_content,
-    {_field('p', cfg['update_time_field'])} AS update_time,
-    {_field('p', cfg.get('check_out_user_id_field'))} AS check_out_user_id,
-    {_field('p', cfg.get('check_out_date_field'))} AS check_out_date,
-    {_field('p', cfg['check_in_date_field'])} AS check_in_date,
-    {_field('p', cfg.get('version_mac_field'))} AS version_mac,
-    {_field('p', cfg.get('error_field'))} AS is_error,
-    {_field('p', cfg.get('error_message_field'))} AS err_msg,
-    {_field('p', cfg['system_id_field'])} AS system_id,
-    {_field('p', cfg.get('module_join_field'))} AS mk_id,
-    {mk_name} AS mk_name,
-    {mk_order_no} AS mk_order_no,
-    {model_id} AS model_id,
-    {model_name} AS model_name,
-    {model_order_no} AS model_order_no
-FROM {_name(cfg['source_table_name'])} p
-{join}
-"""
-
-
-def page_inventory_sql(table_cfg: dict):
-    cfg = _source_table_cfg(table_cfg, PAGE_SOURCE_TYPE)
-    return f"""
-SELECT
-    '{PAGE_SOURCE_TYPE}' AS source_table,
-    {_field('p', cfg['id_field'])} AS source_id,
-    {_field('p', cfg['alias_field'])} AS source_alias_id
-FROM {_name(cfg['source_table_name'])} p
-WHERE 1=1
-  {{system_filter}}
-"""
-
-
-def _build_model_paths(rows):
-    nodes = {
-        _str(row.get("model_id")): {
-            "model_id": _str(row.get("model_id")),
-            "model_name": _str(row.get("model_name")),
-            "model_order_no": row.get("model_order_no"),
-            "parent_model_id": _str(row.get("parent_model_id")),
-        }
-        for row in rows
-        if row.get("model_id")
-    }
-    paths = {}
-    for model_id in nodes:
-        path = []
-        current = model_id
-        seen = set()
-        while current and current in nodes and current not in seen:
-            seen.add(current)
-            path.append(nodes[current])
-            current = nodes[current]["parent_model_id"]
-        paths[model_id] = list(reversed(path))
-    return paths
-
-
-def load_model_paths(remote, table_cfg: dict):
-    cfg = _source_table_cfg(table_cfg, PAGE_SOURCE_TYPE)
-    required = ("model_table_name", "model_id_field", "model_name_field", "model_parent_field")
-    if not all(cfg.get(key) for key in required):
-        return {}
-    with remote.cursor() as cur:
-        cur.execute(
-            f"""
-SELECT
-    {_field('md', cfg['model_id_field'])} AS model_id,
-    {_field('md', cfg['model_name_field'])} AS model_name,
-    {_field('md', cfg.get('model_order_field'))} AS model_order_no,
-    {_field('md', cfg['model_parent_field'])} AS parent_model_id
-FROM {_name(cfg['model_table_name'])} md
-"""
-        )
-        return _build_model_paths(cur.fetchall())
-
-
-def page_sql(table_cfg: dict, rules: dict | None = None):
-    cfg, select = _page_select(table_cfg)
-    return f"""
-{select}
-WHERE {_source_available_sql('p', cfg, rules)}
-  AND ({_field('p', cfg.get('error_field'))} IS NULL OR {_field('p', cfg.get('error_field'))} <> '1')
-  AND ({_field('p', cfg['update_time_field'])} >= %s OR {_field('p', cfg['check_in_date_field'])} >= %s)
-  {{system_filter}}
-ORDER BY {_field('p', cfg['update_time_field'])}, {_field('p', cfg['id_field'])}
-"""
-
-
-def procedure_inventory_sql(table_cfg):
-    # Existence is independent of update time, checkout state and compile errors.
-    cfg = _source_table_cfg(table_cfg, PROCEDURE_SOURCE_TYPE)
-    return f"""
-SELECT {_field('s', cfg['id_field'])} AS source_id,
-       {_field('s', cfg['fun_id_field'])} AS fun_id
-FROM {_name(cfg['procedure_table_name'])} p
-JOIN {_name(cfg['source_table_name'])} s ON {_field('p', cfg['join_field'])} = {_field('s', cfg['join_field'])}
-WHERE 1=1
-  {{data_source_filter}}
-"""
-
-
-def proc_sql(table_cfg: dict, rules: dict | None = None):
-    cfg = _source_table_cfg(table_cfg, PROCEDURE_SOURCE_TYPE)
-    return f"""
-SELECT
-    '{PROCEDURE_SOURCE_TYPE}' AS source_table,
-    {_field('s', cfg['id_field'])} AS source_id,
-    {_field('p', cfg['alias_field'])} AS source_alias_id,
-    {_field('s', cfg['fun_id_field'])} AS fun_id,
-    {_field('s', cfg['name_field'])} AS source_name,
-    {_field('s', cfg['content_field'])} AS source_content,
-    {_field('s', cfg.get('product_content_field'))} AS product_source_content,
-    {_field('s', cfg['update_time_field'])} AS update_time,
-    {_field('s', cfg.get('check_out_user_id_field'))} AS check_out_user_id,
-    {_field('s', cfg.get('check_out_date_field'))} AS check_out_date,
-    {_field('s', cfg['check_in_date_field'])} AS check_in_date,
-    {_field('s', cfg.get('version_mac_field'))} AS version_mac,
-    {_field('s', cfg.get('error_field'))} AS is_error,
-    {_field('s', cfg.get('error_message_field'))} AS err_msg,
-    {_field('s', cfg.get('params_field'))} AS fun_params,
-    {_field('p', cfg.get('procedure_name_field'))} AS procedure_name,
-    {_field('p', cfg['data_source_id_field'])} AS data_source_id
-FROM {_name(cfg['procedure_table_name'])} p
-JOIN {_name(cfg['source_table_name'])} s ON {_field('p', cfg['join_field'])} = {_field('s', cfg['join_field'])}
-WHERE {_source_available_sql('s', cfg, rules)}
-  AND ({_field('s', cfg.get('error_field'))} IS NULL OR {_field('s', cfg.get('error_field'))} <> '1')
-  AND ({_field('s', cfg['update_time_field'])} >= %s OR {_field('s', cfg['check_in_date_field'])} >= %s)
-  {{data_source_filter}}
-ORDER BY {_field('s', cfg['update_time_field'])}, {_field('s', cfg['id_field'])}, {_field('s', cfg['fun_id_field'])}
-"""
-
-
-def module_page_sql(table_cfg: dict, row: dict, rules: dict | None = None):
-    cfg, select = _page_select(table_cfg)
-    if not cfg.get("module_join_field"):
-        raise SystemExit("page module_join_field is required for module pull")
-    filters = [f"{_field('p', cfg['module_join_field'])} = %s"]
-    params = [row["mk_id"]]
-    if row.get("system_id"):
-        filters.append(f"{_field('p', cfg['system_id_field'])} = %s")
-        params.append(row["system_id"])
-    return (
-        f"""
-{select}
-WHERE {_source_available_sql('p', cfg, rules)}
-  AND ({_field('p', cfg.get('error_field'))} IS NULL OR {_field('p', cfg.get('error_field'))} <> '1')
-  AND {' AND '.join(filters)}
-ORDER BY {_field('p', cfg['update_time_field'])} DESC, {_field('p', cfg['id_field'])} DESC
-""",
-        params,
-    )
-
-
-def single_source_sql(table_cfg: dict, source_type: str, payload: dict, rules: dict | None = None, *,
-                      verified_version: str | None = None):
-    verified = verified_version is not None
-    if verified and (not isinstance(verified_version, str) or not verified_version):
-        raise ValueError("核验回拉需要有效版本")
-    if source_type == PAGE_SOURCE_TYPE:
-        cfg, select = _page_select(table_cfg)
-        filters = []
-        params = []
-        if payload.get("sourceId"):
-            filters.append(f"{_field('p', cfg['id_field'])} = %s")
-            params.append(payload["sourceId"])
-        elif payload.get("alias"):
-            filters.append(f"{_field('p', cfg['alias_field'])} = %s")
-            params.append(payload["alias"])
-        else:
-            raise SystemExit("page sourceId or alias is required")
-        available = _source_available_sql("p", cfg, rules)
-        if verified:
-            if not all(payload.get(key) for key in ("sourceId", "alias", "systemId")) or not cfg.get("version_mac_field"):
-                raise ValueError("发布回拉需要完整的 DATABASE PAGE 身份和版本字段")
-            available = f"{_field('p', cfg['version_mac_field'])} = %s"
-            alias_field = _field("p", cfg["alias_field"])
-            id_field = _field("p", cfg["id_field"])
-            filters.extend((f"COALESCE(NULLIF({alias_field}, ''), {id_field}) = %s",
-                            f"{_field('p', cfg['system_id_field'])} = %s"))
-            params = [verified_version, payload["sourceId"], payload["alias"], payload["systemId"]]
-        return (
-            f"""
-{select}
-WHERE {available}
-  AND ({_field('p', cfg.get('error_field'))} IS NULL OR {_field('p', cfg.get('error_field'))} <> '1')
-  AND {' AND '.join(filters)}
-ORDER BY {_field('p', cfg['update_time_field'])} DESC, {_field('p', cfg['id_field'])} DESC
-LIMIT {2 if verified else 1}
-""",
-            params,
-        )
-    if source_type == PROCEDURE_SOURCE_TYPE:
-        cfg = _source_table_cfg(table_cfg, PROCEDURE_SOURCE_TYPE)
-        filters = []
-        params = []
-        if payload.get("sourceId"):
-            filters.append(f"{_field('s', cfg['id_field'])} = %s")
-            params.append(payload["sourceId"])
-        elif payload.get("alias"):
-            filters.append(f"{_field('p', cfg['alias_field'])} = %s")
-            params.append(payload["alias"])
-        else:
-            raise SystemExit("procedure sourceId or alias is required")
-        if not payload.get("funId"):
-            raise SystemExit("procedure funId is required")
-        filters.append(f"{_field('s', cfg['fun_id_field'])} = %s")
-        params.append(payload["funId"])
-        available = _source_available_sql("s", cfg, rules)
-        if verified:
-            if not all(payload.get(key) for key in ("sourceId", "alias", "dataSourceId")):
-                raise ValueError("发布回拉需要完整的数据库过程函数身份")
-            filters.extend((f"{_field('p', cfg['alias_field'])} = %s", f"{_field('p', cfg['data_source_id_field'])} = %s"))
-            params.extend((payload["alias"], payload["dataSourceId"]))
-            # A previously verified save may still be checked out. Only that
-            # specific version can bypass the regular pull's check-in filter.
-            available = f"{_field('s', cfg.get('version_mac_field'))} = %s"
-            params.insert(0, verified_version)
-        return (
-            f"""
-SELECT
-    '{PROCEDURE_SOURCE_TYPE}' AS source_table,
-    {_field('s', cfg['id_field'])} AS source_id,
-    {_field('p', cfg['alias_field'])} AS source_alias_id,
-    {_field('s', cfg['fun_id_field'])} AS fun_id,
-    {_field('s', cfg['name_field'])} AS source_name,
-    {_field('s', cfg['content_field'])} AS source_content,
-    {_field('s', cfg.get('product_content_field'))} AS product_source_content,
-    {_field('s', cfg['update_time_field'])} AS update_time,
-    {_field('s', cfg.get('check_out_user_id_field'))} AS check_out_user_id,
-    {_field('s', cfg.get('check_out_date_field'))} AS check_out_date,
-    {_field('s', cfg['check_in_date_field'])} AS check_in_date,
-    {_field('s', cfg.get('version_mac_field'))} AS version_mac,
-    {_field('s', cfg.get('error_field'))} AS is_error,
-    {_field('s', cfg.get('error_message_field'))} AS err_msg,
-    {_field('s', cfg.get('params_field'))} AS fun_params,
-    {_field('p', cfg.get('procedure_name_field'))} AS procedure_name,
-    {_field('p', cfg['data_source_id_field'])} AS data_source_id
-FROM {_name(cfg['procedure_table_name'])} p
-JOIN {_name(cfg['source_table_name'])} s ON {_field('p', cfg['join_field'])} = {_field('s', cfg['join_field'])}
-WHERE {available}
-  AND ({_field('s', cfg.get('error_field'))} IS NULL OR {_field('s', cfg.get('error_field'))} <> '1')
-  AND {' AND '.join(filters)}
-ORDER BY {_field('s', cfg['update_time_field'])} DESC, {_field('s', cfg['id_field'])} DESC
-LIMIT {2 if verified else 1}
-""",
-            params,
-        )
-    raise SystemExit(f"Unsupported sourceType: {source_type}")
+from common import legacy_exports as _legacy_exports
+from common.legacy_sql import (
+    _build_model_paths,
+    _field,
+    _name,
+    _page_select,
+    _source_available_sql,
+    _source_table_cfg,
+    _sql_quote,
+    load_model_paths,
+    module_page_sql,
+    page_inventory_sql,
+    page_sql,
+    proc_sql,
+    procedure_inventory_sql,
+    single_source_sql,
+)
 
 
 def database_pull_preflight(config, workspace, *, include_system_scripts=False):
@@ -2293,16 +2045,18 @@ def upsert_source(conn, row, layer, scope_id, project_id, layer_cfg, system_scop
         from common.database_source_publish import capture_clean_workcopy
 
         capture_clean_workcopy(workspace, existing, ROOT / existing["local_path"])
+    old_path = ROOT / existing["local_path"] if existing and existing["local_path"] else None
+    moving = old_path is not None and old_path.resolve() != desired_path.resolve()
+    # A save at the old location during the move must abort the transaction.
+    old_stamp = checkout_stamp(old_path / ("source.vm" if procedure else "raw.json")) if moving and checkout else None
     local_path, status, scripts, indexed_hash = write_source(
         row, layer, scope_id, project_id, layer_cfg, system_scope, change_key, workspace,
         previous=existing, publication=publication,
     )
     if procedure:
         _ensure_shared_procedure_aliases(local_path.parent.parent, row, system_scope)
-    if existing and existing["local_path"]:
-        old_path = ROOT / existing["local_path"]
-        if old_path.resolve() != local_path.resolve():
-            remove_source_path(old_path, workspace, source_table=row["source_table"])
+    if moving:
+        remove_source_path(old_path, workspace, source_table=row["source_table"], expected_stamp=old_stamp)
     indexed_time = _now()
     identity = (
         layer,
@@ -2386,36 +2140,108 @@ def _index_database_details(conn, record_id, row, local_path, scripts, layer, sc
         )
 
 
-def refresh_database_checkout_object(workspace, row, target, content):
-    """Rebuild the derived details from a saved canonical checkout object."""
+def _index_saved_checkout_object(conn, row, target, content):
+    record_id = row["record_id"]
+    indexed = conn.execute("SELECT * FROM gusen_source_record WHERE record_id=?", (record_id,)).fetchone()
+    if indexed != row or target.read_bytes() != content:
+        raise ValueError("索引刷新前源码或登记信息已变化，请重新核对")
+    source_hash = hashlib.sha256(content).hexdigest()
+    procedure = row["source_table"] == PROCEDURE_SOURCE_TYPE
+    if procedure and conn.execute(
+        """SELECT 1 FROM source_body_content
+           WHERE source_record_id=? AND json_pointer='' AND source_hash=?""", (record_id, source_hash)
+    ).fetchone():
+        return source_hash
+    identity = tuple(row[key] for key in ("source_layer", "scope_id", "project_id", "source_table", "source_id", "fun_id"))
+    _delete_call_index(conn, identity)
+    scripts = []
+    if procedure:
+        scripts.append(("procedure_script", target, decode_source(content)[0]))
+    _index_database_details(conn, record_id, {**dict(row), "source_hash": source_hash}, target.parent, scripts, *identity[:3])
+    if target.read_bytes() != content:
+        raise ValueError("源码在索引刷新期间变化，请重新核对")
+    return source_hash
+
+
+@contextmanager
+def _checkout_index_writer(workspace):
     index_uri = workspace["indexPath"].as_uri() + "?mode=rw"
     with closing(sqlite3.connect(index_uri, uri=True, timeout=INDEX_BUSY_TIMEOUT_MS / 1000)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA recursive_triggers=ON")
-        record_id = row["record_id"]
-        indexed = conn.execute("SELECT * FROM gusen_source_record WHERE record_id=?", (record_id,)).fetchone()
-        if indexed != row or target.read_bytes() != content:
-            raise ValueError("源码已保存，但索引刷新前版本已变化，请重新核对")
-        source_hash = hashlib.sha256(content).hexdigest()
-        procedure = row["source_table"] == PROCEDURE_SOURCE_TYPE
-        if procedure and conn.execute(
-            """SELECT 1 FROM source_body_content
-               WHERE source_record_id=? AND json_pointer='' AND source_hash=?""", (record_id, source_hash)
-        ).fetchone():
-            return source_hash
-        identity = tuple(row[key] for key in ("source_layer", "scope_id", "project_id", "source_table", "source_id", "fun_id"))
-        _delete_call_index(conn, identity)
-        scripts = []
-        if procedure:
-            scripts.append(("procedure_script", target, decode_source(content)[0]))
-        _index_database_details(conn, record_id, {**dict(row), "source_hash": source_hash}, target.parent, scripts, *identity[:3])
-        if target.read_bytes() != content:
-            raise ValueError("源码在索引刷新期间变化，请重新核对")
+        yield conn
+
+
+def refresh_database_checkout_object(workspace, row, target, content):
+    """Rebuild the derived details from a saved canonical checkout object."""
+    with _checkout_index_writer(workspace) as conn:
+        digest = _index_saved_checkout_object(conn, row, target, content)
         conn.commit()
-        return source_hash
+        return digest
 
 
-def remove_source_path(path: Path, workspace=None, *, source_table):
+def save_database_checkout_object(workspace, row, target, current, content, *, baseline=None, updated=None):
+    """Commit a controlled edit, its optional basis change and the index as one recoverable unit."""
+    from common import database_checkout
+    from common.source_store import require_recovered_checkout
+
+    with _checkout_index_writer(workspace) as conn:
+        require_recovered_checkout(conn, workspace)
+        stamp = checkout_stamp(target)
+        if stamp is None or read_checkout_file(target) != current:
+            raise ValueError("保存前源码已变化，请重新审阅")
+        if baseline is not None and database_checkout.require(workspace, row) != baseline:
+            raise ValueError("保存前同步基线已变化，请重新审阅")
+        try:
+            with source_transaction(conn, workspace):
+                if updated is not None and updated != baseline:
+                    database_checkout.write(workspace, row, updated)
+                if content != current:
+                    update_checkout_file(target, content, expected_stamp=stamp)
+                elif checkout_stamp(target) != stamp:
+                    raise ValueError("确认合并时本地源码已变化，请重新审阅")
+                _index_saved_checkout_object(conn, row, target, content)
+        except OSError as error:
+            try:
+                require_recovered_checkout(conn, workspace)
+            except ValueError:
+                raise OSError("保存中断且源码事务尚未恢复，已保留备份。请核对本地修改后重新更新源码，勿重放保存。") from error
+            raise
+
+
+def _retire_page_scripts(workspace, base, previous, outputs):
+    """Retire obsolete scripts and return write preconditions for newly projected paths."""
+    from common.database_sync_receipts import unchanged_projections
+
+    folder = base / "scripts"
+    keep = {path for path in outputs if path.parent == folder}
+    if not folder.is_dir():
+        return dict.fromkeys(keep)
+    if folder.resolve() != folder or is_directory_link(folder):
+        raise ValueError(f"DATABASE 脚本目录包含链接：{folder}")
+    known = set(_source_output_paths({"source_table": PAGE_SOURCE_TYPE, "source_content": previous}, base))
+    by_name = {path.name.casefold(): path for path in keep}
+    obsolete = set(folder.iterdir()) - keep
+    # A local PAGE edit may already have removed a field from raw.json.
+    # A path outside that model needs a current receipt to be removed or replaced.
+    verified = unchanged_projections(workspace, (obsolete | keep) - known)
+    # A case-only rename can refer to the very same file on macOS and Windows.
+    for path in (obsolete | known) - keep:
+        alias = by_name.get(path.name.casefold())
+        if alias and alias.exists() and path.is_file() and not path.is_symlink() and path.samefile(alias):
+            obsolete.discard(path)
+            if path in known:
+                known.add(alias)
+            elif path in verified:
+                verified[alias] = verified[path]
+    for path in obsolete & verified.keys():
+        update_checkout_file(path, None, expected_stamp=verified[path])
+    for path in sorted(obsolete & known):
+        update_checkout_file(path, None)
+    return {path: verified.get(path) for path in keep - known}
+
+
+def remove_source_path(path: Path, workspace, *, source_table, expected_stamp):
     root = (workspace or current_workspace())["readonlyDir"].resolve()
     target = path.resolve()
     if target == root or root not in target.parents:
@@ -2423,20 +2249,18 @@ def remove_source_path(path: Path, workspace=None, *, source_table):
     if workspace and workspace.get("databaseCheckout"):
         if target != path.absolute() or is_directory_link(path):
             raise ValueError(f"DATABASE 不允许清理链接：{path}")
-        if not target.exists():
+        if not target.exists() and expected_stamp is None:
             return
         # Only retire managed files. A user's extra files must not be swept
         # into the transaction when an object leaves scope or moves.
         page = source_table == PAGE_SOURCE_TYPE
         primary = target / ("raw.json" if page else "source.vm")
-        if primary.resolve() != primary:
-            raise ValueError(f"DATABASE 源码路径包含链接：{primary}")
+        if checkout_stamp(primary) != expected_stamp:
+            raise ValueError(f"清理前本地源码已变化，请重新核对：{primary}")
         if page:
             previous = decode_source(read_checkout_file(primary))[0] if primary.is_file() else ""
-            for projection in _source_output_paths({"source_table": PAGE_SOURCE_TYPE, "source_content": previous}, target):
-                if projection != primary:
-                    update_checkout_file(projection, None)
-        update_checkout_file(primary, None)
+            _retire_page_scripts(workspace, target, previous, ())
+        update_checkout_file(primary, None, expected_stamp=expected_stamp)
         update_checkout_file(target / "meta.json", None)
         for folder in ([target / "scripts", target] if page else [target]):
             if folder.is_dir() and not is_directory_link(folder) and not any(folder.iterdir()):
@@ -2476,6 +2300,7 @@ def _reconcile_inventory(conn, scope, inventory, workspace):
 
 
 def _remove_indexed_database_source(conn, identity, target, workspace):
+    stamp = None
     if target is not None and workspace and workspace.get("databaseCheckout"):
         from common import database_checkout
         from common.database_source_publish import same_workcopy_source
@@ -2486,17 +2311,35 @@ def _remove_indexed_database_source(conn, identity, target, workspace):
         ).fetchone()
         file = target / ("raw.json" if identity[3] == PAGE_SOURCE_TYPE else "source.vm")
         baseline = database_checkout.read(workspace, row)
-        extra_files = identity[3] == PROCEDURE_SOURCE_TYPE and target.is_dir() and any(
-            child.name not in {"source.vm", "meta.json"} or child.is_symlink() or not child.is_file()
-            for child in target.iterdir()
-        )
-        if extra_files or (file.is_file() and (baseline is None or not same_workcopy_source(row, read_checkout_file(file), baseline.content))):
+        extra_files = False
+        if target.is_dir():
+            if identity[3] == PROCEDURE_SOURCE_TYPE:
+                extra_files = any(
+                    child.name not in {"source.vm", "meta.json"} or child.is_symlink() or not child.is_file()
+                    for child in target.iterdir()
+                )
+            elif identity[3] == PAGE_SOURCE_TYPE:
+                for child in target.iterdir():
+                    if child.is_symlink():
+                        extra_files = True
+                        break
+                    if child.name == "scripts":
+                        if not child.is_dir() or any(
+                            sub.is_symlink() or not sub.is_file() for sub in child.iterdir()
+                        ):
+                            extra_files = True
+                            break
+                    elif child.name not in {"raw.json", "meta.json"} or not child.is_file():
+                        extra_files = True
+                        break
+        stamp = None if extra_files else checkout_stamp(file)
+        if extra_files or (stamp is not None and (baseline is None or not same_workcopy_source(row, read_checkout_file(file), baseline.content))):
             conn.execute("UPDATE gusen_source_record SET status='OUT_OF_SCOPE' WHERE record_id=?", (row["record_id"],))
             return False
         if baseline is not None:
             prepare_path(database_checkout._path(workspace, row), regular_file=True)
     if target is not None:
-        remove_source_path(target, workspace, source_table=identity[3])
+        remove_source_path(target, workspace, source_table=identity[3], expected_stamp=stamp)
     _delete_call_index(conn, identity)
     conn.execute(
         """DELETE FROM gusen_source_record WHERE source_layer=? AND scope_id=? AND project_id=?
@@ -2549,7 +2392,7 @@ def write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, chan
     retained = None
     canonical = None
     if checkout:
-        from common.database_checkout import reconcile
+        from common.database_checkout import read, reconcile
         from common.database_sync_receipts import file_stamp, saved_version
         from common.legacy_source_read import _source_metadata
 
@@ -2564,6 +2407,10 @@ def write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, chan
             raise ValueError("DATABASE 源码路径包含链接")
         stamp = file_stamp(old_file.lstat()) if old_file.is_file() else None
         local = read_checkout_file(old_file) if stamp else None
+        # A failed first sync may leave a directory containing only someone else's files.
+        # Check ownership before reconcile creates the new baseline.
+        first_page = (not procedure_checkout and previous is None
+                      and (not base.is_dir() or read(workspace, row) is None))
         previous_meta = _source_metadata(old_file) if procedure_checkout and previous else {}
         migrating_expanded_source = (procedure_checkout and previous is not None
                                      and "procedure_product_hash" not in previous_meta
@@ -2581,13 +2428,14 @@ def write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, chan
                     retained = (str(old_file), stamp, digest)
         content = decode_source(working)[0]
     in_place = checkout and base.is_dir()
+    transactional = in_place
     if not in_place:
         if checkout and os.path.lexists(base):
             raise ValueError(f"DATABASE 目标目录已被占用：{base}")
-        prepare_path(base)
+        transactional = prepare_path(base) and checkout
         if not checkout and base.exists():
             shutil.rmtree(base)
-        base.mkdir(parents=True, exist_ok=True)
+        base.mkdir(parents=True, exist_ok=not checkout)
     status = "OK" if content else "EMPTY_CONTENT"
     meta = {
         key: _str(value)
@@ -2620,16 +2468,20 @@ def write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, chan
         scripts = [("procedure_script", script_path, content)]
     outputs[base / "meta.json"] = json.dumps(meta, ensure_ascii=False, indent=2).replace("\n", os.linesep).encode("utf-8")
     changed = []
-    if in_place:
-        if not procedure_checkout:
+    if transactional:
+        script_stamps = {}
+        if in_place and not procedure_checkout and not first_page:
             previous_model = decode_source(local)[0] if local else ""
-            previous_paths = _source_output_paths({"source_table": PAGE_SOURCE_TYPE,
-                                                   "source_content": previous_model}, base)
-            for path in sorted(set(previous_paths).difference(outputs)):
-                outputs[path] = None
+            script_stamps = _retire_page_scripts(workspace, base, previous_model, outputs)
+            if canonical not in outputs and local is not None:
+                outputs[canonical] = None
         for path, data in outputs.items():
-            if path == canonical:
+            if not in_place:
+                updated = update_checkout_file(path, data, expected_stamp=None, created_root=base)
+            elif path == canonical:
                 updated = update_checkout_file(path, data, expected_stamp=stamp)
+            elif first_page or path in script_stamps:
+                updated = update_checkout_file(path, data, expected_stamp=script_stamps.get(path))
             else:
                 updated = update_checkout_file(path, data)
             if updated and data is not None:
@@ -2640,7 +2492,7 @@ def write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, chan
             path.write_bytes(data)
             changed.append(path)
     record_generated_files(changed)
-    record_checkout_versions(changed, canonical=canonical, retained=retained)
+    record_checkout_versions(changed, canonical=canonical, retained=retained, outputs=outputs)
     indexed_hash = hashlib.sha256(working).hexdigest() if canonical is not None and row["source_table"] == PROCEDURE_SOURCE_TYPE else ""
     return base, status, scripts, indexed_hash
 
@@ -2668,7 +2520,7 @@ def _database_index_payload(row, local_path, scripts):
     try:
         from common.page_projection import extract_page_fields, extract_page_scripts
 
-        page_data = json.loads(raw_path.read_text(encoding="utf-8"))
+        page_data = json.loads(read_checkout_file(raw_path).decode("utf-8"))
         page_data = json.loads(page_data) if isinstance(page_data, str) else page_data
         if not isinstance(page_data, dict):
             return [], None
@@ -2693,7 +2545,7 @@ def _database_index_payload(row, local_path, scripts):
             for field in extract_page_fields(page_data, include_buttons=True)
         )
         return fragments, page_data
-    except (OSError, json.JSONDecodeError):
+    except json.JSONDecodeError:
         return [], None
 
 
@@ -2934,137 +2786,15 @@ def reindex_local_calls(conn):
 
 
 def export_product_docs(conn, scope_id, workspace=None):
-    out = (workspace or current_workspace())["contextDir"]
-    out.mkdir(parents=True, exist_ok=True)
-    rows = conn.execute(
-        """
-        SELECT * FROM gusen_source_record
-        WHERE source_layer='PRODUCT' AND scope_id=?
-        ORDER BY source_table, source_alias_id, fun_id
-        """,
-        (scope_id,),
-    ).fetchall()
-    _write_table(
-        out / "source-index.md",
-        "产品源码索引",
-        ["类型", "别名", "函数", "名称", "状态", "本地路径"],
-        [[r["source_table"], r["source_alias_id"], r["fun_id"], r["source_name"], r["status"], r["local_path"]] for r in rows],
-    )
-    calls = conn.execute(
-        """
-        SELECT * FROM gusen_invoke_call_detail
-        WHERE source_layer='PRODUCT' AND scope_id=?
-        ORDER BY source_table, source_alias_id, fun_id, line_no
-        """,
-        (scope_id,),
-    ).fetchall()
-    _write_table(
-        out / "invoke-index.md",
-        "产品调用索引",
-        ["来源类型", "来源别名", "来源函数", "脚本位置", "行号", "调用类型", "目标别名", "目标函数", "置信度"],
-        [[c["source_table"], c["source_alias_id"], c["fun_id"], c["json_path"], c["line_no"], c["invoke_type"], c["target_alias_id"], c["target_fun_id"], c["confidence"]] for c in calls],
-    )
-    dynamic_calls = conn.execute(
-        """
-        SELECT * FROM gusen_dynamic_call_detail
-        WHERE source_layer='PRODUCT' AND scope_id=?
-        ORDER BY source_table, source_alias_id, fun_id, line_no
-        """,
-        (scope_id,),
-    ).fetchall()
-    _write_table(
-        out / "dynamic-invoke-points.md",
-        "产品动态调用点",
-        ["来源类型", "来源别名", "来源函数", "脚本位置", "行号", "原因", "表达式", "置信度"],
-        [[c["source_table"], c["source_alias_id"], c["fun_id"], c["json_path"], c["line_no"], c["reason"], c["invoke_expr"], c["confidence"]] for c in dynamic_calls],
-    )
+    return _legacy_exports.export_product_docs(conn, scope_id, workspace or current_workspace())
 
 
 def export_project_docs(conn, project_id, workspace=None):
-    out = (workspace or current_workspace())["contextDir"]
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "effective-source-index.md").unlink(missing_ok=True)
-    rows = conn.execute(
-        "SELECT * FROM gusen_source_record WHERE source_layer='PROJECT' AND project_id=? ORDER BY source_table, source_alias_id, fun_id",
-        (project_id,),
-    ).fetchall()
-    _write_table(out / "source-index.md", "项目源码索引", ["类型", "别名", "函数", "本地路径"], [[r["source_table"], r["source_alias_id"], r["fun_id"], r["local_path"]] for r in rows])
-    calls = []
-    for row in rows:
-        calls.extend(
-            conn.execute(
-                """
-                SELECT * FROM gusen_invoke_call_detail
-                WHERE source_layer=? AND scope_id=? AND project_id=? AND source_table=? AND source_id=? AND fun_id=?
-                ORDER BY source_alias_id, fun_id, line_no
-                """,
-                (
-                    "PROJECT",
-                    row["scope_id"],
-                    project_id,
-                    row["source_table"],
-                    row["source_id"],
-                    row["fun_id"],
-                ),
-            ).fetchall()
-        )
-    _write_table(out / "invoke-index.md", "项目调用索引", ["来源层", "来源类型", "来源别名", "来源函数", "脚本位置", "行号", "调用类型", "目标别名", "目标函数", "置信度"], [[c["source_layer"], c["source_table"], c["source_alias_id"], c["fun_id"], c["script_type"], c["line_no"], c["invoke_type"], c["target_alias_id"], c["target_fun_id"], c["confidence"]] for c in calls])
+    return _legacy_exports.export_project_docs(conn, project_id, workspace or current_workspace())
 
 
 def export_knowledge_readme(conn, index_db, active, source_mode="database"):
-    out = current_workspace()["contextDir"]
-    out.mkdir(parents=True, exist_ok=True)
-    source_mode = str(source_mode or "database").strip().lower()
-    if source_mode not in SOURCE_MODES:
-        raise ValueError(f"Unsupported source mode for knowledge README: {source_mode}")
-    source_count = conn.execute("SELECT COUNT(*) FROM gusen_source_record").fetchone()[0]
-    call_count = conn.execute("SELECT COUNT(*) FROM gusen_invoke_call").fetchone()[0]
-    dynamic_count = conn.execute("SELECT COUNT(*) FROM gusen_dynamic_call").fetchone()[0]
-    lines = [
-        "# 谷神源码知识入口",
-        "",
-        f"- 当前索引：`{index_db}`",
-        f"- 当前工作区：`{active}`",
-        f"- 当前源码模式：`{source_mode.upper()}`",
-        f"- 生成时统计：源码对象 {source_count}，静态调用 {call_count}，动态调用点 {dynamic_count}",
-        "",
-        "AI 开发先按问题类型查询有界索引，不读取全量 Markdown 索引，也不直接依赖内部表结构：",
-        "",
-        "```text",
-    ]
-    if source_mode == "svn":
-        lines.extend(
-            [
-                f'command + ["svn", "--home", home, "--workspace", "{active}", "--", "facts", "--keyword", "<错误、条件、字段或业务词>"]',
-                f'command + ["svn", "--home", home, "--workspace", "{active}", "--", "explain", "--table", "<表名>"]',
-                f'command + ["svn", "--home", home, "--workspace", "{active}", "--", "explain", "--bill-type", "<单据类型>", "--data-source-id", "<数据源ID>"]',
-            ]
-        )
-    else:
-        lines.extend(
-            [
-                f'command + ["query", "--home", home, "--workspace", "{active}", "--", "facts", "--keyword", "<错误、条件、字段或业务词>"]',
-                f'command + ["query", "--home", home, "--workspace", "{active}", "--", "explain", "--table", "<表名>"]',
-                f'command + ["query", "--home", home, "--workspace", "{active}", "--", "explain", "--bill-type", "<单据类型>", "--data-source-id", "<数据源ID>"]',
-            ]
-        )
-    lines.extend(
-        [
-            f'command + ["query", "--home", home, "--workspace", "{active}", "--", "find", "<对象名、别名或ID>"]',
-            f'command + ["query", "--home", home, "--workspace", "{active}", "--", "context", "--source-id", "<source_id>", "--fun", "<fun_id>"]',
-            f'command + ["query", "--home", home, "--workspace", "{active}", "--", "callers", "--alias", "<source_alias_id>", "--fun", "<fun_id>"]',
-            "```",
-            "",
-            "其中 `command` 和 `home` 读取自 `var/nexus/tool-runtime.json`；该文件由 Guthon Nexus 按当前发行或调试模式生成。对象名不明确时才用 `find`，共享函数或跨对象影响分析时才补 `context`/`callers`。",
-            "",
-            "默认只读取首屏结果；仅在证据不足时使用返回的 `continuationToken` 续查。PAGE 行号属于返回的 JSON Pointer 片段，不是原始 JSON 文件行号。索引是静态定位证据，实际修改前仍须按 provider 读取目标源码。",
-            "",
-            "全量 Markdown 仅在显式运行统一 CLI 的 `export-markdown` 时生成；默认使用上述有界查询。",
-        ]
-    )
-    path = out / "README.md"
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return path
+    return _legacy_exports.export_knowledge_readme(conn, index_db, active, current_workspace(), source_mode=source_mode)
 
 
 def _row_value(row, key, default=""):
@@ -3422,11 +3152,7 @@ def find_svn_source(conn, workspace, source_type, source_id="", alias="", fun=""
     return rows[0]
 
 
-def _write_table(path, title, headers, rows):
-    lines = [f"# {title}", "", "| " + " | ".join(headers) + " |", "| " + " | ".join(["---"] * len(headers)) + " |"]
-    for row in rows:
-        lines.append("| " + " | ".join("" if v is None else str(v).replace("\n", " ") for v in row) + " |")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+_write_table = _legacy_exports._write_table
 
 
 def _sync_from(conn, lookback, state_key):
@@ -3524,25 +3250,7 @@ def _system_name(row, scope):
     return scope.get("system_name_by_data_source_id", {}).get(_str(row.get("data_source_id"))) or _str(row.get("data_source_id")) or "未归属子系统"
 
 
-def _source_table_cfg(config, source_type):
-    tables = config.get("source_tables") or {}
-    cfg = tables.get(source_type)
-    if not cfg:
-        raise SystemExit(f"Missing source_tables.{source_type} config")
-    return cfg
-
-
-def _name(value):
-    value = str(value or "")
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value):
-        raise SystemExit(f"Invalid SQL identifier in source-tables.yaml: {value}")
-    return value
-
-
-def _field(alias, value):
-    if not value:
-        return "NULL"
-    return f"{alias}.{_name(value)}"
+# _source_table_cfg, _name, _field are re-exported from common.legacy_sql above.
 
 
 

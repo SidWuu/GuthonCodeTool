@@ -1,2 +1,4 @@
 interface:
   display_name: "谷神数据库只读验证"
+  short_description: "用 DBX MCP 或 GuthonCodeTool 只读核对单据、台账和落库结果"
+  default_prompt: "用 $guthon-database-query-verify 只读核对指定环境与单据的落库情况，优先使用已授权的 DBX MCP，未安装时使用 GuthonCodeTool 内置连接。"

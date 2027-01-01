@@ -1,5 +1,6 @@
 """Check HTTP deadlines through the source pull commands."""
 
+from http.client import BadStatusLine, HTTPResponse, IncompleteRead
 from io import BytesIO
 import json
 from threading import Barrier
@@ -14,6 +15,57 @@ from test_provider_regressions import WorkspaceCase
 
 
 class ApiRequestTimeoutTest(WorkspaceCase):
+    def test_unexpected_login_data_stops_before_the_next_step_without_a_session(self):
+        for step, replies in (
+            ("login", [["unexpected"]]),
+            ("captcha", [["unexpected"]]),
+            ("login", [{"cloudpath": "https://fixture.invalid"}, {}, {}, ["unexpected"]]),
+        ):
+            with self.subTest(step=step, length=len(replies)):
+                client = ApiClient("https://fixture.invalid", opener=Mock())
+                with patch.object(client, "request", side_effect=replies) as calls, self.assertRaises(ApiError) as caught:
+                    if step == "captcha":
+                        client.captcha()
+                    else:
+                        client.login("fixture", "placeholder")
+                self.assertEqual(caught.exception.code, "API_RESPONSE_INVALID")
+                self.assertEqual(calls.call_count, len(replies))
+                self.assertIsNone(client.session)
+                self.assertFalse(client.has_session_credentials)
+                client.opener.open.assert_not_called()
+
+    def test_broken_http_response_is_a_safe_api_error_and_never_replays_a_save(self):
+        for failure in (IncompleteRead(b"private bytes", 16), BadStatusLine("private header")):
+            with self.subTest(response=type(failure).__name__):
+                opener = Mock()
+                opener.open.side_effect = failure
+                client = ApiClient("https://fixture.invalid", opener=opener)
+                with self.assertRaises(ApiError) as caught:
+                    client.request("/develop/vscode/source/upload/commitProcFun.htm", form={"base64": "private"})
+                self.assertEqual(caught.exception.code, "API_RESPONSE_INVALID")
+                self.assertNotIn("private", str(caught.exception))
+                self.assertEqual(opener.open.call_count, 1)
+
+    def test_captcha_rejects_partial_responses_and_keeps_the_bounded_read(self):
+        for body, size in ((b"abc", 3), (b"abc", 9), (b"", 0), (b"x" * 524289, 524289)):
+            with self.subTest(length=len(body), declared=size):
+                sock = Mock()
+                sock.makefile.return_value = BytesIO(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: "
+                    + str(size).encode() + b"\r\n\r\n" + body)
+                response = HTTPResponse(sock)
+                response.begin()
+                opener = Mock()
+                opener.open.side_effect = [BytesIO(b'{"code":0,"data":{"cloudpath":"https://fixture.invalid"}}'), response]
+                client = ApiClient("https://fixture.invalid", opener=opener)
+                if size == len(body) == 3:
+                    self.assertEqual(client.captcha()["image"], "data:image/png;base64,YWJj")
+                else:
+                    with self.assertRaises(ApiError) as caught:
+                        client.captcha()
+                    self.assertEqual(caught.exception.code, "API_CAPTCHA_INVALID")
+                self.assertEqual(opener.open.call_count, 2)
+
     def test_download_overlaps_four_independent_continuations_and_preserves_scope_order(self):
         for identities in (("S1", "S2", "S3", "S4"), ("S1", "S2", "S3", "D1")):
             with self.subTest(identities=identities):

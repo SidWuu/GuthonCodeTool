@@ -16,8 +16,21 @@ PAGE_IDENTITY_FIELDS = ("pageId", "pageType", "pageAliasId", "systemId", "mkId",
 def merge_database_source(base, local, remote, *, page_type=None, page_alias="", workcopy_alias=""):
     conflicts = []
     if page_type is None:
-        if any(project_inheritance(value, None)["status"] != "INACTIVE" for value in (base, local, remote)):
-            return None, [{"path": "", "kind": "inheritance"}]
+        states = [project_inheritance(value, "") for value in (base, local, remote)]
+        statuses = {state["status"] for state in states}
+        if statuses != {"INACTIVE"}:
+            markers = {state.get("marker") for state in states}
+            if statuses != {"ACTIVE"} or len(markers) != 1 or not next(iter(markers)):
+                return None, [{"path": "", "kind": "inheritance"}]
+            # All three versions share the identical active inheritance marker;
+            # allow non-overlapping 3-way merge only if the marker itself survives intact.
+            merged = merge_script(base, local, remote, "", conflicts, procedure=True)
+            if conflicts or merged is None:
+                return None, conflicts or [{"path": "", "kind": "inheritance"}]
+            merged_state = project_inheritance(merged, "")
+            if merged_state["status"] != "ACTIVE" or merged_state.get("marker") != next(iter(markers)):
+                return None, [{"path": "", "kind": "inheritance"}]
+            return merged, []
         merged = merge_script(base, local, remote, "", conflicts, procedure=True)
         return (None if conflicts else merged), conflicts
 

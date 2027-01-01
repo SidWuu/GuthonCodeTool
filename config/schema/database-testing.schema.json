@@ -287,7 +287,8 @@
         "environment": {
           "enum": [
             "dev",
-            "test"
+            "test",
+            "prod"
           ]
         },
         "access": {
@@ -342,6 +343,13 @@
               ]
             }
           ]
+        },
+        {
+          "if": { "properties": { "environment": { "const": "prod" } } },
+          "then": {
+            "required": ["validationScope"],
+            "properties": { "validationScope": { "const": "diagnosis-only" } }
+          }
         },
         {
           "if": {

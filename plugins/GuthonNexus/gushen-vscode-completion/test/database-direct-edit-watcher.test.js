@@ -111,4 +111,12 @@ test('DATABASE waits for independent status reads and resumes after success and 
   assert.deepEqual(events.slice(-2),['sync','sync']);
   await new Promise(resolve=>setTimeout(resolve,300));
   assert.deepEqual(events.slice(-2),['reading','done']);
+  fail=false;
+  const uri={scheme:'guthon-database-edit',authority:workspace.workspaceKey,query:new URLSearchParams({home:root}).toString()};
+  vscode.workspace.textDocuments.push({isDirty:true,uri});
+  await assert.rejects(legacy.update(workspace),/草稿/);
+  assert.equal(events.filter(event=>event==='sync').length,2);
+  uri.authority='projects.other';
+  await legacy.update(workspace);
+  assert.equal(events.filter(event=>event==='sync').length,3);
 });

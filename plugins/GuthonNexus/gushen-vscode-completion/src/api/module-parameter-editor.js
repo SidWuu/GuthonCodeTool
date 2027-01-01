@@ -1,6 +1,7 @@
 const crypto=require('node:crypto');
 const {decodeIdentity,SCHEME}=require('../source/virtual-fs');
 const {uploadResultLines,resultError}=require('./source-results');
+const {requireUpload}=require('../workspace-source-upload');
 
 function moduleParameterSelector(value) {
   const fields=value?.moduleParameter || value?.object?.referenceFields;
@@ -47,6 +48,7 @@ class ModuleParameterEditor {
     return preview;
   }
   async upload(key,paths,selector){
+    requireUpload(this.ui.workspaces.get(key));
     if(selector) {
       const status=await this.ui.status(key);
       paths=status.files.filter(item=>item.path===selector.snapshotPath && item.inScope!==false && item.state==='MODIFIED' && !item.readonly).map(item=>item.path);
@@ -70,10 +72,11 @@ class ModuleParameterEditor {
       await this.ui.openReadonly(key,`module-upload/${plan.planId}/上传预览.md`,lines.join('\n'));
     }
     await this.editorState.flush(key);
+    requireUpload(this.ui.workspaces.get(key));
     let result;
     try {result=await this.run(key,'module-upload',{action:'upload',planId:plan.planId,planHash:plan.planHash,confirm:true});}
     catch(error) {
-      const rejectedBeforeUpload=['API_SOURCE_STALE','API_EDITOR_DIRTY','API_MODULE_REMOTE_CHANGED','API_MODULE_UPLOAD_PLAN_MISMATCH','API_MODULE_UPLOAD_PENDING','API_LOGIN_REQUIRED'];
+      const rejectedBeforeUpload=['API_SOURCE_STALE','API_EDITOR_DIRTY','API_MODULE_REMOTE_CHANGED','API_MODULE_UPLOAD_PLAN_MISMATCH','API_MODULE_UPLOAD_PENDING','API_LOGIN_REQUIRED','SOURCE_UPLOAD_DISABLED','SOURCE_UPLOAD_UNAVAILABLE'];
       if(rejectedBeforeUpload.includes(error.code))throw error;
       this.ui.showResult(key,'模块参数上传结果',[
         `操作编号：${plan.planId}`, '待核对 · 请查看操作历史，避免重复上传', resultError(error),

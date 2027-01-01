@@ -17,7 +17,7 @@ function treeHtml(assetRoot) {
 <script nonce="${nonce}">${read('view-tree-webview.js')}</script></body></html>`;
 }
 
-function contextCommands(viewId, contextValue, vscode) {
+function contextCommands(viewId, contextValue, vscode, sourceUploadEnabled=false) {
   const applicable=[];
   for (const {when, command, group} of contributes.menus['view/item/context']) {
     const [view, item, config]=when.split(' && ');
@@ -28,7 +28,9 @@ function contextCommands(viewId, contextValue, vscode) {
       const pattern=/^viewItem =~ \/(.+)\/$/.exec(item);
       if (!pattern || !new RegExp(pattern[1]).test(contextValue)) continue;
     }
-    if (config) {
+    if (config==='gushenCompletion.currentSourceUploadEnabled') {
+      if (!sourceUploadEnabled) continue;
+    } else if (config) {
       const setting=/^config\.gushenCompletion\.(\w+) == (\w+)$/.exec(config);
       if (!setting || vscode.workspace.getConfiguration('gushenCompletion').get(setting[1])!==setting[2]) continue;
     }
@@ -243,8 +245,8 @@ class ViewTree {
         await this.vscode.commands.executeCommand(node.item.command.command,...(node.item.command.arguments || []));
       } else if(type==='menu'){
         await this.view.webview.postMessage({type:'menu',id,generation:this.publishedGeneration,
-          items:contextCommands(this.id,node.item.contextValue,this.vscode)});
-      } else if(type==='context' && contextCommands(this.id,node.item.contextValue,this.vscode).some(item=>item.command===command)){
+          items:contextCommands(this.id,node.item.contextValue,this.vscode,node.item.sourceUploadEnabled)});
+      } else if(type==='context' && contextCommands(this.id,node.item.contextValue,this.vscode,node.item.sourceUploadEnabled).some(item=>item.command===command)){
         await this.vscode.commands.executeCommand(command,node.element);
       }
     }

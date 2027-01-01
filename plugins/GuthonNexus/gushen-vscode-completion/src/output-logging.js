@@ -4,51 +4,138 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
+const MAX_LOG_TEXT_LENGTH = 4096;
+const MAX_SOURCE_BODY_LENGTH = 1024;
+const SOURCE_BODY_PREVIEW_LENGTH = 256;
+
+function sanitizeOperationId(operationId) {
+  if (typeof operationId !== 'string') return '';
+  const trimmed = operationId.trim();
+  if (!trimmed) return '';
+  return trimmed.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64);
+}
+
+function redactSensitiveText(text, { maxLength = MAX_LOG_TEXT_LENGTH, maxBodyLength = MAX_SOURCE_BODY_LENGTH } = {}) {
+  if (text === null || text === undefined) return '';
+  let result = String(text);
+  // DSN URL password segments (e.g. postgres://user:pass@host/db, jdbc:mysql://user:pass@host)
+  result = result.replace(/((?:jdbc:)?[a-z][a-z0-9+.-]*:\/\/[^:@/\s]+:)([^@/\s]+)(@)/gi, '$1[REDACTED]$3');
+  // JSON-encoded Authorization / Cookie / Set-Cookie
+  result = result.replace(/"(authorization|(?:set-)?cookie)"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"/gi, '"$1": "[REDACTED]"');
+  // Header-style Authorization and Cookie / Set-Cookie
+  result = result.replace(/(\bAuthorization\s*:\s*)(?:(?:Bearer|Basic|Token)\s+\S+|[^\r\n;,]+)/gi, '$1[REDACTED]');
+  result = result.replace(/(\b(?:Set-)?Cookie\s*:\s*)([^\r\n]+)/gi, '$1[REDACTED]');
+  // JSESSIONID tokens
+  result = result.replace(/(\bJSESSIONID\s*=\s*)([^\s;&"',}\])]+)/gi, '$1[REDACTED]');
+  // JSON-encoded credential fields
+  result = result.replace(
+    /"((?:[A-Za-z0-9_.-]*_)?(?:password|passwd|pwd|token|access_token|refresh_token|api_token|client_secret|secret))"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"/gi,
+    '"$1": "[REDACTED]"'
+  );
+  // Key/value credential segments (query strings, ADO/ODBC DSN Pwd=..., CLI/log params)
+  result = result.replace(
+    /(\b(?:[A-Za-z0-9_.-]*_)?(?:password|passwd|pwd|token|access_token|refresh_token|api_token)\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s;&"',}\])]+)/gi,
+    '$1[REDACTED]'
+  );
+  // Truncate oversized raw source bodies embedded in JSON payloads
+  result = result.replace(
+    /"(content|sourceText|source|rawSource|scriptBody|viewSql|body)"\s*:\s*"((?:[^"\\]|\\.)*)"/g,
+    (match, field, value) => {
+      if (value.length <= maxBodyLength) return match;
+      return `"${field}": "${value.slice(0, SOURCE_BODY_PREVIEW_LENGTH)}… [truncated ${value.length - SOURCE_BODY_PREVIEW_LENGTH} chars]"`;
+    }
+  );
+  if (Number.isInteger(maxLength) && maxLength > 0 && result.length > maxLength) {
+    const omitted = result.length - maxLength;
+    result = `${result.slice(0, maxLength)}… [truncated ${omitted} chars]`;
+  }
+  return result;
+}
+
 function timestamp(now = new Date()) {
   return [now.getHours(), now.getMinutes(), now.getSeconds()].map(value => String(value).padStart(2, '0')).join(':')
     + `.${String(now.getMilliseconds()).padStart(3, '0')}`;
 }
 
+function formatLineWithOperation(line, operationId) {
+  const redacted = redactSensitiveText(line);
+  const opTag = operationId ? `[op:${operationId}]` : '';
+  if (/^\[\d{2}:\d{2}:\d{2}\.\d{3}\]/.test(redacted)) {
+    if (!opTag || redacted.includes(opTag)) return redacted;
+    return redacted.replace(/^(\[\d{2}:\d{2}:\d{2}\.\d{3}\])\s*/, `$1 ${opTag} `);
+  }
+  return opTag && !redacted.includes(opTag)
+    ? `[${timestamp()}] ${opTag} ${redacted}`
+    : `[${timestamp()}] ${redacted}`;
+}
+
 // Buffer partial process chunks so a timestamp is added once per physical line.
-function timedOutput(channel) {
+function timedOutput(channel, options = {}) {
+  const defaultOperationId = sanitizeOperationId(typeof options === 'string' ? options : options?.operationId);
   let pending = '';
-  const write = (value) => {
+  const write = (value, operationId = defaultOperationId) => {
+    const opId = sanitizeOperationId(operationId) || defaultOperationId;
     pending += String(value);
     let end;
     while ((end = pending.indexOf('\n')) !== -1) {
       const line = pending.slice(0, end).replace(/\r$/, '');
       pending = pending.slice(end + 1);
-      channel.appendLine(/^\[\d{2}:\d{2}:\d{2}\.\d{3}\]/.test(line) ? line : `[${timestamp()}] ${line}`);
+      channel.appendLine(formatLineWithOperation(line, opId));
     }
   };
-  return {
-    append: write,
-    appendLine: value => write(`${value ?? ''}\n`),
-    showResult(title, lines) {
+  const api = {
+    append: (value, operationId) => write(value, operationId),
+    appendLine: (value, operationId) => write(`${value ?? ''}\n`, operationId),
+    showResult(title, lines, operationIdOrOptions) {
         if (pending) write('\n');
+        const opId = sanitizeOperationId(
+          typeof operationIdOrOptions === 'string' ? operationIdOrOptions : operationIdOrOptions?.operationId
+        ) || defaultOperationId;
+        const safeTitle = redactSensitiveText(title);
+        const header = opId
+          ? `──────── ${safeTitle} · [op:${opId}] · ${timestamp()} ────────`
+          : `──────── ${safeTitle} · ${timestamp()} ────────`;
         channel.appendLine([
             '',
-            `──────── ${title} · ${timestamp()} ────────`,
-            ...lines.filter(Boolean).map(line => line.replace(/[\r\n]+/g, ' ')),
+            header,
+            ...lines.filter(Boolean).map(line => redactSensitiveText(line).replace(/[\r\n]+/g, ' ')),
             '────────────────────────────────────────',
             '',
         ].join('\n'));
         channel.show(true);
     },
+    withOperation(operationId) {
+      const scopedOpId = sanitizeOperationId(operationId);
+      return {
+        append: value => write(value, scopedOpId),
+        appendLine: value => write(`${value ?? ''}\n`, scopedOpId),
+        showResult: (title, lines, overrideOp) => api.showResult(title, lines, overrideOp || scopedOpId),
+        show: (...args) => channel.show(...args),
+        dispose: () => channel.dispose(),
+      };
+    },
     show: (...args) => channel.show(...args),
     dispose: () => channel.dispose(),
   };
+  return api;
 }
 
-function openDiagnosticLog(directory, operation, onError) {
+function openDiagnosticLog(directory, operation, onError, options = {}) {
     if (!directory) {
         onError('扩展日志目录不可用');
         return null;
     }
-    const file = path.join(directory, `${operation}-${randomUUID()}.log`);
+    const opId = sanitizeOperationId(typeof options === 'string' ? options : options?.operationId);
+    const filename = opId
+      ? `${operation}-op-${opId}-${randomUUID()}.log`
+      : `${operation}-${randomUUID()}.log`;
+    const file = path.join(directory, filename);
     try {
         fs.mkdirSync(directory, {recursive:true, mode:0o700});
-        fs.writeFileSync(file, '', {flag:'wx', mode:0o600});
+        const initialContent = opId
+          ? `[${timestamp()}] [op:${opId}] diagnostic-log operation=${redactSensitiveText(operation)}\n`
+          : '';
+        fs.writeFileSync(file, initialContent, {flag:'wx', mode:0o600});
     } catch (error) {
         onError(error.code || error.message);
         return null;
@@ -57,13 +144,20 @@ function openDiagnosticLog(directory, operation, onError) {
     const append = value => {
         if (failed) return;
         try {
-            fs.appendFileSync(file, value, 'utf8');
+            fs.appendFileSync(file, redactSensitiveText(value), 'utf8');
         } catch (error) {
             failed = true;
             onError(error.code || error.message);
         }
     };
-    return {url:pathToFileURL(file).href, append, appendLine:value => append(`[${timestamp()}] ${value}\n`)};
+    const opPrefix = opId ? `[op:${opId}] ` : '';
+    return {
+      url: pathToFileURL(file).href,
+      file,
+      ...(opId ? { operationId: opId } : {}),
+      append,
+      appendLine: value => append(`[${timestamp()}] ${opPrefix}${redactSensitiveText(value)}\n`),
+    };
 }
 
 function limitedResultLines(items, format) {
@@ -174,4 +268,4 @@ function databaseSyncProgress(output, progress) {
     };
 }
 
-module.exports = { timestamp, timedOutput, operationTimer, indexResultSummary, limitedResultLines, databaseSyncProgress, openDiagnosticLog };
+module.exports = { timestamp, timedOutput, operationTimer, indexResultSummary, limitedResultLines, databaseSyncProgress, openDiagnosticLog, redactSensitiveText };

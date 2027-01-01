@@ -39,8 +39,14 @@ async function developer(t, page, live, workspace) {
   const read=()=>fs.readFileSync(file,'utf8');
   const sync=()=>run('sync-snapshot',{workspaceKey,sourceId,version:live.version,content:live.content});
   const publication = createDatabasePublication(path.join(tool.toolHome,'journal'),{
-    resolveContext:async()=>({pageOrigin:origin}),
-    authorizeTarget:async()=>({workspace:{databaseCheckout:true}}),
+    resolveContext:async(_key,_id,_binding,readOnly)=>{
+      if(live.disabled && !readOnly)throw new Error('当前项目已关闭源码上传');
+      return {pageOrigin:origin};
+    },
+    authorizeTarget:async()=>{
+      live.onAuthorize?.();
+      return {workspace:{databaseCheckout:true}};
+    },
     confirmCandidate:async(key,input)=>{assert.equal(key,workspaceKey);return call(['publish-confirm'],input);},
     browserRequest:async(_ctx,action,target,evidence)=>{
       if(action==='read' && live.beforeRead) live.beforeRead();
@@ -65,10 +71,10 @@ async function developer(t, page, live, workspace) {
   return {file,read,sync,inspect,submit:input=>publication.submit(input),edit:text=>fs.writeFileSync(file,text)};
 }
 
-// Prepare six independent homes before starting the three concurrent upload scenarios.
+// Prepare the independent homes serially before the concurrent scenarios.
 test.describe('two independent DATABASE developers', {concurrency: 3}, () => {
   const scenarios = [null, 'PG-FORM', 'PG-SERVICE'].map(page => ({page}));
-  let suiteDir;
+  let suiteDir, revocation;
   test.before(async () => {
     suiteDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'db-cross-')));
     // On Windows, simultaneous setup processes can exceed the per-process timeout.
@@ -77,6 +83,7 @@ test.describe('two independent DATABASE developers', {concurrency: 3}, () => {
       scenario.alice = await prepareWorkspace(path.join(dir, 'alice'));
       scenario.bob = await prepareWorkspace(path.join(dir, 'bob'));
     }
+    revocation = await prepareWorkspace(path.join(suiteDir, 'revocation'));
   });
   test.after(() => {
     if (suiteDir) fs.rmSync(suiteDir, {force: true, recursive: true});
@@ -85,6 +92,21 @@ test.describe('two independent DATABASE developers', {concurrency: 3}, () => {
   for (const scenario of scenarios) {
     test(`${scenario.page || 'procedure'} stale draft and crossed uploads`, {timeout: 90000}, t => crossedUploads(t, scenario));
   }
+
+  test('DATABASE rechecks upload permission after the final candidate and target checks', async t=>{
+    const live={version:'v1',writes:0};
+    const dev=await developer(t,null,live,revocation);
+    live.content=dev.read();
+    dev.edit('local_change();');
+    const {input}=await dev.inspect();
+    let checks=0;
+    live.onAuthorize=()=>{if(++checks===2) live.disabled=true;};
+    const error=await dev.submit(input).then(()=>undefined,reason=>reason);
+    assert.equal(checks,2);
+    assert.equal(live.writes,0,'must not save after revocation');
+    assert.match(error?.message,/当前项目已关闭源码上传/);
+    assert.equal(dev.read(),'local_change();');
+  });
 });
 
 async function crossedUploads(t, {page, alice, bob}) {

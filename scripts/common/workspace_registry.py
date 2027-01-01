@@ -51,8 +51,9 @@ def _workspace(config, key, item, legacy):
     mode_override = None
     layout = legacy
     upload_setting = item.get('sourceUpload') if isinstance(item, dict) and not legacy else None
+    version_override = item.get('guthonVersion') if isinstance(item, dict) and not legacy else None
     if isinstance(item, dict) and 'legacyConfig' in item and legacy is None:
-        if metadata.get('schemaVersion') != 3 or set(item) - {'sourceUpload'} != {'sourceMode', 'identity', 'legacyConfig'}:
+        if metadata.get('schemaVersion') != 3 or set(item) - {'sourceUpload', 'guthonVersion'} != {'sourceMode', 'identity', 'legacyConfig'}:
             raise ValueError('Invalid upgraded workspace registration')
         identity = item['identity']
         modes = {'products': ('PRD', 'PRODUCT'), 'projects': ('PRJ', 'PROJECT')}
@@ -88,11 +89,15 @@ def _workspace(config, key, item, legacy):
             mode, mode_source = mode_override, 'unified-config'
         display = prefix + ' ' + item['name'].strip()
     else:
-        allowed = {'name', 'directory', 'aliases', 'datasource', 'systems', 'page_origins', 'sourceUpload'}
+        allowed = {'name', 'directory', 'aliases', 'datasource', 'systems', 'page_origins', 'sourceUpload', 'guthonVersion'}
         if metadata.get('schemaVersion', 2) == 3:
             allowed |= {'sourceMode', 'root', 'paths', 'svn', 'identity', 'include', 'exclude', 'extra_where'}
         if set(item) - allowed:
             raise ValueError('工作区包含未知的配置字段')
+        if 'guthonVersion' in item and item['guthonVersion'] is not None:
+            from common.workspace_dialect import map_version_to_dialect
+            if not isinstance(item['guthonVersion'], str) or map_version_to_dialect(item['guthonVersion']) is None:
+                raise ValueError('guthonVersion 必须为有效的谷神版本（如 1.5、2.0、3.0.0）')
         root = resolve_workspace_storage_root(item)
         if not item.get('root') and (root / '.git').exists():
             raise ValueError('新布局项目不能嵌套独立 Git 仓库')
@@ -163,6 +168,7 @@ def _workspace(config, key, item, legacy):
               'config': item, 'configDir': Path(CONFIG_DIR), 'configuration': metadata,
               'datasourceName': datasource_name, 'datasource': datasource,
               'systemMappings': mappings, 'pageOrigins': page_origins,
+              'guthonVersion': version_override if version_override is not None else item.get('guthonVersion'),
               'sourceUpload': resolve_setting(upload_setting, mode, page_origins),
               'capabilities': capabilities, 'executionReady': True, **source}
     if mode == 'svn' and result['svn']['checkoutLayout'] == 'legacy-sparse':
@@ -180,6 +186,41 @@ def _workspace(config, key, item, legacy):
     return result
 
 
+def _conflicting_indices(workspaces, *, legacy):
+    """Index this snapshot only. Keep the first conflicting pair for diagnostic order."""
+    owners = {}
+    folded = {}
+    identifiers = {}
+    first = {}
+
+    def record(left, right):
+        if left == right:
+            return
+        pair = (left, right) if left < right else (right, left)
+        for index in pair:
+            if index not in first or pair < first[index]:
+                first[index] = pair
+
+    for index, item in enumerate(workspaces):
+        if legacy:
+            record(identifiers.setdefault(item['id'], index), index)
+        paths = [item['root'], item['contextDir'], item['runtimeDir'], item['docsDir']]
+        paths.extend(source['path'] for source in item['sourceRoots'])
+        for path in paths:
+            # Exact matches are case-folded on every host. Parent containment
+            # uses native Path equality, just like the provider path checks.
+            record(folded.setdefault(str(path).casefold(), index), index)
+            owners.setdefault(path, set()).add(index)
+
+    for path, children in owners.items():
+        for parent in path.parents:
+            if parent in owners:
+                for owner in owners[parent]:
+                    for child in children:
+                        record(owner, child)
+    return sorted(first, key=lambda index: (first[index], index))
+
+
 def list_workspaces(config, *, errors=None, strict=False):
     result = []
     diagnostics = errors if errors is not None else []
@@ -194,18 +235,15 @@ def list_workspaces(config, *, errors=None, strict=False):
                 diagnostic['name'] = name.strip()
             diagnostics.append(diagnostic)
     invalid = set()
-    for index, left in enumerate(result):
-        for right in result[index+1:]:
-            a = [left['root'], left['contextDir'], left['runtimeDir'], left['docsDir'], *[x['path'] for x in left['sourceRoots']]]
-            b = [right['root'], right['contextDir'], right['runtimeDir'], right['docsDir'], *[x['path'] for x in right['sourceRoots']]]
-            overlap = any(str(x).casefold() == str(y).casefold() or x in y.parents or y in x.parents for x in a for y in b)
-            duplicate_id = config.get('_configuration', {}).get('format') == 'legacy-yaml' and left['id'] == right['id']
-            if overlap or duplicate_id:
-                for item in (left, right):
-                    if item['workspaceKey'] not in invalid:
-                        diagnostics.append({'workspaceKey': item['workspaceKey'], 'name': item['name'], 'code': 'CONFIG_AMBIGUOUS',
-                                            'message': 'Workspace identities or storage paths overlap'})
-                        invalid.add(item['workspaceKey'])
+    if len(result) > 1:
+        legacy = config.get('_configuration', {}).get('format') == 'legacy-yaml'
+        for index in _conflicting_indices(result, legacy=legacy):
+            item = result[index]
+            if item['workspaceKey'] in invalid:  # YAML keys 1 and "1" share a public ID.
+                continue
+            diagnostics.append({'workspaceKey': item['workspaceKey'], 'name': item['name'], 'code': 'CONFIG_AMBIGUOUS',
+                                'message': 'Workspace identities or storage paths overlap'})
+            invalid.add(item['workspaceKey'])
     if strict and diagnostics:
         raise SystemExit('; '.join(x['workspaceKey'] + ': ' + x['message'] for x in diagnostics))
     return [item for item in result if item['workspaceKey'] not in invalid]
@@ -269,14 +307,14 @@ def require_workspace_binding(workspace, expected):
     return current
 
 
-def workspace_index_state(workspace):
+def workspace_index_state(workspace, *, include_generation=False):
     if workspace['sourceMode'] != 'api':
         from common.legacy_workspace_state import workspace_index_state as legacy_index_state
         return legacy_index_state(workspace)
     from providers.api.index import health
 
     path = workspace["indexPath"]
-    state = health(workspace)
+    state = health(workspace, include_generation=include_generation)
     return {
         "path": str(path),
         **state,
@@ -337,10 +375,15 @@ def update_workspace_state(
 
 
 def workspace_agent_context(config, workspace):
+    from common.workspace_dialect import resolve_workspace_dialect
+
     result = {
         "ok": True,
         "directSourceEdit": True,
         "workspaceKey": workspace["workspaceKey"],
+        "dialect": resolve_workspace_dialect(
+            workspace["configDir"].parent, workspace["workspaceKey"], workspace=workspace, config=config
+        ),
         "root": str(workspace["root"]),
         "checkoutPath": str(workspace["checkoutPath"]) if workspace['checkoutPath'] else '',
         "agentsPath": str(workspace["spaceRoot"] / "AGENTS.md"),
@@ -394,6 +437,8 @@ def workspace_agent_context(config, workspace):
 
 
 def workspace_summary(config, workspace):
+    from common.workspace_dialect import resolve_workspace_dialect
+
     checkout = None
     if workspace['sourceMode'] == 'api':
         state = load_workspace_state(config, workspace)
@@ -437,6 +482,9 @@ def workspace_summary(config, workspace):
         executionReady=workspace['executionReady'],
         providerCapabilities=workspace['providerCapabilities'],
         sourceRoots=[{**x, 'path': str(x['path'])} for x in workspace['sourceRoots']],
+        dialect=resolve_workspace_dialect(
+            workspace["configDir"].parent, workspace["workspaceKey"], workspace=workspace, config=config
+        ),
     )
     if workspace['sourceMode'] == 'svn':
         from providers.svn.nexus import workspace as svn_workspace

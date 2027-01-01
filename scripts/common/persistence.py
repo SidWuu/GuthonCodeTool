@@ -80,7 +80,9 @@ def atomic_text(path: Path, text: str):
 
 def atomic_bytes(path: Path, data: bytes):
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    # A valid long target (for example, a draft keyed by its review hash)
+    # may have no room for a random suffix when its whole name is repeated.
+    fd, name = tempfile.mkstemp(prefix=".guthon-", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)

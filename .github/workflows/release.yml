@@ -40,8 +40,9 @@ concurrency:
 jobs:
   plan:
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      contains(github.event.head_commit.message, '[build]')
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       contains(github.event.head_commit.message, '[build]'))
     runs-on: ubuntu-latest
     outputs:
       mode: ${{ steps.scope.outputs.mode }}
@@ -111,8 +112,18 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Prepare the macOS single-file runtime
+        if: runner.os == 'macOS'
+        run: python .github/scripts/macos_runtime.py prepare
+
       - name: Install build dependencies
         run: python -m pip install pyinstaller -r scripts/python-requirements.txt
+
+      - name: Verify baseline recovery with the macOS release interpreter
+        if: runner.os == 'macOS'
+        env:
+          PYTHONPATH: scripts
+        run: python -B -m unittest discover -s tests/ci -p test_api_baseline_storage.py -v
 
       - name: Verify DATABASE shared directory links on Windows
         if: runner.os == 'Windows'
@@ -150,7 +161,7 @@ jobs:
           smoke_dir=$(mktemp -d "$RUNNER_TEMP/guthon-windows-download.XXXXXX")
           python -m zipfile -e "${{ matrix.asset }}" "$smoke_dir"
           executable="$smoke_dir/GuthonCodeTool/GuthonCodeTool.exe"
-          python scripts/check_toolhost.py "$executable"
+          python scripts/check_toolhost.py --reference-pyz GuthonCodeTool-python.pyz "$executable"
           python scripts/check_release_smoke.py --entry "$executable"
 
       - name: Package and test the macOS download
@@ -165,7 +176,8 @@ jobs:
           executable="$smoke_dir/GuthonCodeTool"
           test -f "$executable" && test -x "$executable"
           test "$(lipo -archs "$executable")" = arm64
-          python scripts/check_toolhost.py "$executable"
+          python .github/scripts/macos_runtime.py verify "$executable"
+          python scripts/check_toolhost.py --reference-pyz GuthonCodeTool-python.pyz "$executable"
           python scripts/check_release_smoke.py --entry "$executable"
 
       - uses: actions/upload-artifact@v7
@@ -186,15 +198,16 @@ jobs:
           node-version: "22"
 
       - uses: actions/setup-python@v6
-        if: needs.plan.outputs.nexus == 'true'
+        if: needs.plan.outputs.bridge == 'true' || needs.plan.outputs.nexus == 'true'
         with:
           python-version: "3.12"
 
-      - name: Set up Nexus integration test environment
-        if: needs.plan.outputs.nexus == 'true'
+      - name: Set up Nexus and Bridge integration tests
+        if: needs.plan.outputs.bridge == 'true' || needs.plan.outputs.nexus == 'true'
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install -r scripts/python-requirements.txt
+          npm ci --prefix plugins/GuthonNexus/gushen-vscode-completion
 
       - name: Test and package Guthon Nexus
         if: needs.plan.outputs.nexus == 'true'
@@ -202,19 +215,18 @@ jobs:
         run: |
           release_version=$(tr -d '[:space:]' < ../../../VERSION)
           printf '{\n  "version": "%s"\n}\n' "$release_version" > tool-version.json
-          npm ci
           node --test --test-concurrency=4 test/*.test.js
           npm run check
           npm run build:bridge
           node ../../../scripts/check_nexus_commands.mjs
-          git diff --exit-code -- bridge/server.js bridge/page-context.js bridge/browser-updates.js data/tool-command-metadata.json
+          git diff --exit-code -- bridge data/tool-command-metadata.json
           npx --yes @vscode/vsce@3.9.2 package \
             --allow-missing-repository \
             --skip-license \
             --out ../../../guthon-nexus-vscode.vsix
 
       - name: Test Bridge
-        if: needs.plan.outputs.bridge == 'true'
+        if: needs.plan.outputs.bridge == 'true' || needs.plan.outputs.nexus == 'true'
         working-directory: plugins/GuthonBridge
         run: npm test
 

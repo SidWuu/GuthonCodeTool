@@ -162,7 +162,8 @@ class DatabaseWorkcopyReceiptTest(LegacyDatabaseWorkspaceCase):
         receipt_name = hashlib.sha256(target.as_posix().encode("utf-8")).hexdigest() + ".json"
         receipt_path = self.workspace["workcopySaveReceiptDirs"][0] / receipt_name
         preview = self.call(self.server, "preview_workcopy", draft)["data"]
-        self.assertFalse(receipt_path.exists())
+        self.assertTrue(receipt_path.exists())
+        self.assertEqual(request["baselineSourceHash"], json.loads(receipt_path.read_bytes())["sourceHash"])
         save = self.call(self.server, "save_workcopy", {**draft, "candidateSourceHash": preview["candidateSourceHash"]})["data"]
         self.assertEqual("#return(3)", json.loads(target.read_bytes())["compScript"])
         self.assertEqual((True, preview["candidateSourceHash"], []),

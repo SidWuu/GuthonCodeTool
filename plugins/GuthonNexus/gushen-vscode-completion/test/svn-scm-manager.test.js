@@ -43,7 +43,8 @@ function workspace() {
     workspaceKey: 'projects.demo',
     displayName: 'Demo',
     checkoutPath: '/checkout/demo',
-    capabilities: {},
+    sourceMode: 'svn', checkoutLayout: 'manifest-working-copies',
+    capabilities: {'svn.platform_save':true}, sourceUpload: {enabled:true},
     sourceControlGroups: [
       {
         id: 'subsystem-flat-0008',
@@ -141,7 +142,7 @@ test('an in-flight status refresh cannot remove a newly registered repository', 
   manager.dispose();
 });
 
-test('SCM always exposes save-to-Guthon in Nexus SVN mode', () => {
+test('SVN SCM updates the submit command when upload permissions change', () => {
   const vscode = fakeVscode();
   const manager = new SvnScmManager({ vscode, backend: {} });
   const record = manager.ensure(workspace());
@@ -156,6 +157,10 @@ test('SCM always exposes save-to-Guthon in Nexus SVN mode', () => {
   assert.equal(record.sourceControl.acceptInputCommand.command, 'gushenCompletion.saveSvnToGuthon');
   assert.match(record.sourceControl.inputBox.placeholder, /提交说明（可选）/);
 
+  manager.ensure({...workspace(),sourceUpload:{enabled:false}});
+  assert.equal(record.sourceControl.acceptInputCommand, undefined);
+  manager.ensure({...workspace(),sourceUpload:undefined});
+  assert.equal(record.sourceControl.acceptInputCommand, undefined);
   manager.ensure(workspace());
   assert.equal(record.sourceControl.acceptInputCommand.command, 'gushenCompletion.saveSvnToGuthon');
   manager.dispose();

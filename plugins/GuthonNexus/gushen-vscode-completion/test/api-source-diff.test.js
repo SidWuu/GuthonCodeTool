@@ -1,5 +1,6 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
+const {createHash}=require('node:crypto');
 const {SourceDiffProvider,SCHEME}=require('../src/api/source-diff');
 const {ApiSourceUI}=require('../src/api/source-ui');
 
@@ -52,12 +53,22 @@ test('conflict diff rejects a changed platform snapshot on a later page before o
 });
 test('raw choice stays bound to the reviewed hashes and fallback explains itself',async()=>{
   const calls=[];let resolveChoice;
-  const f=fixture(async(...args)=>(calls.push(args[2]),backend('a','b')(...args)));
+  const raw=backend('a','b',{change:()=>({baseHash:createHash('sha256').update('a').digest('hex'),
+    sourceHash:createHash('sha256').update('b').digest('hex')})});
+  const f=fixture(async(...args)=>(calls.push(args[2]),raw(...args)));
   f.vscode.window.showInformationMessage=()=>new Promise(resolve=>{resolveChoice=resolve;});
   await f.ui.diff('products.MixedCase','x.xml');resolveChoice('查看原始源码对比');await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(calls.map(c=>c.view),['auto','raw']);assert.equal(f.commands.length,2);f.ui.dispose();
   const g=fixture(backend('a','b',{change:()=>({view:'raw',language:'xml',message:'PAGE 投影失败'})}));
   await g.ui.diff('products.MixedCase','x.xml');assert.match(g.messages[0][0],/投影失败/);g.ui.dispose();
+});
+test('raw upload comparison rejects a replaced body even when its version fields were copied',async()=>{
+  const baseHash=createHash('sha256').update('a').digest('hex'),sourceHash=createHash('sha256').update('b').digest('hex');
+  const f=fixture(backend('a','x',{change:()=>({baseHash,sourceHash})}));
+  await assert.rejects(f.ui.diffProvider.open('products.MixedCase','x.xml',{
+    view:'raw',expectedSourceHash:sourceHash,expectedBaseHash:baseHash,
+  }),/差异内容与已读取版本不一致/);
+  assert.equal(f.commands.length,0);f.ui.dispose();
 });
 test('raw choice rejects changed source or baseline',async()=>{
   let resolveChoice;
@@ -75,9 +86,10 @@ test('upload review compares the selected source against its original snapshot',
     if(action==='diff')return diff(key,action,input);
     throw Error(action);
   });
+  f.ui.syncWorkspaces([{workspaceKey:'products.MixedCase',sourceUpload:{enabled:true}}]);
   f.ui.reviewUpload=async(_v,_entries,openDiff)=>{await openDiff('x.xml');return ['x.xml'];};
   await assert.rejects(f.ui.upload('products.MixedCase'),/变化/);
-  assert.equal(f.commands.length,0);assert.equal(actions.includes('upload'),false);f.ui.dispose();
+  assert.equal(f.commands.length,0);assert.equal(actions.some(action=>['upload','upload-reviewed'].includes(action)),false);f.ui.dispose();
 });
 
 test('missing workspace APIs leave unrelated UI usable while diff fails explicitly',async()=>{

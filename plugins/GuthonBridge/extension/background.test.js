@@ -190,3 +190,29 @@ test('PAGE lifecycle rejects missing read authority or a changed platform origin
   assert.match(JSON.parse(f.calls.filter(call => call.url.endsWith('/navigationResult')).at(-1).options.body).message, /来源/);
   assert.equal(injections, 0);
 });
+
+test('pairing requires compatible heartbeat and status, then recovers on a valid bridge', async () => {
+  const f = fixture();
+  const sender = {id: f.id, url: f.context.chrome.runtime.getURL('popup.html')};
+  f.context.chrome.runtime.getManifest = () => ({version: '0.5.0'});
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'component-client.js'), 'utf8'), f.context);
+  let heartbeat = 1, protocol = 2;
+  f.context.fetch = async url => {
+    if (url.startsWith('chrome-extension:')) return {ok: false};
+    const protocolVersion = url.endsWith('/status') ? protocol : heartbeat;
+    return {ok: true, json: async () => ({ok: true, protocolVersion, version: '0.5.0'})};
+  };
+  for (const [reported, actual] of [[1, 2], [2, 1], [1, 1]]) {
+    heartbeat = reported;
+    protocol = actual;
+    const result = await f.send({type: 'bridge-health'}, sender);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'BRIDGE_PROTOCOL_MISMATCH');
+    assert.equal(result.componentState.state, 'version-mismatch');
+    assert.match(result.message, /协议/);
+  }
+  heartbeat = protocol = 2;
+  const connected = await f.send({type: 'bridge-health'}, sender);
+  assert.equal(connected.ok, true);
+  assert.equal(connected.componentState.state, 'active-running');
+});

@@ -2,7 +2,8 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const {showProjectActions,showProjectIndex,projectMenuHandler,projectSourceHandler,projectToolHandler,projectDiagnosisHandler}=require('../src/api/project-actions');
 
 test('overview source actions dispatch the clicked project without switching or falling back',async()=>{
-  const workspaces=['api','database','svn'].map(sourceMode=>({workspaceKey:'ws_'+sourceMode,sourceMode}));
+  const workspaces=['api','database','svn'].map(sourceMode=>({workspaceKey:'ws_'+sourceMode,sourceMode,
+    sourceUpload:{enabled:true,origin:'https://example.test'},checkoutLayout:'manifest-working-copies',capabilities:{'svn.platform_save':true}}));
   const {WindowWorkspaceSelection}=require('../src/tool-workspace');
   const calls=[],errors=[];
   const current={workspaceKey:'ws_current',sourceMode:'api'};
@@ -100,12 +101,12 @@ test('all three headers use native title actions with global and project submenu
   assert(!Object.hasOwn(contributes.configurationDefaults || {},'workbench.view.alwaysShowHeaderActions'));
   const commandsIn = menu => contributes.menus['gushenCompletion.'+menu].map(item=>item.command.replace('gushenCompletion.',''));
   assert.deepEqual(commandsIn('projectSettings'),['projectMenuSourceConnection','projectMenuSvnLoginCache',
-    'projectMenuSourceScope','selectDatabaseProxy','projectMenuConfigureDatabaseDiagnosis','projectMenuReferenceSettings','configureProject',
+    'projectMenuSourceScope','selectDatabaseProxy','projectMenuConfigureDatabaseDiagnosis','queryDatabaseDbx','projectMenuReferenceSettings','configureProject',
     'changeWorkspaceSourceMode','projectMenuLogout']);
   assert.deepEqual(commandsIn('projectSourceTools'),['projectMenuCheckSystemMenu','projectMenuSyncModuleParameters','projectMenuSyncPlatformReferences',
     'projectMenuSvnScope','projectMenuSvnRemote']);
   assert.deepEqual(commandsIn('toolSettings'),['selectExecutionMode','setupTool','openToolHome','syncTeamRules','manageDatabaseProxies']);
-  assert.deepEqual(commandsIn('updateOptions'),['checkToolUpdate','checkOfficialUpdate','selectUpdateSource','rollbackOfficialUpdate','rollbackToolUpdate']);
+  assert.deepEqual(commandsIn('updateOptions'),['checkToolUpdate','checkSourceHelper','checkOfficialUpdate','selectUpdateSource','rollbackOfficialUpdate','rollbackToolUpdate']);
   const commands=new Map(contributes.commands.map(x=>[x.command,x]));
   assert.equal(commands.get('gushenCompletion.projectMenuCheckSystemMenu').shortTitle,'检查系统菜单结构');
   assert.equal(contributes.menus['gushenCompletion.projectSourceTools'][0].when,'gushenCompletion.currentSourceIsApi');

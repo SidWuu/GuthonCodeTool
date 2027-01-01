@@ -100,6 +100,7 @@ DATABASE_COMMANDS = {
     "database-target-remove",
     "database-dbx-import",
     "database-dbx-handoff",
+    "database-dbx-readonly",
     "database-history-list",
     "database-history-show",
     "diagnosis-list",
@@ -117,6 +118,10 @@ CLI_COMMANDS = tuple(
             "serve",
             "mcp",
             "lint",
+            "governance-status",
+            "project-health",
+            "impact-assess",
+            "workspace-dialect",
             "api",
             "svn",
             "legacy-source",
@@ -162,6 +167,7 @@ CLI_COMMANDS = tuple(
 )
 GLOBAL_COMMANDS = {
     "setup",
+    "governance-status",
     "configuration-info",
     "workspace-create",
     "workspace-delete",
@@ -220,7 +226,7 @@ def build_workspace_resolve_parser() -> argparse.ArgumentParser:
 def build_database_parser(command: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=f"guthon_tool.py {command}")
     parser.add_argument("--path", default=str(Path.cwd()))
-    parser.add_argument("--environment", choices=["dev", "test"], default="")
+    parser.add_argument("--environment", choices=["dev", "test", "prod"], default="")
     parser.add_argument("--target-id", default="")
     parser.add_argument("--profile", default="")
     if command in {"database-describe", "database-diagnose", "database-dbx-handoff"}:
@@ -256,6 +262,18 @@ def build_database_parser(command: str) -> argparse.ArgumentParser:
     if command == "database-describe":
         parser.add_argument("--refresh", action="store_true")
         parser.add_argument("--cache-ttl", type=int, default=300)
+    if command == "database-diagnose":
+        parser.add_argument("--expected-revision", help="与本次项目目标清单的 revision 精确匹配")
+    if command == "database-dbx-readonly":
+        parser.allow_abbrev = False
+        action = parser.add_mutually_exclusive_group(required=True)
+        for name, description in (
+            ("list", "列出本机 DBX MCP 可见的 SQL 连接，不返回备注或凭据"),
+            ("probe", "核验指定数据库身份"),
+            ("query", "核验身份后执行 stdin JSON 中的单条 SELECT"),
+            ("save", "核验并登记 DBX 只读目标或关联匹配的内置连接，不运行用户 SQL"),
+        ):
+            action.add_argument("--" + name, dest="dbx_action", action="store_const", const=name, help=description)
     if command == "database-dbx-import":
         parser.add_argument("--metadata", required=True)
         parser.add_argument("--source-ref", required=True)
@@ -364,10 +382,24 @@ def build_source_map_parser():
     return parser
 
 
-from providers.api.cli import parser as build_api_parser
 from common.configuration_upgrade import parser as build_configuration_upgrade_parser
 from common.svn_api_migration import parser as build_svn_api_migration_parser
 from common.legacy_source_cli import build_svn_parser
+
+
+# Workspace resolution runs in each Guard subprocess. Do not load the API
+# transport, PAGE readers and export stack just to register help builders.
+def build_api_parser():
+    from providers.api.cli import parser
+
+    return parser()
+
+
+def build_export_parser(kind):
+    from providers.api.exports import parser
+
+    return parser(kind)
+
 
 def build_setup_parser():
     parser = argparse.ArgumentParser(prog="guthon_tool.py setup")
@@ -378,8 +410,56 @@ def build_setup_parser():
     return parser
 
 
+def build_lint_parser():
+    parser = argparse.ArgumentParser(prog="guthon_tool.py lint")
+    parser.add_argument("targets", nargs="*", help="可选检查目标文件或目录")
+    parser.add_argument("--mode", choices=("full", "incremental"), default="full", help="检查模式：full 或 incremental")
+    parser.add_argument("--format", choices=("json", "text"), default="json", help="输出格式：json 或 text")
+    parser.add_argument("--guthon-version", default=None, help="显式指定谷神版本（1.5、2.0、3.0.0）")
+    parser.add_argument("--patch", default=None, help="增量模式统一 diff 文件路径，或 - 从 stdin 读取")
+    parser.add_argument("--target", action="append", default=[], help="指定检查目标文件或目录（可重复）")
+    return parser
+
+
+def build_governance_status_parser():
+    parser = argparse.ArgumentParser(prog="guthon_tool.py governance-status")
+    parser.add_argument("--team-source", default=None, help="可选本地 guthon-team 仓库路径，用于核对最新发布规范版本")
+    return parser
+
+
+def build_project_health_parser():
+    parser = argparse.ArgumentParser(prog="guthon_tool.py project-health")
+    parser.add_argument("--no-lint", action="store_true", help="仅汇总元数据与待核验操作，不执行全量 Linter")
+    parser.add_argument("--team-source", default=None, help="可选本地 guthon-team 仓库路径")
+    return parser
+
+
+def build_impact_assess_parser():
+    parser = argparse.ArgumentParser(prog="guthon_tool.py impact-assess")
+    parser.add_argument("--guthon-version", default=None, help="显式指定谷神版本（1.5、2.0、3.0.0）")
+    parser.add_argument("--patch", default=None, help="可选统一 diff 文件路径，或 - 从 stdin 读取")
+    parser.add_argument("--limit", type=int, default=200, help="最多评估的索引片段数（默认 200）")
+    return parser
+
+
+def build_workspace_dialect_parser():
+    parser = argparse.ArgumentParser(prog="guthon_tool.py workspace-dialect", allow_abbrev=False)
+    parser.add_argument("action", nargs="?", choices=("get", "set"), default="get", help="读取或设置工作区方言版本")
+    parser.add_argument("value", nargs="?", default=None, help="set 动作的目标版本（1.5、2.0、3.0.0）")
+    parser.add_argument("--version", dest="version", default=None, help="目标谷神版本（1.5、2.0、3.0.0）")
+    parser.add_argument("--set", dest="set_version", default=None, help="设置并持久化当前工作区的谷神版本")
+    parser.add_argument("--clear", action="store_true", help="清除 api-versions.json 中当前工作区的显式登记")
+    parser.add_argument("--guthon-version", default=None, help="get 动作下的临时覆盖版本")
+    return parser
+
+
 COMMAND_PARSER_BUILDERS = {
     "setup": build_setup_parser,
+    "lint": build_lint_parser,
+    "governance-status": build_governance_status_parser,
+    "project-health": build_project_health_parser,
+    "impact-assess": build_impact_assess_parser,
+    "workspace-dialect": build_workspace_dialect_parser,
     "api": build_api_parser,
     "configuration-upgrade": build_configuration_upgrade_parser,
     "svn-api-migration": build_svn_api_migration_parser,
@@ -397,7 +477,6 @@ COMMAND_PARSER_BUILDERS = {
     "search": lambda: build_search_parser("search"),
     "context-pack": lambda: build_search_parser("context-pack"),
 }
-from providers.api.exports import parser as build_export_parser
 
 COMMAND_PARSER_BUILDERS.update(
     {
@@ -452,8 +531,8 @@ def _top_level_parser() -> argparse.ArgumentParser:
 def _print_command_help(topic: str, rest: list[str]) -> int:
     topic = COMMAND_ALIASES.get(topic, topic)
     if topic == "lint":
-        print("lint --home <toolHome> [Linter 参数]：调用已安装的团队 Linter。")
-        print("查看完整参数：lint --home <toolHome> --help")
+        build_lint_parser().print_help()
+        print("\n兼容旧透传参数（如 --changed / --staged / --write-target / --repo / --scope-from / --api-index / --quiet）。")
         return 0
     if topic in HELP_DELEGATES:
         module_name, function_name = HELP_DELEGATES[topic]
@@ -525,16 +604,59 @@ def run(
     command = COMMAND_ALIASES.get(command, command)
     os.environ["GUTHON_HOME"] = str(home)
     if command == "lint":
-        import runpy
+        legacy_flags = {
+            "--changed", "--staged", "--write-target", "--quiet",
+            "--repo", "--scope-from", "--api-index", "--workspace-key", "--json",
+        }
+        structured_flags = {"--mode", "--patch", "--target", "--format"}
+        flags = {token.partition("=")[0] for token in extra_args if token.startswith("--")}
+        # Both interfaces accept --format. An explicit Guard option still selects passthrough.
+        if flags & legacy_flags or (not selected_workspace and not flags & structured_flags):
+            import runpy
 
-        from common.runtime_paths import workspace_root
+            from common.runtime_paths import workspace_root
 
-        root = workspace_root(home)
-        script = root / ".guthon" / "bin" / "guthon_lint.py"
-        if not script.is_file():
-            raise SystemExit(f"未安装 Guthon Linter：{script}；请先初始化团队规范")
-        lint = runpy.run_path(str(script))
-        return lint["main"](["--repo", str(root), "--scope-from", str(Path.cwd()), *extra_args])
+            root = workspace_root(home)
+            script = root / ".guthon" / "bin" / "guthon_lint.py"
+            if not script.is_file():
+                raise SystemExit(f"未安装 Guthon Linter：{script}；请先初始化团队规范")
+            lint = runpy.run_path(str(script))
+            return lint["main"](["--repo", str(root), "--scope-from", str(Path.cwd()), *extra_args])
+
+        from common.lint_runner import run_workspace_lint
+
+        parsed = build_lint_parser().parse_args(extra_args)
+        patch_text = None
+        if parsed.patch is not None:
+            if parsed.patch == "-":
+                patch_text = sys.stdin.read()
+            else:
+                patch_text = Path(parsed.patch).expanduser().read_text(encoding="utf-8")
+        targets = [*parsed.target, *parsed.targets]
+        result = run_workspace_lint(
+            home,
+            workspace_key=selected_workspace or None,
+            targets=targets or None,
+            mode=parsed.mode,
+            guthon_version=parsed.guthon_version,
+            patch_text=patch_text,
+        )
+        if parsed.format == "text":
+            for finding in result["findings"]:
+                print(
+                    f"{finding['path']}:{finding['line']}:{finding['column']}: "
+                    f"{finding['code']} {finding['severity']} {finding['message']}"
+                )
+            if not result["findings"]:
+                status_word = "PASS" if result["status"] == "clean" else result["status"].upper()
+                print(
+                    f"guthon-lint: {status_word} checked={result['checkedCount']} "
+                    f"mode={result['mode']}"
+                    + (f" reason={result['reason']}" if result["reason"] else "")
+                )
+        else:
+            print(json.dumps(result, ensure_ascii=False))
+        return int(result["exitCode"]) if result["exitCode"] is not None else 2
 
     from common import gusen_hub
 
@@ -586,7 +708,32 @@ def run(
             created = setup_config(home, workspace_name=options.workspace_directory, team_source=team_source)
         result = {"ok": True, "created": [str(x) for x in created]}
         if team_source:
-            result["governance"] = "ready"
+            result["governance"] = "unverified"
+            try:
+                from common.team_governance import inspect_team_governance
+
+                local_source = team_source if Path(team_source).expanduser().is_dir() else None
+                detail = inspect_team_governance(home, team_source=local_source)
+                result["governanceDetail"] = detail
+                hook = detail.get("gitHook") or {}
+                if (detail.get("ok") is True and detail.get("installed") is True
+                        and detail.get("status") in {"ready", "warning"}
+                        and (detail.get("linter") or {}).get("valid") is True
+                        and hook.get("isGitRepo") is True and hook.get("ready") is True):
+                    result["governance"] = "ready"
+            except (OSError, ValueError):
+                result["governanceDetail"] = {"ok": False, "status": "unverified"}
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    if command == "governance-status":
+        from common.team_governance import inspect_team_governance
+
+        parsed = build_governance_status_parser().parse_args(extra_args)
+        result = inspect_team_governance(
+            home,
+            workspace_key=selected_workspace or None,
+            team_source=parsed.team_source,
+        )
         print(json.dumps(result, ensure_ascii=False))
         return 0
     if command == "svn-api-migration":
@@ -689,6 +836,17 @@ def run(
 
 
 def _run_workspace_command(command, extra_args, gusen_hub, config, workspace):
+    if (command in {"sync-all", "svn"} and extra_args
+            and extra_args[-1].startswith("--expected-source-revision=")):
+        from common.workspace_source_settings import require_revision
+
+        mode = workspace["sourceMode"] if workspace else None
+        if not ((command == "sync-all" and mode == "database" and len(extra_args) == 1) or
+                (command == "svn" and mode == "svn" and len(extra_args) == 2
+                 and extra_args[0] in {"init", "refresh", "sync-from-config"})):
+            raise SystemExit("同步方式或命令已变化，请重新选择同步范围")
+        require_revision(workspace, extra_args[-1].partition("=")[2])
+        extra_args = extra_args[:-1]
     if command == "source-relations":
         from common.source_relation_index import query
 
@@ -704,10 +862,67 @@ def _run_workspace_command(command, extra_args, gusen_hub, config, workspace):
         print(json.dumps(result, ensure_ascii=False))
         return 0
     if workspace and workspace["sourceMode"] != "api" and command not in {
-        "workspace-resolve", "workspace-summary", "pull-log", "index-doctor", *DATABASE_COMMANDS
+        "workspace-resolve", "workspace-summary", "pull-log", "index-doctor",
+        "project-health", "impact-assess", "workspace-dialect", *DATABASE_COMMANDS
     }:
         from common.legacy_source_cli import run as run_legacy
         return run_legacy(command, extra_args, config, workspace)
+    if command == "project-health":
+        from common.team_governance import workspace_project_health
+
+        parsed = build_project_health_parser().parse_args(extra_args)
+        result = workspace_project_health(
+            Path(gusen_hub.CONFIG_DIR).parent.resolve(),
+            workspace["workspaceKey"],
+            include_lint=not parsed.no_lint,
+            team_source=parsed.team_source,
+        )
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    if command == "impact-assess":
+        from common.lint_runner import assess_rule_impact
+
+        parsed = build_impact_assess_parser().parse_args(extra_args)
+        patch_text = None
+        if parsed.patch is not None:
+            if parsed.patch == "-":
+                patch_text = sys.stdin.read()
+            else:
+                patch_text = Path(parsed.patch).expanduser().read_text(encoding="utf-8")
+        result = assess_rule_impact(
+            Path(gusen_hub.CONFIG_DIR).parent.resolve(),
+            workspace["workspaceKey"],
+            guthon_version=parsed.guthon_version,
+            patch_text=patch_text,
+            limit=parsed.limit,
+        )
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    if command == "workspace-dialect":
+        from common.workspace_dialect import resolve_workspace_dialect, set_workspace_dialect
+
+        parsed = build_workspace_dialect_parser().parse_args(extra_args)
+        home_path = Path(gusen_hub.CONFIG_DIR).parent.resolve()
+        if parsed.clear:
+            dialect = set_workspace_dialect(home_path, workspace["workspaceKey"], None)
+            print(json.dumps({"ok": True, "updated": True, **dialect}, ensure_ascii=False))
+            return 0
+        if parsed.action == "set" or parsed.set_version is not None:
+            target_version = parsed.set_version or parsed.version or parsed.value
+            if not target_version:
+                raise SystemExit("workspace-dialect set 需要提供版本号（--version / --set / 位置参数）")
+            dialect = set_workspace_dialect(home_path, workspace["workspaceKey"], target_version)
+            print(json.dumps({"ok": True, "updated": True, **dialect}, ensure_ascii=False))
+            return 0
+        dialect = resolve_workspace_dialect(
+            home_path,
+            workspace["workspaceKey"],
+            guthon_version=parsed.guthon_version,
+            workspace=workspace,
+            config=config,
+        )
+        print(json.dumps({"ok": True, **dialect}, ensure_ascii=False))
+        return 0
     if command in {"svn", "legacy-source", "pull", "workcopy", "create-workcopy"}:
         raise SystemExit(f"{command} requires an explicitly selected legacy workspace")
     if command == "api":
@@ -734,6 +949,9 @@ def _run_workspace_command(command, extra_args, gusen_hub, config, workspace):
                 )
             selectors.update(supplied)
         result = select_workspace(config, **selectors)
+        if result.get("ok") and result.get("workspaceKey"):
+            # Advertise the transport only. Each managed MCP save still needs its own grant.
+            result["codeBuddyGuardInput"] = True
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result["ok"] or result.get("action") == "list" else 1
     if command in DATABASE_COMMANDS:
@@ -936,6 +1154,12 @@ def _toolhost_request_kind(command: str, args: list[str]) -> str:
     return spec.get("kind", "write")
 
 
+def _database_display_integer(text: str) -> int | str:
+    """Keep 64-bit identifiers exact when a database result reaches JS through ToolHost."""
+    number = int(text)
+    return number if abs(number) < 2 ** 53 else text
+
+
 def serve_stdio(home: Path) -> int:
     protocol_input = sys.stdin
     # Keep an independent descriptor: native command stdout is redirected to a
@@ -951,17 +1175,19 @@ def serve_stdio(home: Path) -> int:
 
     def reply(frame):
         with protocol_lock:
-            protocol_output.write(json.dumps(frame, ensure_ascii=False) + "\n")
+            protocol_output.write(json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n")
             protocol_output.flush()
 
     os.environ["GUTHON_HOME"] = str(home)
+    build_info = application_build_info()
     reply(
         {
             "type": "ready",
             "protocolVersion": 1,
             "version": application_version(),
+            "buildId": build_info.get("buildId", ""),
             "pid": os.getpid(),
-            "capabilities": ["cancel-index-v1"],
+            "capabilities": ["cancel-index-v1", "lint-structured-v1", "operation-error-v1", "api-source-review-v1"],
         }
     )
     requests = ToolHostRequests(protocol_input, reply, COMMAND_METADATA)
@@ -1046,12 +1272,37 @@ def serve_stdio(home: Path) -> int:
             if native_text:
                 print(native_text, file=sys.stderr, end="", flush=True)
             output = capture.getvalue()
-            if code not in (None, 0):
-                raise RuntimeError(f"Command failed with exit code {code}")
+            parsed_output = None
             try:
-                result = json.loads(output)
+                if command in {"database-diagnose", "database-dbx-readonly", "database-query-readonly"}:
+                    parsed_output = json.loads(output, parse_int=_database_display_integer)
+                else:
+                    parsed_output = json.loads(output)
             except json.JSONDecodeError:
-                result = {"stdout": output}
+                parsed_output = None
+            if (
+                command == "lint"
+                and isinstance(parsed_output, dict)
+                and "status" in parsed_output
+                and "executed" in parsed_output
+            ):
+                result = parsed_output
+            else:
+                if code not in (None, 0):
+                    raise RuntimeError(f"Command failed with exit code {code}")
+                result = parsed_output if parsed_output is not None else {"stdout": output}
+            # Older Nexus clients report any successful scope-save as persisted.
+            # A revision or an explicit preview opts into the confirmation response.
+            if (command == "api" and args[:1] == ["scope-save"]
+                    and isinstance(result, dict) and result.get("requiresConfirmation")
+                    and isinstance(payload, dict) and "expectedRevision" not in payload
+                    and not payload.get("previewOnly")):
+                from providers.api.client import ApiError
+
+                raise ApiError(
+                    "API_SCOPE_CONFIRMATION_REQUIRED",
+                    "本次同步范围未保存，原有待更新范围已保留。请先更新 Nexus 并重新加载窗口，重新选择并确认范围后再更新源码。",
+                )
             response = {
                 "id": request_id,
                 "type": "result",
@@ -1078,13 +1329,27 @@ def main(argv=None) -> int:
     _configure_stdio_utf8()
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw[:1] == ["lint"]:
+        if len(raw) == 2 and raw[1] in {"-h", "--help"}:
+            return _print_command_help("lint", [])
         # Leave all linter options (including --format/--json) untouched.
         parser = argparse.ArgumentParser(prog="guthon_tool.py lint", add_help=False)
-        parser.add_argument("--home", required=True)
+        parser.add_argument("--home")
+        parser.add_argument("--workspace")
         parsed, lint_args = parser.parse_known_args(raw[1:])
         if lint_args[:1] == ["--"]:
             lint_args = lint_args[1:]
-        return run("lint", Path(parsed.home).expanduser().resolve(), lint_args)
+        if not parsed.home:
+            parsed.home = os.environ.get("GUTHON_HOME") or os.environ.get("GUTHON_TOOL_HOME")
+        if not parsed.home:
+            if any(token in {"-h", "--help"} for token in lint_args):
+                return _print_command_help("lint", [])
+            parser.error("--home or GUTHON_HOME / GUTHON_TOOL_HOME is required")
+        return run(
+            "lint",
+            Path(parsed.home).expanduser().resolve(),
+            lint_args,
+            selected_workspace=parsed.workspace,
+        )
     if raw[:1] == ["help"]:
         return _command_help(raw[1:])
     help_code = _dispatch_help(raw)

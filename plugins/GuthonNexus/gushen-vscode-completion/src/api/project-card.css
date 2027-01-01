@@ -22,6 +22,9 @@ button:disabled{opacity:.45;cursor:default}
 .secondary{border-color:var(--guthon-secondary-border,transparent);color:var(--guthon-secondary-foreground,var(--vscode-button-secondaryForeground,#c5cad3));background:var(--guthon-secondary-background,var(--vscode-button-secondaryBackground,#303540))}
 .secondary:hover{background:var(--guthon-secondary-hover-background,var(--vscode-button-secondaryHoverBackground,#3b424e))}
 .source-summary{display:flex;gap:9px;justify-content:space-between;flex-wrap:wrap;padding:4px 1px 2px;color:var(--vscode-descriptionForeground,#9da5b4);font-size:11px;font-variant-numeric:tabular-nums}
+.health-summary{display:flex;gap:8px;justify-content:space-between;flex-wrap:wrap;padding:2px 1px;color:var(--vscode-descriptionForeground,#9da5b4);font-size:11px;font-variant-numeric:tabular-nums;border-top:1px dashed var(--vscode-widget-border,#3c424d)}
+.health-summary span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.health-error{color:var(--vscode-errorForeground,#f48771)}
 .has-changes{color:var(--vscode-gitDecoration-modifiedResourceForeground,#e2c08d)}
 .status:empty{display:none}
 .provider-notice,.diagnostic-card p{margin:8px 0;color:var(--vscode-descriptionForeground);overflow-wrap:anywhere}
@@ -42,6 +45,15 @@ button:disabled{opacity:.45;cursor:default}
 .remember{display:flex;align-items:center;gap:3px;white-space:nowrap;color:var(--vscode-descriptionForeground,#9da5b4);font-size:11px;margin-bottom:6px}
 .remember input{margin:0;accent-color:var(--vscode-checkbox-background,#007fd4)}
 .login-submit{width:100%;min-height:27px;font-weight:600}
+.login-submit+.login-submit{margin-top:5px;font-weight:400}
+.entry-card dl{margin-bottom:10px}
+.entry-card dd{margin:1px 0 5px;text-align:left;white-space:normal;overflow-wrap:anywhere}
+.entry-card label{display:block;margin-bottom:3px;white-space:normal}
+.entry-card input[type=checkbox]{vertical-align:middle;margin-right:4px}
+.entry-card input:disabled{opacity:.55}
+.entry-card select{width:100%;height:28px;padding:2px 4px;font:inherit;color:var(--vscode-dropdown-foreground);background:var(--vscode-dropdown-background);border:1px solid var(--vscode-dropdown-border,transparent)}
+.entry-card select:focus-visible{outline:1px solid var(--vscode-focusBorder)}
+.entry-card .primary-actions button{overflow-wrap:anywhere}
 .captcha-row{display:flex;align-items:center;gap:6px;margin-bottom:6px}
 .captcha-row input{margin:0!important}
 .captcha-row img{max-width:100px;height:28px;object-fit:contain}

@@ -7,12 +7,16 @@ GitHub Actions 构建、签名并发布 GitHub Release。发布成功后，`Buil
 正式发行和同版本组件更新直接从 `main` 完成。仅为新功能验证创建分支，验证通过后先合入 `main`，再纳入发行。
 
 1. 在 `main` 核对发布范围、组件版本和已确认的发行说明，执行与改动范围匹配的回归验证。
-2. 在 `main` 完成发行提交并推送到 `origin/main`。同一次发行在 `[build]` 自动触发和 `--ref main` 手动触发之间选一种。
+2. 在 `main` 完成发行提交并推送到 `origin/main`。同一次发行在 `[build]` 自动触发和 `--ref main` 手动触发之间选一种。手动触发仅接受 `refs/heads/main`，选择其他分支或标签时发布计划不会执行。
 3. 发布和镜像回验完成后，核对发行来源提交、标签和本地 `main` 的基线。让本地工作区包含已发布的内容，并保留未纳入发行的改动和草稿。
 
 完整发行中，若 Chrome 扩展和数据库只读验证技能均无变更，手动触发时可在 `reuse_plugins_from` 填写已有稳定版标签。工作流先验证原发行签名及附件摘要，再逐文件核对两个原包和当前源码，完全一致才沿用原包。任一检查失败会停止发布。浏览器扩展保留原版本与构建标识，随 Nexus 分发的本地 Bridge 仍按当前源码构建。
 
 完整发行分别构建 Windows x64 和 macOS ARM64。若 macOS 作业因 GitHub 托管 runner 未分配而取消，在原运行中仅重跑 macOS 作业。首次使用 `macos-15`，应用构建作业重跑时 macOS 使用 `macos-26`。重跑保留原提交及发行说明，并复用该运行中已成功的其他构建。macOS 仍须通过 ARM64 架构及冒烟检查，完整附件齐备并验签后才会发布。
+
+macOS 作业用[构建脚本](../.github/scripts/macos_runtime.py)在临时目录校验并编译 CPython 和 SQLite，使用构建机的 Clang、OpenSSL 3 和 xz 头文件。标准库扩展随解释器加载，减少独立 Hook 解析工作区时反复解压的文件。维护版本时同步核对 [Python 源码](https://www.python.org/downloads/source/)和 [SQLite 下载页](https://www.sqlite.org/download.html)公布的摘要。保留单文件 ZIP 和原启动路径，用户无需自行编译。
+
+从成品解压后，工作流核对启动文件和内置库的系统版本要求、依赖路径及本地代码签名，再用实际程序分别按工作区键和路径解析同一目标。两次解析各自限时 15 秒，身份、目录或来源不一致时停止。应用检查与发行附件验签分别执行。
 
 ## 按组件更新当前 GitHub 版本
 
@@ -21,7 +25,7 @@ GitHub Actions 构建、签名并发布 GitHub Release。发布成功后，`Buil
 - 只有 Bridge、Nexus 或 `skills/guthon-database-query-verify/` 改动时，只重建受影响的组件附件，替换同一个 Release 中的同名附件，不改 `VERSION`、不创建新 tag，不重建 Python、Windows/macOS 应用。
 - 首次发布更名后的数据库只读验证技能时，提高 `VERSION` 并执行完整发行。旧版本继续使用其原有签名附件。
 - 仅修改 Bridge 本地服务时只重打包内置该服务的 Nexus。仅修改浏览器扩展时只重打包 Chrome 附件。两处都有改动时同时更新两个附件。组件发布同步重建发行清单、完整附件摘要和签名，并在发布前验证保留附件与新附件。
-- 签名发行清单从打包的 Nexus 和 Chrome 附件计算构建标识，支持在组件版本相同时识别新构建。首次向仅支持按版本更新的 Nexus 分发该能力时，须提高 Nexus 组件版本。组件安装完成后分别核对实际加载的 Nexus 构建和托管 Chrome 运行回执。
+- 签名发行清单从 Python 脚本包读取后端版本和构建标识，从 VSIX 和 Chrome 附件计算各自的构建标识。完整构建在两个原生平台分别核对应用、ToolHost 和同批脚本包的版本及构建标识。组件更新保留原脚本包的后端身份。旧清单没有后端构建标识时，仍按原版本和签名摘要核验。首次向仅支持按版本更新的 Nexus 分发该能力时，须提高 Nexus 组件版本。组件安装完成后分别核对实际加载的 Nexus 构建和托管 Chrome 运行回执。
 - 后端、运行配置模板、版本或构建流程等改动仍执行全量构建。文档、Python 测试、组件的 <code>*.test.js</code> 及发布范围判定脚本自身不进入组件附件，仅这些文件变化时不发布；服务目录中的测试变化也不触发 Nexus 重建。当前版本没有已发布 Release 时执行全量构建。
 - Windows ZIP 从 v0.4.21 起随完整发行交付，同版 VSIX 为 Nexus 2.9.21。旧版 Nexus 会在 Windows 和 macOS 上按原 EXE 名称校验发行清单，两端都需先手动安装同版 VSIX。镜像按各标签的附件集合验签。[安装 Nexus](GuthonCodeTool_使用手册.html#1-3-安装-nexus)及[连接已有工作区](GuthonCodeTool_使用手册.html#1-4-设置工作空间)。
 - 手动选择 `release_mode=full` 可强制全量构建。组件替换要求目标 Release 未启用 GitHub 不可变保护、当前发行签名有效且 CI 配有签名私钥；不能验证时停止，不以未签名元数据覆盖已签名发行。

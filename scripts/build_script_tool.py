@@ -35,7 +35,8 @@ def build(destination: Path) -> Path:
         shutil.copy2(ROOT / "VERSION", stage / "VERSION")
         shutil.copytree(ROOT / "config" / "example", stage / "config" / "example")
         data = ROOT / "plugins" / "GuthonNexus" / "gushen-vscode-completion" / "data"
-        shutil.copytree(data, stage / "plugins" / "GuthonNexus" / "gushen-vscode-completion" / "data")
+        # Nexus reads the offline catalog from its own extension, never from the tool archive.
+        shutil.copytree(data, stage / data.relative_to(ROOT), ignore=shutil.ignore_patterns("official-api.json"))
         if (data / "official-api.json").is_file():
             license_root = data.parent / "resources" / "official-language-support"
             shutil.copytree(license_root, stage / "plugins" / "GuthonNexus" / "gushen-vscode-completion" / "resources" / "official-language-support")

@@ -35,6 +35,8 @@ def run(*args):
 
 
 def main():
+    if os.environ.get('GITHUB_REF') != 'refs/heads/main':
+        raise SystemExit('Releases must run from the main branch')
     version = Path('VERSION').read_text().strip()
     if not re.fullmatch(r'\d+\.\d+\.\d+', version):
         raise SystemExit('Invalid VERSION')

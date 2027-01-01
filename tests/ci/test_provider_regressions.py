@@ -554,7 +554,7 @@ class ApiWorkspaceTest(WorkspaceCase):
         baseline = SourceFile(path, native_page.encode(platform_model), "page", metadata)
         store.publish([page_source.as_file(page_source.Snapshot(platform_model, "before"), baseline)])
         submitted = native_page.encode(candidate)
-        (store.root / path).write_text(submitted, encoding="utf-8")
+        (store.root / path).write_bytes(submitted.encode("utf-8"))
         original = {
             "operationId": "0123456789abcdef0123456789abcdef", "kind": "upload", "stage": "PARTIAL",
             "paths": [path, "other-unattempted.xml"],
@@ -564,7 +564,7 @@ class ApiWorkspaceTest(WorkspaceCase):
         }
         store._receipt(original)
         folder = store.directory / "operations" / original["operationId"]
-        (folder / ("submitted-" + digest(path) + ".txt")).write_text(submitted, encoding="utf-8")
+        (folder / ("submitted-" + digest(path) + ".txt")).write_bytes(submitted.encode("utf-8"))
         (folder / ("submitted-native-" + digest(path) + ".json")).write_text(json.dumps(candidate), encoding="utf-8")
         requests = []
 
@@ -579,6 +579,15 @@ class ApiWorkspaceTest(WorkspaceCase):
 
         with patch("providers.api.cli.client_for") as client:
             client.return_value.request.side_effect = request
+            # This legacy receipt predates serverUrl. The live session must
+            # still match the configured project before any recovery request.
+            client.return_value.root_url = "https://other.invalid/guthon"
+            with self.assertRaises(ApiError) as error:
+                self.tool("api", key=key, args=["verify-upload"], payload={"operationId": original["operationId"]})
+            self.assertEqual(error.exception.code, "API_IDENTITY_MISMATCH")
+            self.assertEqual(requests, [])
+            self.assertEqual(store.operation(original["operationId"]), original)
+            client.return_value.root_url = "https://fixture.invalid/guthon"
             result = self.tool("api", key=key, args=["verify-upload"], payload={"operationId": original["operationId"]})
         self.assertEqual(requests, [page_source.INFO, page_source.READ])
         self.assertFalse(result["mutationRetried"])

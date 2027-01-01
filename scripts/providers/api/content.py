@@ -1,7 +1,14 @@
 """Native identity and inherited-layer invariants shared by save and upload."""
 
-from common import page_editor
 from .client import ApiError
+
+
+ORIGIN = "native-editor"
+BATCH_EXPORT = "batch-export"
+
+
+def has_editable_baseline(metadata):
+    return metadata.get("pageSource") == ORIGIN and metadata.get("nativeState") not in {"ABSENT", "METADATA_ONLY"}
 
 
 def source_name(metadata):
@@ -85,6 +92,8 @@ def validate_candidate(path, metadata, baseline, candidate):
 
             before, after = ({} if minimal else decode(baseline)), decode(candidate)
         else:
+            from common import page_editor
+
             before, _ = page_editor._data(baseline)
             after, _ = page_editor._data(candidate)
     except (ValueError, TypeError, KeyError) as error:

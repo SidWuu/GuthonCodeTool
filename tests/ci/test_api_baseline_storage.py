@@ -97,7 +97,17 @@ def worker(home, key, action):
         elif action == "before-index":
             with patch.object(index, "update", side_effect=lambda *_: os._exit(EXIT_AT_CHECKPOINT)):
                 refresh(workspace)
-        elif action == "before-conflict-cleanup":
+        elif action == "merge-written":
+            from providers.api import conflict_review
+
+            write = conflict_review.atomic_bytes
+            def stop_after_write(path, content):
+                write(path, content)
+                os._exit(EXIT_AT_CHECKPOINT)
+
+            with patch.object(conflict_review, "atomic_bytes", stop_after_write):
+                store.resolve_conflict(FIRST, "remote", digest(LOCAL), expected_remote_hash=digest(REMOTE))
+        elif action in {"before-conflict-cleanup", "merge-committed"}:
             from providers.api import publication
 
             recover = publication.recover
@@ -110,7 +120,10 @@ def worker(home, key, action):
                 recover(owner, conn)
 
             with patch.object(publication, "recover", stop_on_committed):
-                refresh(workspace)
+                if action == "merge-committed":
+                    store.resolve_conflict(FIRST, "remote", digest(LOCAL), expected_remote_hash=digest(REMOTE))
+                else:
+                    refresh(workspace)
         elif action == "refresh":
             lock_module = persistence.fcntl or persistence.msvcrt
             lock_name = "flock" if persistence.fcntl else "locking"
@@ -304,6 +317,21 @@ class ApiBaselineStorageTest(WorkspaceCase):
         self.assertTrue(refresh(self.workspace)["complete"])
         self.assertFalse(self.store._conflict_path(FIRST).exists())
         self.assertEqual([], self.pending())
+
+    def test_merge_process_exit_keeps_old_or_new_complete_pair_and_recovers_conflict(self):
+        self.store.publish([source(FIRST, ORIGINAL)])
+        target = self.store.root / FIRST
+        target.write_bytes(LOCAL.encode())
+        self.assertFalse(self.store.publish([source(FIRST, REMOTE)])["complete"])
+        for action, committed in (("merge-written", 0), ("merge-committed", 1)):
+            with self.subTest(action=action):
+                self.crash(action)
+                self.assertEqual([(FIRST, committed)], self.pending())
+                self.store.recover_publication()
+                self.assertEqual((REMOTE if committed else LOCAL).encode(), target.read_bytes())
+                self.assertEqual(REMOTE if committed else ORIGINAL, self.store.baseline(FIRST))
+                self.assertEqual(not committed, self.store._conflict_path(FIRST).exists())
+                self.assertEqual([], self.pending())
 
     def test_interrupted_create_removes_new_readonly_checkout(self):
         self.legacy((FIRST,))

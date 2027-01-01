@@ -223,9 +223,33 @@ for (const legacyMac of [false, true]) test(`release catalog builder reads packa
   const built = JSON.parse(fs.readFileSync(path.join(assets, CATALOG_ASSET)));
   assert.equal(built.components.nexus.version, '2.5.0');
   assert.equal(built.components.bridge.protocolVersion, 2);
+  assert.equal(built.components.tool.buildId, 'sha256:' + 'c'.repeat(64));
   assert.match(built.components.nexus.buildId, /^sha256:[a-f0-9]{64}$/);
   assert.match(built.components.bridge.buildId, /^sha256:[a-f0-9]{64}$/);
   assert.deepEqual(built.assets, f.catalog.assets);
+});
+
+test('catalog generation rejects a mismatched Python version or backend identity before publication', t => {
+  const f = fixture(t);
+  const root = path.join(f.root, 'release');
+  fs.mkdirSync(root);
+  for (const name of Object.keys(f.catalog.assets)) fs.writeFileSync(path.join(root, name), f.data[name]);
+  const script = path.resolve(__dirname, '../../../../scripts/build_release_catalog.mjs');
+  const good = {component:'tool-backend',buildId:'sha256:'+'7'.repeat(64)};
+  for (const [version, identity] of [['0.4.1', good], ['0.4.0', {...good,component:'bridge'}],
+    ['0.4.0', {...good,buildId:'unknown'}], ['0.4.0', {...good,buildId:[good.buildId]}]]) {
+    fs.writeFileSync(path.join(root, ASSETS.script), zip({VERSION:version, 'BUILD_INFO.json':JSON.stringify(identity)}));
+    assert.throws(() => execFileSync(process.execPath, [script, '--release-dir', root, '--version', '0.4.0'],
+      {stdio:'pipe'}), /backend identity/i);
+    assert.equal(fs.existsSync(path.join(root, CATALOG_ASSET)), false);
+  }
+});
+
+test('a signed malformed backend build is rejected while an older catalog without the field still works', async t => {
+  const invalid = fixture(t, {builds:{tool:'malformed'}});
+  await assert.rejects(invalid.signed(), /构建标识无效/);
+  const legacy = fixture(t);
+  assert.equal((await legacy.signed()).catalog.components.tool.buildId, undefined);
 });
 
 test('a new release can retain the tracked Chrome package without proposing a browser update', t => {
@@ -244,4 +268,50 @@ test('a new release can retain the tracked Chrome package without proposing a br
   assert.equal(built.components.bridge.version, browser.version);
   const plan = updatePlan(built, {...f.current, chromeVersion:browser.version, chromeBuildId:built.components.bridge.buildId});
   assert.deepEqual(plan.filter(item=>item.update).map(item=>item.id), ['tool','nexus']);
+});
+
+test('a same-version replacement preserves the active Windows bundle and checks the signed build before switching', async t => {
+  const buildId='sha256:'+'d'.repeat(64);
+  const f=fixture(t,{builds:{tool:buildId},windowsArchive:zip({
+    'GuthonCodeTool/GuthonCodeTool.exe':'new tool',
+    'GuthonCodeTool/_internal/python312.dll':'new dependency',
+  })});
+  const version=f.release.version, platform={platform:'win32',arch:'x64'};
+  const current=path.join(f.root,'runtime',version,'GuthonCodeTool.exe');
+  const dependency=path.join(path.dirname(current),'_internal','python312.dll');
+  fs.mkdirSync(path.dirname(dependency),{recursive:true});
+  fs.writeFileSync(current,'original');
+  fs.writeFileSync(dependency,'original dependency');
+  const previousBackend={mode:'packaged',version,toolPath:current};
+  const plan=updatePlan(f.catalog,{mode:'packaged',toolVersion:version,toolBuildId:'sha256:'+'e'.repeat(64),
+    nexusVersion:f.catalog.components.nexus.version,chromeVersion:f.catalog.components.bridge.version});
+  let observed='sha256:'+'1'.repeat(64);
+  const prepared=await prepareUpdate(await f.signed(),plan,f.root,{...platform,downloader:f.downloader,
+    processRunner:async()=>({stdout:JSON.stringify({version,buildId:observed})})});
+  const options={...platform,mode:'packaged',previousBackend,bundledTrustFile:f.trustFile};
+  await assert.rejects(applyUpdate(prepared,f.root,{...options,
+    switchBackend:async()=>assert.fail('different build must not be selected')}),/构建标识不一致/);
+  assert.equal(fs.readFileSync(current,'utf8'),'original');
+  observed=buildId;
+  const result=await applyUpdate(prepared,f.root,{...options,switchBackend:async backend=>{
+    assert.notEqual(backend.toolPath,current);
+    assert.equal(fs.readFileSync(backend.toolPath,'utf8'),'new tool');
+    return previousBackend;
+  }});
+  assert.deepEqual(result.completed,['tool']);
+  assert.equal(fs.readFileSync(result.previousBackend.toolPath,'utf8'),'original');
+  assert.equal(fs.readFileSync(dependency,'utf8'),'original dependency');
+});
+
+test('a signed script update requires the expected backend build from the prepared runtime',async t=>{
+  const buildId='sha256:'+'b'.repeat(64);
+  const f=fixture(t,{builds:{tool:buildId}});
+  const signed=await f.signed(), plan=[{id:'tool',update:true}];
+  const prepare=observed=>prepareUpdate(signed,plan,f.root,{mode:'script',downloader:f.downloader,
+    scriptPrepare:async toolEntry=>({version:f.release.version,buildId:observed,runtime:{toolEntry}})});
+  await assert.rejects(prepare('sha256:'+'c'.repeat(64)),/构建标识不一致/);
+  await assert.rejects(prepare(undefined),/构建标识不一致/);
+  assert.deepEqual(fs.readdirSync(path.join(f.root,'scripts')),[]);
+  const prepared=await prepare(buildId);
+  assert.equal(path.basename(prepared.scriptRuntime.toolEntry),ASSETS.script);
 });

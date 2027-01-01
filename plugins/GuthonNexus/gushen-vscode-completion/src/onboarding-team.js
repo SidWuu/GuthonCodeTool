@@ -23,10 +23,59 @@ function repositoryUrl(value) {
   return url;
 }
 
-async function workspaceTeamSource(window, configured = process.env.GUTHON_TEAM_MARKETPLACE_URL, edit = false) {
+function teamSourceKey(home) {
+  const directory = path.resolve(home);
+  return 'guthon.teamSource.' + (process.platform === 'win32' ? directory.toLowerCase() : directory);
+}
+
+function setupRequirements(root, configured) {
+  let report;
+  const file = path.join(root, 'nexus', 'setup-result.json');
+  const stat = fs.lstatSync(file, {throwIfNoEntry:false});
+  if (stat) {
+    if (!stat.isFile() || stat.size > 65536) throw new Error('安装配置记录无效，请检查安装目录');
+    try { report = JSON.parse(fs.readFileSync(file, 'utf8')); }
+    catch { throw new Error('安装配置记录无法读取，请检查安装目录'); }
+    if (report?.state !== 'environment-ready' || !report.bundleId) throw new Error('安装配置尚未完成，请检查安装目录');
+  }
+  const source = configured || report?.marketplaceUrl;
+  if (source) repositoryUrl(source);
+  const managed = ['.guthon/config.json','.guthon/standards-lock.json','.guthon/bootstrap-lock.json',
+    '.guthon/bin/guthon_lint.py','.githooks/pre-commit'].some(name => fs.lstatSync(path.join(root,name), {throwIfNoEntry:false}));
+  return {source, report, allowLocal:!source && !managed};
+}
+
+function sameRoot(root, actual) {
+  if (!root || !actual || !path.isAbsolute(actual)) return false;
+  if (path.relative(root, actual) === '') return true;
+  try { return fs.realpathSync(root) === fs.realpathSync(actual); }
+  catch { return false; }
+}
+
+function governanceReady(root, status) {
+  return status?.ok === true && status.installed === true && sameRoot(root,status.workspaceRoot)
+    && ['ready','warning'].includes(status.status) && status.linter?.valid === true
+    && status.gitHook?.isGitRepo === true && status.gitHook.ready === true;
+}
+
+async function verifyTeamSetup(root, request) {
+  const info = await request('configuration-info');
+  if (!info?.ok || info.initialized !== true || !sameRoot(root,info.workspaceRoot)) return false;
+  return governanceReady(root, await request('governance-status'));
+}
+
+async function workspaceTeamSource(window, configured = process.env.GUTHON_TEAM_MARKETPLACE_URL, edit = false, {allowLocal=false}={}) {
   if (configured && !edit) {
     repositoryUrl(configured);
     return configured;
+  }
+  if (!edit && allowLocal) {
+    const choice = await window.showQuickPick([
+      {label:'连接团队仓库', description:'同步团队规范、Linter 和 Git 门禁'},
+      {label:'仅初始化本地工具', local:true, description:'仅适用于允许独立安装的开发目录，稍后可同步团队规则'},
+    ], {title:'选择此开发目录的初始化方式'});
+    if (!choice) return;
+    if (choice.local) return {local:true};
   }
   return window.showInputBox({
     title: '连接 guthon-team',
@@ -83,4 +132,5 @@ function openTeamSyncTerminal(window, tool, args, platform = process.platform) {
   terminal.sendText(terminalCommand([tool.toolPath, ...toolArguments(tool, 'setup', args)], platform));
 }
 
-module.exports = { checkRepository, publicKey, authorizationCommand, repositoryUrl, workspaceTeamSource, openTeamSyncTerminal };
+module.exports = { checkRepository, publicKey, authorizationCommand, repositoryUrl, workspaceTeamSource, openTeamSyncTerminal,
+  teamSourceKey, setupRequirements, governanceReady, verifyTeamSetup, sameRoot };

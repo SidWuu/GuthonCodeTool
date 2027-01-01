@@ -1,13 +1,15 @@
 const { runtimeConfigurationTarget } = require('./tool-runtime');
 const fs = require('node:fs');
 const path = require('node:path');
-const { fetchLatestRelease, detectCurrentVersion, runProcess, switchPackagedTool, sha256Stream } = require('./tool-updater');
+const { fetchLatestRelease, detectCurrentBackend, runProcess, switchPackagedTool, sha256Stream } = require('./tool-updater');
 const { verifiedRelease, verifyReleaseBytes, ASSETS, ReleaseCatalogUnavailable } = require('./release-catalog');
 const { updateRoot, readJson, saveJson, managedChrome, updatePlan, hostSettings,
-  prepareUpdate, applyUpdate, interruptedUpdate, withUpdateLock } = require('./component-update');
+  prepareUpdate, applyUpdate, interruptedUpdate, withUpdateLock,
+  evaluateComponentCompatibility, componentLifecycleStates } = require('./component-update');
 const { localRelease, prepareLocalUpdate } = require('./local-update');
 const { chromeFiles, packageFingerprint } = require('./extension-package');
 const { withOperationProgress } = require('./operation-progress');
+const {inspectSourceHelper, showSourceHelper} = require('./api/mcp-check');
 
 function localDay(date = new Date()) {
   return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-');
@@ -25,10 +27,28 @@ function supportsEditor(engine, version) {
   return match[1] !== '^' || version.split('.')[0] === match[2].split('.')[0];
 }
 
-function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
+// Both update and rollback must leave all running services intact when a lane is busy.
+async function stopForComponentChange({ bridge, home, restartToolHosts, assertCurrent }) {
+  const running = bridge.isRunning();
+  if (running && bridge.isShared?.()) throw new Error('Bridge 由其他窗口管理，请先在该窗口停止服务');
+  const guard = running ? await bridge.request(home, '/updateGuard', { action: 'acquire' }) : undefined;
+  try {
+    assertCurrent();
+    if (!await restartToolHosts()) throw new Error('ToolHost 正在处理请求，请等待当前任务结束后再试');
+    if (running) await bridge.stop();
+  } finally {
+    // Stopping the owner destroys its in-memory guard. On refusal it is still ours to release.
+    if (guard && bridge.isRunning()) {
+      await bridge.request(home, '/updateGuard', { action: 'release', id: guard.id });
+    }
+  }
+}
+
+function createUpdateCenter({ vscode, context, bridge, processClient, getTool, restartToolHosts,
   isBusy, setBusy, refresh, treeView, loadedVersion, loadedBuildId, log = () => {},
   fetchRelease = fetchLatestRelease, verify = verifiedRelease, processRunner = runProcess,
-  readLocal = localRelease, prepareLocal = prepareLocalUpdate } = {}) {
+  readLocal = localRelease, prepareLocal = prepareLocalUpdate, probeMcp } = {}) {
+  const sourceHelper = {vscode, getTool, probe:probeMcp};
   let snapshot = { rows: [], count: 0 };
   let checking, updating = false, disposed = false;
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 1);
@@ -50,23 +70,39 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
   async function current() {
     let tool;
     try { tool = getTool(); } catch { /* Unconfigured components are explicitly unknown. */ }
-    let toolVersion;
+    let toolVersion, toolBuildId;
     try {
-      if (tool?.mode === 'packaged') toolVersion = await detectCurrentVersion(context.extensionPath, context.globalStorageUri.fsPath, tool.toolPath, processRunner);
-      else if (tool?.mode === 'script') toolVersion = await detectCurrentVersion(context.extensionPath, context.globalStorageUri.fsPath,
-        tool.toolEntry, () => processRunner(tool.toolPath, [tool.toolEntry, 'version']));
-      else if (tool) toolVersion = fs.readFileSync(path.join(config().get('developmentRoot'), 'VERSION'), 'utf8').trim();
+      if (tool?.mode === 'packaged' || tool?.mode === 'script') {
+        const script = tool.mode === 'script';
+        const backend = await detectCurrentBackend(context.extensionPath, context.globalStorageUri.fsPath,
+          script ? tool.toolEntry : tool.toolPath,
+          script ? () => processRunner(tool.toolPath, [tool.toolEntry, 'version']) : processRunner);
+        toolVersion = backend.version;
+        toolBuildId = backend.buildId;
+      } else if (tool) toolVersion = fs.readFileSync(path.join(config().get('developmentRoot'), 'VERSION'), 'utf8').trim();
     } catch (error) { log('当前工具版本未确认：' + error.message); }
     let chrome;
     try { chrome = managedChrome(root()); } catch (error) { log(error.message); chrome = { status: error.message }; }
     let clients = [];
+    let bridgeComponentsProtocolVersion;
     if (bridge.isRunning() && config().get('toolHome')) {
-      try { clients = (await bridge.request(config().get('toolHome'), '/components')).clients || []; }
-      catch { /* Pre-bootstrap services do not implement the component protocol. */ }
+      try {
+        const response = await bridge.request(config().get('toolHome'), '/components');
+        clients = response.clients || [];
+        if (Number.isInteger(response.protocolVersion)) bridgeComponentsProtocolVersion = response.protocolVersion;
+      } catch { /* Pre-bootstrap services do not implement the component protocol. */ }
     }
     const chromeBuildId = chrome.version
       ? packageFingerprint(chromeFiles(chrome.directory), new Set(['host-settings.js'])) : undefined;
-    return { tool, toolVersion, mode: mode(), nexusVersion: loadedVersion, nexusBuildId: loadedBuildId,
+    const bridgeCompat = bridge.compatibility?.();
+    const backendCapabilities = processClient?.capabilities ? [...processClient.capabilities] : undefined;
+    return { tool, toolVersion, toolBuildId,
+      runningToolVersion: processClient?.backendVersion,
+      runningToolBuildId: processClient?.backendBuildId,
+      backendCapabilities,
+      bridgeProtocolVersion: bridgeCompat?.protocolVersion ?? bridgeComponentsProtocolVersion,
+      bridgeVersion: bridgeCompat?.version,
+      mode: mode(), nexusVersion: loadedVersion, nexusBuildId: loadedBuildId,
       chromeVersion: chrome.version, chromeBuildId, chrome, clients };
   }
   function markNexusReloadPending(rows, target, operation) {
@@ -82,7 +118,8 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
     const actual = await current();
     // Quiet checks observe progress only; recovery runs under the installation lock.
     const rows = updatePlan(signed.catalog, actual);
-    markNexusReloadPending(rows, signed.catalog.components.nexus, readJson(nexusStateFile));
+    const nexusState = readJson(nexusStateFile);
+    markNexusReloadPending(rows, signed.catalog.components.nexus, nexusState);
     const browser = rows.find(item => item.id === 'bridge');
     const relevant = actual.clients.filter(item => item.installId && item.installId === actual.chrome?.installId);
     if (!browser.status) {
@@ -92,10 +129,41 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
         : relevant.length ? (running ? '运行版本已核对' : '运行版本或构建与托管文件不同，等待核对')
           : '已托管，运行版本未连接';
     }
+    let operation, reloadRequest;
+    try {
+      const dir = root();
+      operation = readJson(path.join(dir, 'operation.json'));
+      reloadRequest = readJson(path.join(dir, 'chrome', 'reload-request.json'));
+    } catch { /* Non-fatal when update directory is unconfigured or unavailable. */ }
+    const chromeClient = relevant[0] || actual.clients[0];
+    const compatibility = evaluateComponentCompatibility({
+      nexusVersion: actual.nexusVersion,
+      nexusBuildId: actual.nexusBuildId,
+      backendVersion: actual.toolVersion,
+      backendBuildId: actual.toolBuildId,
+      runningBackendVersion: actual.runningToolVersion,
+      runningBackendBuildId: actual.runningToolBuildId,
+      backendCapabilities: actual.runningToolVersion ? actual.backendCapabilities : undefined,
+      bridgeProtocolVersion: actual.bridgeProtocolVersion,
+      bridgeVersion: actual.bridgeVersion,
+      chromeProtocolVersion: chromeClient?.protocolVersion,
+      chromeVersion: chromeClient?.version || actual.chromeVersion,
+    });
+    const lifecycle = componentLifecycleStates({ rows, actual, operation, nexusState, reloadRequest, compatibility });
+    for (const row of rows) {
+      const entry = lifecycle[row.id];
+      if (entry) {
+        row.lifecycleState = entry.state;
+        row.affectedCapabilities = entry.affectedCapabilities;
+        row.remediation = entry.remediation;
+      }
+    }
     snapshot = { rows, current: { toolVersion: actual.toolVersion }, source: source(),
       releaseVersion: signed.release.version, checkedAt: new Date(checkedAt).toISOString(),
       info: signed.origin === 'local' ? '开发模式使用本地源码：' + signed.sourceRoot : undefined,
       pending: rows.some(item => item.status?.includes('待重新') || item.status?.includes('等待核对')),
+      compatibility,
+      lifecycle,
       error: undefined };
     display();
     return snapshot;
@@ -183,7 +251,7 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
   async function update() {
     if (updating) return vscode.window.showInformationMessage('组件更新正在执行，请稍候');
     updating = true;
-    let wasRunning = false, busyClaimed = false, guard;
+    let wasRunning = false, busyClaimed = false;
     let prepared;
     try {
       const home = config().get('toolHome', ''); const directory = updateRoot(home);
@@ -248,16 +316,15 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
             onProgress: message => progress.report({ message }) }) : prepareUpdate(verified, plan, directory, { mode: mode(), pythonPath: actual.tool?.toolPath,
             scriptStorageRoot: context.globalStorageUri.fsPath,
             importedHosts, onProgress: message => progress.report({ message }) }));
-        if (identity !== configurationIdentity()) throw new Error('运行配置已改变，请重新检查更新');
-        if (isBusy()) throw new Error('当前工具或源码操作正在执行，附件已缓存，请完成后再更新');
+        const assertCurrent = () => {
+          if (identity !== configurationIdentity()) throw new Error('运行配置已改变，请重新检查更新');
+          if (isBusy()) throw new Error('当前工具或源码操作正在执行，附件已缓存，请完成后再更新');
+        };
+        assertCurrent();
         setBusy(true); busyClaimed = true;
         wasRunning = bridge.isRunning();
-        if (wasRunning) {
-          if (bridge.isShared?.()) throw new Error('Bridge 由其他窗口管理，请先在该窗口停止服务');
-          guard = await bridge.request(home, '/updateGuard', { action: 'acquire' });
-          await bridge.stop();
-        }
-        await processClient.stop();
+        await stopForComponentChange({ bridge, home, restartToolHosts, assertCurrent });
+        assertCurrent();
         const result = await applyUpdate(prepared, directory, {
           mode: mode(),
           previousBackend: { mode: mode(), toolPath: config().get('toolPath', ''), scriptToolPath: config().get('scriptToolPath', ''),
@@ -266,6 +333,7 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
           trustStorageRoot: context.globalStorageUri.fsPath,
           installNexus: file => vscode.commands.executeCommand('workbench.extensions.installExtension', vscode.Uri.file(file)),
           switchBackend: async backend => {
+            assertCurrent();
             const previous = { mode: mode(), toolPath: config().get('toolPath', ''), scriptToolPath: config().get('scriptToolPath', ''),
               scriptPythonPath: config().get('scriptPythonPath', ''), version: actual.toolVersion };
             if (mode() === 'script') {
@@ -286,7 +354,13 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
               toolPath => settings.update('toolPath', toolPath, runtimeConfigurationTarget(settings, 'toolPath', vscode.ConfigurationTarget)));
             }
             const updatedTool = getTool();
-            if (updatedTool) require('./tool-runtime').writeRuntimeDescriptor(updatedTool);
+            if (updatedTool) {
+              require('./tool-runtime').writeRuntimeDescriptor(updatedTool, {
+                nexusVersion: loadedVersion,
+                toolVersion: backend.version,
+                buildId: prepared.verified.catalog.components.tool.buildId,
+              });
+            }
             return previous;
           },
         });
@@ -314,10 +388,14 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
       if (wasRunning) { bridge.start(getTool()); await bridge.waitForReady(home); }
       // Installation completion must not depend on another network request.
       await refreshSnapshot(prepared.verified, Date.now());
+      const inspected = await inspectSourceHelper(sourceHelper);
+      if (disposed) return result;
       const choice = await vscode.window.showInformationMessage('组件更新已安装，是否重新加载窗口？',
         { modal: true, detail: 'Nexus：' + (result.pendingReload ? '重新加载后生效' : '无需重载')
-          + '\nChrome：已托管的扩展空闲时自动重载；首次加载或未连接时请按管理指引操作。' },
-        '立即重新加载', '稍后', 'Chrome 管理指引');
+          + '\nChrome：已托管的扩展空闲时自动重载，首次加载或未连接时请按管理指引操作。'
+          + '\n' + inspected.message },
+        '立即重新加载', '稍后', '检查与重连源码 MCP', 'Chrome 管理指引');
+      if (choice === '检查与重连源码 MCP') await showSourceHelper({...sourceHelper, inspected});
       if (choice === 'Chrome 管理指引') await browserGuide(managedChrome(directory).directory);
       if (choice === '立即重新加载') await vscode.commands.executeCommand('workbench.action.reloadWindow');
       return result;
@@ -329,7 +407,6 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
       return showUpdateError('组件更新未完成：', error, '。已验证附件保留，可再次点击继续。');
     } finally {
       if (prepared?.chromeStage && fs.existsSync(prepared.chromeStage)) fs.rmSync(prepared.chromeStage, { recursive: true, force: true });
-      if (guard && bridge.isRunning()) await bridge.request(config().get('toolHome'), '/updateGuard', { action: 'release', id: guard.id }).catch(() => {});
       if (!disposed && wasRunning && !bridge.isRunning()) {
         try { bridge.start(getTool()); } catch (error) { log('Bridge 需手动重启：' + error.message); }
       }
@@ -345,7 +422,12 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
       const result = await update();
       if (!result?.checkNotice) return result;
       const { message, chromeDirectory } = result.checkNotice;
-      const choice = await vscode.window.showInformationMessage(message, '重新加载窗口', 'Chrome 管理指引');
+      const inspected = await inspectSourceHelper(sourceHelper);
+      if (disposed) return;
+      const notice = vscode.workspace.isTrusted ? message + '。' + inspected.message : message;
+      const choice = await vscode.window.showInformationMessage(notice,
+        '检查与重连源码 MCP', '重新加载窗口', 'Chrome 管理指引');
+      if (choice === '检查与重连源码 MCP') await showSourceHelper({...sourceHelper, inspected});
       if (choice === '重新加载窗口') await vscode.commands.executeCommand('workbench.action.reloadWindow');
       if (choice === 'Chrome 管理指引') await browserGuide(chromeDirectory);
     } catch (error) { return showUpdateError('检查更新失败：', error); }
@@ -377,4 +459,5 @@ function createUpdateCenter({ vscode, context, bridge, processClient, getTool,
     dispose() { disposed = true; clearTimeout(timer); clearTimeout(restore); clearInterval(periodic); focus?.dispose(); configuration?.dispose(); status.dispose(); } };
 }
 
-module.exports = { createUpdateCenter, localDay, needsDailyCheck, supportsEditor };
+module.exports = { createUpdateCenter, stopForComponentChange, localDay, needsDailyCheck, supportsEditor,
+  evaluateComponentCompatibility, componentLifecycleStates };

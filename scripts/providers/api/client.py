@@ -5,12 +5,10 @@ import base64
 from contextlib import contextmanager
 from contextvars import ContextVar
 import hashlib
-import http.cookiejar
 import json
 import ssl
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPCookieProcessor, HTTPSHandler, Request, build_opener
 from .progress import request as request_progress
 
 
@@ -39,7 +37,7 @@ def server_url(value):
     return value.strip().rstrip("/")
 
 
-_READ_ENDPOINTS = {
+READ_ENDPOINTS = {
     "/develop/vscode/source/download/" + name + ".htm"
     for name in (
         "getModulePages", "getModulePage", "getProcedures", "getProcFun",
@@ -87,6 +85,9 @@ class ApiClient:
     def __init__(self, root_url, *, opener=None, timeout=_UNSPECIFIED_TIMEOUT):
         self.root_url = server_url(root_url)
         if opener is None:
+            import http.cookiejar
+            from urllib.request import HTTPCookieProcessor, HTTPSHandler, build_opener
+
             context = ssl.create_default_context()
             try:
                 import certifi
@@ -139,6 +140,8 @@ class ApiClient:
         self._session_auth = None
 
     def logout(self):
+        from urllib.request import HTTPCookieProcessor
+
         self.clear_session()
         for handler in getattr(self.opener, "handlers", ()):
             if isinstance(handler, HTTPCookieProcessor):
@@ -149,7 +152,7 @@ class ApiClient:
         if fixed_session and self.session is None:
             raise ApiError("API_LOGIN_REQUIRED", "源码下载期间平台登录已失效")
         # Only known reads may recover and repeat after an explicit login-expired response.
-        safe_read = path in _READ_ENDPOINTS
+        safe_read = path in READ_ENDPOINTS
         try:
             return self._request_once(path, params, form=form, root=root)
         except ApiError as error:
@@ -172,6 +175,9 @@ class ApiClient:
                 raise
 
     def _request_once(self, path, params=None, *, form=None, root=None):
+        from http.client import HTTPException
+        from urllib.request import Request
+
         with request_progress(path, params=params, form=form):
             url = (root or self.root_url) + path
             if params:
@@ -200,6 +206,10 @@ class ApiClient:
                 ) from error
             except (URLError, TimeoutError, OSError) as error:
                 raise self._connection_error(error, url) from error
+            except HTTPException as error:
+                # A truncated reply does not establish whether a save happened.
+                # The upload code will read it back without repeating the POST.
+                raise ApiError("API_RESPONSE_INVALID", "平台 HTTP 应答不完整或格式无效") from error
             except (ValueError, UnicodeError) as error:
                 raise ApiError("API_RESPONSE_INVALID", "平台未返回有效 JSON") from error
             if not isinstance(result, dict) or type(result.get("code")) is not int:
@@ -226,12 +236,17 @@ class ApiClient:
             raise ApiError("API_LOGIN_INVALID", "必须提供账号和密码，密码仅通过 stdin 传递")
         return self._authenticate(user_id, hashlib.md5(password.encode()).hexdigest().upper(), rand_code)
 
+    def _login_service(self):
+        init = self.request("/develop/login/getSystemInitVar.htm")
+        if init is not None and not isinstance(init, dict):
+            raise ApiError("API_RESPONSE_INVALID", "登录初始化应答格式无效")
+        return server_url((init or {}).get("cloudpath") or "https://dev.guthon.com")
+
     def _authenticate(self, user_id, password_hash, rand_code=""):
         self.session = None
         self.access_token = None
         self.user = None
-        init = self.request("/develop/login/getSystemInitVar.htm")
-        cloud = server_url((init or {}).get("cloudpath") or "https://dev.guthon.com")
+        cloud = self._login_service()
         sign = self.request("/develop/login/getTranSign.htm")
         if not isinstance(sign, dict):
             raise ApiError("API_RESPONSE_INVALID", "登录参数格式无效")
@@ -245,7 +260,7 @@ class ApiClient:
         if not isinstance(remote, dict):
             raise ApiError("API_RESPONSE_INVALID", "云端登录应答格式无效")
         logged = self.request("/develop/login/doLoginInit.htm", form=remote)
-        user = (logged or {}).get("user")
+        user = logged.get("user") if isinstance(logged, dict) else None
         if not isinstance(user, dict) or not user.get("tokenId"):
             raise ApiError("API_RESPONSE_INVALID", "登录应答缺少用户令牌")
         version = self.request("/develop/login/isLogin.htm")
@@ -300,8 +315,10 @@ class ApiClient:
         return dict(self.session)
 
     def captcha(self):
-        init = self.request("/develop/login/getSystemInitVar.htm")
-        cloud = server_url((init or {}).get("cloudpath") or "https://dev.guthon.com")
+        from http.client import HTTPException
+        from urllib.request import Request
+
+        cloud = self._login_service()
         request = Request(
             cloud + "/authimg.img?width=120&height=38",
             headers={"Accept": "image/png,image/jpeg,image/gif,image/webp"},
@@ -314,8 +331,14 @@ class ApiClient:
                 data = response.read(512 * 1024 + 1)
                 if len(data) > 512 * 1024:
                     raise ApiError("API_CAPTCHA_INVALID", "验证码图像过大")
+                # A sized read may return a short body without raising IncompleteRead.
+                remaining = getattr(response, "length", None)
+                if not data or isinstance(remaining, int) and remaining > 0:
+                    raise ApiError("API_CAPTCHA_INVALID", "验证码图像未接收完整，请重新获取")
         except (HTTPError, URLError, TimeoutError, OSError) as error:
             raise self._connection_error(error, request.full_url) from error
+        except HTTPException as error:
+            raise ApiError("API_CAPTCHA_INVALID", "验证码应答不完整或格式无效，请重新获取") from error
         return {"image": "data:" + kind + ";base64," + base64.b64encode(data).decode()}
 
     def designer_context(self):

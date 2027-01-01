@@ -1,5 +1,21 @@
 const UPLOAD_DISABLED = '当前项目已关闭源码上传，请在「当前项目 → 更多功能 → 源码上传」启用';
 
+function uploadPermission(workspace) {
+    const setting = workspace?.sourceUpload;
+    if (typeof setting?.enabled !== 'boolean') return '上传权限待检查，请刷新项目';
+    if (!setting.enabled) return UPLOAD_DISABLED;
+    if (workspace.executionReady === false) return '当前项目尚未就绪';
+    if (workspace.sourceMode === 'database' && validateOrigin(setting.origin)) return '请先绑定 DATABASE 上传地址';
+    if (workspace.sourceMode === 'svn' && (workspace.checkoutLayout !== 'manifest-working-copies'
+        || workspace.capabilities?.['svn.platform_save'] !== true)) return '当前 SVN 来源不支持提交';
+    return '';
+}
+
+function requireUpload(workspace) {
+    const reason = uploadPermission(workspace);
+    if (reason) throw new Error(reason);
+}
+
 function validateOrigin(value) {
     try {
         const address = new URL(value);
@@ -51,4 +67,4 @@ async function configureSourceUpload({ vscode, workspace, request, assertScope }
     return true;
 }
 
-module.exports = { configureSourceUpload, UPLOAD_DISABLED };
+module.exports = { configureSourceUpload, uploadPermission, requireUpload, UPLOAD_DISABLED };

@@ -2,12 +2,14 @@ const {isWorkspaceKey} = require('./workspace-identity');
 const { withOperationProgress } = require('./operation-progress');
 
 const labels = {python: 'Python 运行环境', config: '工作区配置', 'database-config': '数据库能力配置',
-  'database-readonly': '本地数据库依赖', 'vscode-data': '补全与帮助资源'};
+  'database-readonly': '本地数据库依赖', 'vscode-data': '补全与帮助资源', 'team-governance': '团队规范治理'};
 const statuses = {PASS: '通过', WARN: '需留意', FAIL: '需处理', SKIP: '本次未使用'};
 const icons = {PASS: 'pass', WARN: 'warning', FAIL: 'error', SKIP: 'circle-slash'};
 const actions = {
   setup: {label: '设置工作空间', command: 'gushenCompletion.setupTool'},
   runtime: {label: '核对运行入口', command: 'gushenCompletion.selectExecutionMode'},
+  governance: {label: '同步团队规则', command: 'gushenCompletion.syncTeamRules'},
+  'team-governance': {label: '同步团队规则', command: 'gushenCompletion.syncTeamRules'},
 };
 const markdown = value => String(value ?? '').replace(/[\\`*_\[\]<>|()]/g, '\\$&').replace(/[\r\n]+/g, ' ');
 const reportHealth = summary => summary.FAIL ? 'FAIL' : summary.WARN ? 'WARN' : 'PASS';

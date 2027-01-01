@@ -2,6 +2,7 @@ const path = require('node:path');
 const {ToolJsonClient} = require('../tool-json-client');
 const {ToolProcessClient} = require('../tool-process-client');
 const {operationTimer} = require('../output-logging');
+const {ApiTiming} = require('./operation-timing');
 const { withOperationProgress } = require('../operation-progress');
 const {sourceSyncLines,scopeReportLines} = require('./source-results');
 const {ApiLoginStore}=require('./login-store');
@@ -46,17 +47,32 @@ function logApiResult(output, label, result) {
   output.appendLine(`${label} · 索引${indexStatus} · 诊断 ${index.diagnosticCount ?? '未返回'} 项`);
   const diagnostics = Array.isArray(index.diagnostics) ? index.diagnostics : [];
   const logged = diagnostics.slice(0, MAX_LOGGED_INDEX_DIAGNOSTICS);
-  for (const {path: sourcePath, code} of logged) {
-    // Indexed paths are relative to the checkout. Keep machine paths and raw messages out of support logs.
-    const relative = typeof sourcePath === 'string' && !/[:\\]/.test(sourcePath) && sourcePath.split('/').every(part => part && part !== '.' && part !== '..');
-    output.appendLine(`${label} · 索引诊断 · ${logCode(code) || '未知错误码'}${relative ? ` · ${JSON.stringify(sourcePath)}` : ''}`);
+  for (const {code} of logged) {
+    output.appendLine(`${label} · 索引诊断 · ${logCode(code) || '未知错误码'}`);
   }
   if (index.truncated || diagnostics.length > logged.length || index.diagnosticCount > logged.length) {
     output.appendLine(`${label} · 索引诊断详情见项目源码`);
   }
 }
 
-function activateApi({vscode, context, getTool, processClient, onUpdated, onStatus, getOutput, loginStore, openLegacyOriginalSource}) {
+function resolveSessionMetadata({ vscode, context, loadedVersion, loadedBuildId, buildId }) {
+  const ideName = vscode?.env?.appName || 'vscode';
+  let version = loadedVersion || context?.extension?.packageJSON?.version;
+  let resolvedBuildId = loadedBuildId || buildId;
+  if (!version) {
+    try { version = require('../../package.json').version; } catch { /* Ignore in stripped test fixtures. */ }
+  }
+  if (!resolvedBuildId && context?.extensionPath) {
+    try {
+      const info = require('../extension-build').extensionBuildInfo(context.extensionPath);
+      version ||= info.version;
+      resolvedBuildId = info.buildId;
+    } catch { /* Unit tests may pass minimal fixture extension paths. */ }
+  }
+  return { ideName, loadedVersion: version, buildId: resolvedBuildId };
+}
+
+function activateApi({vscode, context, getTool, processClient, onUpdated, onStatus, getOutput, loginStore, openLegacyOriginalSource, loadedVersion, loadedBuildId, buildId}) {
   // Editor coordination must remain responsive while the primary write lane is pulling or indexing.
   const stateProcessClient = new ToolProcessClient();
   const stateClient = new ToolJsonClient({getTool,processClient:stateProcessClient,outputLabel:'谷神 API 编辑状态'});
@@ -88,14 +104,29 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
     if(current.lifecycle!==requestLifecycle || !tool || toolIdentity(tool)!==current.identity)throw switched();
   };
   const boundClient=(current,processClient,outputLabel)=>new ToolJsonClient({getTool:async()=>current.tool,processClient,outputLabel});
-  async function restartToolHosts() {
-    const clients = [processClient, stateProcessClient, statusProcessClient, remoteProcessClient];
+  const toolHosts = [processClient, stateProcessClient, statusProcessClient, remoteProcessClient];
+  function hasDifferentBackend(version, extraClients = []) {
+    return Boolean(version) && [...toolHosts, ...extraClients].some(client =>
+      [client, client.readClient].some(host => host?.child && host.backendVersion && host.backendVersion !== version));
+  }
+  async function restartToolHosts(extraClients = []) {
+    const clients = [...toolHosts, ...extraClients];
     if (clients.some(client => client.hasPendingRequests)) return false;
     await Promise.all(clients.map(client => client.stop()));
     return true;
   }
-  const backendRun=(current,key,action,input,options)=>boundClient(current,REMOTE_ACTIONS.has(action)?remoteProcessClient:processClient,'谷神 API')
-    .run(key,'api',[action,...(input === undefined ? []:['--stdin'])],input,options);
+  const backendRun=(current,key,action,input,options)=>{
+    // Older hosts publish the catalog during "systems" and ignore review
+    // fields. Require support before the first read and again on every write.
+    if (action==='systems' && input?.forScope ||
+        (action==='scope-save' || action==='scope-apply' || action==='pull') && input?.expectedRevision ||
+        action==='upload-reviewed' && input?.reviewHashes ||
+        action==='resolve-conflict' && input?.expectedReviewHash) {
+      options={...options,requiredCapability:'api-source-review-v1'};
+    }
+    const client=REMOTE_ACTIONS.has(action)?remoteProcessClient:processClient;
+    return boundClient(current,client,'谷神 API').run(key,'api',[action,...(input === undefined ? []:['--stdin'])],input,options);
+  };
   const authenticationFor=current=>{
     const identity=authenticationIdentity(current);
     let authentication=authentications.get(identity);
@@ -106,7 +137,11 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
         await assertRequestContext(current);
         const summary=await readProjectSummary(key,current);
         return loginScope(current,key,summary.settings.serverUrl);
-      },onWarning:message=>vscode.window.showWarningMessage?.(message)});
+      },onWarning:message=>vscode.window.showWarningMessage?.(message),
+      onAuthChange:(key,authenticated)=>{
+        if(authenticated)mcpSessionHost.setAuthenticated(key,true);
+        else mcpSessionHost.releaseOwnership(key);
+      }});
       authentications.set(identity,authentication);
     }
     return authentication;
@@ -114,7 +149,7 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
   let sourceUpdate;
   const sourceUpdateInProgress=()=>!!sourceUpdate;
   const invalidateStatus=key=>{lastStatus.delete(key);statusEpochs.set(key,(statusEpochs.get(key)||0)+1);};
-  const run = async (key,action,input) => {
+  const run = async (key,action,input,timing) => {
     if(action==='status') {
       const current=await resolveRequestContext(),epoch=statusEpochs.get(key)||0;
       const requestKey=JSON.stringify([current.lifecycle,current.identity,key,input?.summaryOnly===true,epoch]);
@@ -123,7 +158,10 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
       let diagnostic;
       const request=boundClient(current,statusProcessClient,'谷神 API 状态').run(key,'api',['status','--stdin'],{...input,changesOnly:true},{
         onOutput: text => {
-          if (text.startsWith('[谷神 API] 状态扫描文件信息不一致 · ')) diagnostic = text.trimEnd();
+          if (text.startsWith('[谷神 API] 状态扫描文件信息不一致 · ')) {
+            const fields=/字段 (?:st_[a-z_]+(?:, )?)+ · Python [\d.]+/.exec(text)?.[0];
+            diagnostic='状态扫描文件信息不一致'+(fields?' · '+fields:'');
+          }
         },
       })
         .then(async result=>{await assertRequestContext(current);if((statusEpochs.get(key)||0)!==epoch)return run(key,'status',input);if(!input?.summaryOnly){lastStatus.set(key,{identity:current.identity,result});onUpdated?.();}return result;},
@@ -132,7 +170,7 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
             if((statusEpochs.get(key)||0)!==epoch)return run(key,'status',input);
             const output = getOutput?.();
             const operation = input?.summaryOnly ? '项目摘要读取失败' : '本地源码状态扫描失败';
-            output?.appendLine(`谷神 API · status · ${key} · ${operation} · ${logCode(error.code) || 'COMMAND_FAILED'} · ${runtimeDetails(current.tool, statusProcessClient)} · 耗时 ${elapsed()}`);
+            output?.appendLine(`谷神 API · status · ${operation} · ${logCode(error.code) || 'COMMAND_FAILED'} · ${runtimeDetails(current.tool, statusProcessClient)} · 耗时 ${elapsed()}`);
             if (diagnostic && error.code === 'API_SOURCE_STALE') output?.appendLine(diagnostic);
             throw error;
           })
@@ -145,10 +183,12 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
     }
     const sessionKey=JSON.stringify([current.lifecycle,current.identity,key]);
     const authentication=authenticationFor(current);
+    const output=LOGGED_ACTIONS.has(action) ? getOutput?.() : undefined;
+    const clock=timing || (output && new ApiTiming(action,output));
+    clock?.bind(input?.operationId);
+    clock?.mark('排队');
     const invoke=async()=>{
-      const output=LOGGED_ACTIONS.has(action) ? getOutput?.() : undefined, elapsed=operationTimer();
-      const label = `谷神 API · ${action} · ${key}`;
-      if(output) {output.show(true);output.appendLine(`${label} · 已提交执行`);}
+      clock?.mark('登录');
       if(['login','logout','configure'].includes(action))sessionRequests.delete(sessionKey);try {
       let result;
       if(action==='login') result=await authentication.login(key,input);
@@ -162,15 +202,23 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
           editorState.assertNoDirtyDocumentsExcept(key,input.path);
           await editorState.flush(key);
         }
-        await assertRequestContext(current);result=await backendRun(current,key,action,input,{onOutput:text=>output?.append(text)});
+        await assertRequestContext(current);
+        clock?.mark('后端');
+        result=await backendRun(current,key,action,input,{onOutput:text=>clock?.progress(text)});
       }
       if(action==='session')await assertRequestContext(current);
-      if(output) {
-        output.appendLine(`${label} · ${result.complete===false?'部分完成，请核对结果':'已返回处理结果'}${result.operationId ? ' · 操作编号 '+result.operationId : ''}`);
-        logApiResult(output, label, result);
+      if(clock) {
+        clock.mark('呈现');
+        clock.bind(result.operationId);
+        clock.summary(result.timing);
+        clock.outcome=result.complete===false?'部分完成':'已返回';
+        if(output)logApiResult(output,clock.label,result);
       }
       if(action==='login'){ui.menuAttempts.delete(key);ui.invalidate(key);ui.refresh();}
-      if(action==='scope-save' || action==='refresh' || action==='resolve-conflict' || ['upload','upload-reviewed','verify-upload'].includes(action))invalidateStatus(key);
+      if(action==='scope-save' || action==='refresh' || action==='resolve-conflict' && input?.choice!=='draft')invalidateStatus(key);
+      if(result?.index?.complete===false && ['upload','upload-reviewed','verify-upload'].includes(action)) {
+        ui.setIndexResult(key,result.index);
+      }
       if(action==='prepare-page-edit') {
         invalidateStatus(key);ui.invalidate(key);ui.setIndexResult(key,result.index);
         void ui.updateScm(key).then(()=>onUpdated?.()).catch(error=>vscode.window.showWarningMessage(`源码状态刷新失败：${error.message}`));
@@ -178,8 +226,40 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
       if(action==='configure'){invalidateStatus(key);if(result.index){ui.invalidate(key);ui.setIndexResult(key,result.index);}}
       return result;
     }
-    catch(error) {output?.appendLine(`${label} · 失败 · ${logCode(error.code) || 'COMMAND_FAILED'}`);if(action==='configure' && error.code==='API_SCOPE_INDEX_REFRESH_REQUIRED')invalidateStatus(key);if(['API_LOGIN_REQUIRED','API_LOGIN_RESTORE_FAILED'].includes(error.code) && !['session','status'].includes(action)){sessionRequests.delete(sessionKey);onUpdated?.();}throw error;}
-    finally {output?.appendLine(`${label} · ${runtimeDetails(current.tool, REMOTE_ACTIONS.has(action) ? remoteProcessClient : processClient)} · 耗时 ${elapsed()}`);if(action==='logout')onUpdated?.();if(action==='pull' || action==='scope-apply' || action==='reference-sync' || action==='module-parameters-sync' || action==='module-parameter-load' || (action==='module-upload' && input?.action!=='preview') || (action==='module-parameter' && input?.action==='save'))invalidateStatus(key);}};
+    catch(error) {
+      if(clock) {
+        clock.outcome=logCode(error.code) || 'COMMAND_FAILED';
+        clock.summary(error.details?.timing);
+      }
+      if(error.details?.indexPending && ['pull','refresh','prepare-page-edit'].includes(action)) {
+        const {publicationOperationId,conflicts}=error.details;
+        clock?.bind(publicationOperationId);
+        clock?.mark('SCM');
+        invalidateStatus(key);
+        ui.invalidate(key);
+        ui.setIndexResult(key,{complete:false,code:error.code || 'API_INDEX_UPDATE_FAILED'});
+        let next='排除故障后重建索引。';
+        if(error.code==='API_INDEX_BUSY')next='请等待占用解除后再重建索引。';
+        if(error.code==='API_INDEX_IDENTITY_MISMATCH')next='请核对项目和本地数据目录，勿覆盖其他项目的索引。';
+        error.message=`本地源码已处理（冲突 ${conflicts} 项），索引尚未完成。请按操作编号 ${publicationOperationId} 核对。${next}\n${error.message}`;
+        try {await ui.updateScm(key);onUpdated?.();}
+        catch(refreshError) {error.message+='\n源码状态刷新失败：'+refreshError.message;}
+      }
+      if(action==='configure' && error.code==='API_SCOPE_INDEX_REFRESH_REQUIRED')invalidateStatus(key);
+      if(['API_LOGIN_REQUIRED','API_LOGIN_RESTORE_FAILED','API_CAPTCHA_REQUIRED'].includes(error.code) && !['session','status'].includes(action)){
+        sessionRequests.delete(sessionKey);onUpdated?.();
+      }
+      throw error;
+    } finally {
+      if(clock)clock.runtime=runtimeDetails(current.tool, REMOTE_ACTIONS.has(action) ? remoteProcessClient : processClient);
+      if(!timing)clock?.finish();
+      if(action==='logout')onUpdated?.();
+      // A lost response can still leave a new pending receipt.
+      if(action==='upload' || action==='upload-reviewed' || action==='verify-upload'
+          || action==='pull' || action==='scope-apply' || action==='reference-sync' || action==='module-parameters-sync'
+          || action==='module-parameter-load' || (action==='module-upload' && input?.action!=='preview')
+          || (action==='module-parameter' && input?.action==='save'))invalidateStatus(key);
+    }};
     if(action==='session') {
       const pending=sessionRequests.get(sessionKey);if(pending) return pending;
       const request=invoke().finally(()=>{if(sessionRequests.get(sessionKey)===request) sessionRequests.delete(sessionKey);});
@@ -207,33 +287,52 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
           if (error) throw Object.assign(new Error(error.message), { code: error.code });
           return { authenticated };
       }
-      let result;
-      if (action === 'upload-reviewed') {
-          const { checkoutPath } = await ui.ensureWorkspace(key);
-          result = await ui.uploadConfirmed(key, checkoutPath, input, { action });
-      } else {
-          result = await run(key, action, input);
-      }
-      if (action === 'upload-reviewed' || action === 'verify-upload') {
-          void ui.updateScm(key).then(() => onUpdated?.()).catch(error => {
-              getOutput?.()?.appendLine(`API 源码状态刷新失败：${error.message}`);
-          });
-      }
-      return result;
+      if (action !== 'upload-reviewed' && action !== 'verify-upload') return run(key,action,input);
+      const output=getOutput?.();
+      const timing=output && new ApiTiming(action,output);
+      try {
+          let result;
+          if (action === 'upload-reviewed') {
+              const { checkoutPath } = await ui.ensureWorkspace(key);
+              result = await ui.uploadConfirmed(key, checkoutPath, input, { action, timing });
+          } else {
+              result = await run(key, action, input, timing);
+          }
+          timing?.mark('SCM');
+          try {await ui.updateScm(key);onUpdated?.();}
+          catch(error) {
+              output?.appendLine(`API 源码状态刷新失败 · ${logCode(error.code) || 'COMMAND_FAILED'}`);
+              if(timing)timing.outcome='SCM刷新失败';
+          }
+          return result;
+      } catch(error) {
+          if(timing)timing.outcome=logCode(error.code) || 'COMMAND_FAILED';
+          throw error;
+      } finally {timing?.finish();}
   };
   const { McpSessionHost } = require('./mcp-session-host');
-  let mcpSessionHost = new McpSessionHost({ run: runSessionAction });
+  const sessionMetadata = resolveSessionMetadata({ vscode, context, loadedVersion, loadedBuildId, buildId });
+  const createSessionHost = () => new McpSessionHost({ run: runSessionAction, ...sessionMetadata });
+  let mcpSessionHost = createSessionHost();
   const editorState = new ApiEditorState({vscode,run:(key,_action,input)=>stateClient.run(key,'api',['editor-state','--stdin'],input),onError:error=>vscode.window.showErrorMessage(`编辑状态登记失败：${error.message}`)});
   async function readProjectSummary(key,current) {
     current ||= await resolveRequestContext();
+    const epoch=statusEpochs.get(key)||0;
     let value;
     try {
       value=await boundClient(current,stateProcessClient,'谷神 API 编辑状态').run(key,'api',['status','--stdin'],{summaryOnly:true,changesOnly:true});
     } finally {
       await assertRequestContext(current);
     }
+    // Ignore a pre-mutation metadata snapshot even if it arrives after SCM.
+    if((statusEpochs.get(key)||0)!==epoch)return readProjectSummary(key,current);
     const cached=lastStatus.get(key),scanned=cached?.identity===current.identity ? cached.result : undefined;
-    const summary=scanned?.checkoutPath===value.checkoutPath && require('node:util').isDeepStrictEqual(scanned.settings,value.settings)
+    const summary=scanned && scanned.checkoutPath===value.checkoutPath
+      && scanned.summary?.sourceCount===value.summary?.sourceCount
+      && scanned.index?.indexGeneration===value.index?.indexGeneration
+      && scanned.unverifiedUploadCount===value.unverifiedUploadCount
+      && (!value.unverifiedUploadCount || value.unverifiedUploadRevision && scanned.unverifiedUploadRevision===value.unverifiedUploadRevision)
+      && require('node:util').isDeepStrictEqual(scanned?.settings,value.settings)
       ? {...value,summary:scanned.summary,summaryComplete:true,statusKind:'last-scan'} : value;
     const loginId=authentications.get(authenticationIdentity(current))?.loginIdFor(loginScope(current,key,value.settings?.serverUrl));
     return loginId ? {...summary,loginId} : summary;
@@ -272,6 +371,17 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
       }
     }
   }
+  const pageEditorDisposables = [];
+  function disposePageEditorSlot() {
+    while (pageEditorDisposables.length) {
+      try { pageEditorDisposables.pop()?.dispose?.(); } catch {}
+    }
+    pageEditor = undefined;
+    virtualFs = undefined;
+    virtualRegistration = undefined;
+    inheritanceDecorations = undefined;
+  }
+  context.subscriptions.push({ dispose: disposePageEditorSlot });
   function getPageEditor() {
     if (pageEditor) return pageEditor;
     virtualFs=new ApiPageVirtualFs({vscode,run,editorState,onWillSave:uri=>pageEditor.beforeCodeSave(uri),
@@ -279,7 +389,7 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
       onSaved:async uri=>{try {const id=require('../source/virtual-fs').decodeIdentity(uri);await ui.updateScm(id.workspaceKey);onUpdated?.();} catch(error) {await vscode.window.showErrorMessage(`SCM 刷新失败：${error.message}`);}}});
     inheritanceDecorations=new InheritanceDecorations(vscode,virtualFs);
     virtualRegistration=vscode.workspace.registerFileSystemProvider(SCHEME,virtualFs,{isCaseSensitive:true});
-    context.subscriptions.push(virtualRegistration,virtualFs,inheritanceDecorations);
+    pageEditorDisposables.push(virtualRegistration,virtualFs,inheritanceDecorations);
     pageEditor=new PageEditorController({vscode,context,getTool,virtualFs,openReadonly:(identity,snapshot)=>ui.openReadonly(identity.workspaceKey,identity.sourcePath,snapshot.sourceText),
       preparePage: (identity) => ui.preparePageForEditing(identity.workspaceKey, identity.sourcePath),
       openOnline:identity=>handlers.openApiDesigner(identity.workspaceKey,identity.sourcePath),
@@ -289,7 +399,7 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
       editorToken:key=>editorState.flush(key),
       assertCanSave:identity=>editorState.assertNoConflictingDrafts(identity.workspaceKey,identity.sourcePath,['page']),
       onSaved:async(key)=>{await ui.updateScm(key);onUpdated?.();}});
-    context.subscriptions.push(pageEditor);return pageEditor;
+    pageEditorDisposables.push(pageEditor);return pageEditor;
   }
   function getModuleEditor() {
     getPageEditor();
@@ -329,31 +439,31 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
       await vscode.window.showInformationMessage('已退出当前项目登录，并清除 Nexus 本地保存的账号密码');
     },
     selectApiSystems: async key => {
-      const result = await run(key,'systems');
-      const current = await readProjectSummary(key);
-      const scope=current.pendingScope || current.settings;
-      const items = [{label:'全部子系统',description:'明确选择后才拉取全部',systemId:'*',picked:scope.allSystems},
-        ...result.systems.map(s=>({label:s.systemName || s.systemId,description:s.systemId,systemId:s.systemId,picked:scope.systemIds.includes(s.systemId)}))];
-      const selected = await vscode.window.showQuickPick(items,{title:'选择需要拉取的子系统',canPickMany:true});
-      if (!selected) return;
-      if(!selected.length)throw new Error('请至少选择一个子系统');
-      const all = selected.some(x=>x.systemId==='*');
-      if (all && selected.length!==1) throw new Error('全部子系统不能与指定子系统同时选择');
-      const selectedIds = all ? result.systems.map(x=>x.systemId) : selected.map(x=>x.systemId);
-      const related = new Set(result.systems.filter(x=>selectedIds.includes(x.systemId)).map(x=>x.dataSourceId).filter(Boolean));
-      if(!related.size)throw new Error('所选子系统缺少数据源关联，请先核对平台配置');
-      const settings={allSystems:all,systemIds:all ? []:selectedIds,dataSourceIds:[]};
-      const saved=await run(key,'scope-save',settings);
-      onUpdated?.();
-      await vscode.window.showInformationMessage('同步范围已保存。点击“更新源码”后开始拉取并更新索引。');
-      return saved;
+      const {scopeGeneration,selectionVersion}=ui;
+      const context=await resolveRequestContext();
+      async function checkWindow() {
+        await assertRequestContext(context);
+        if (ui.scopeGeneration!==scopeGeneration || ui.selectionVersion!==selectionVersion) {
+          throw new Error('当前窗口项目已变化，请重新打开同步范围');
+        }
+      }
+      return require('./scope-selection').selectScope({
+        vscode,key,onUpdated,
+        run:async (...args)=>{await checkWindow();return run(...args);},
+        update:async revision=>{
+          await checkWindow();
+          const output=getOutput?.();
+          const timing=output && new ApiTiming('pullApiSource',output);
+          try {return await handlers.pullApiSource(key,undefined,undefined,timing,revision);}
+          catch(error) {if(timing)timing.outcome=logCode(error.code)||'COMMAND_FAILED';throw error;}
+          finally {timing?.finish();}
+        },
+      });
     },
-    pullApiSource: async key => {
+    pullApiSource: async (key,_path,_value,timing,expectedRevision) => {
       if(sourceUpdateInProgress())return vscode.window.showInformationMessage('正在更新 API 源码和索引。');
-      const statusElapsed = operationTimer();
+      timing?.mark('状态检查');
       const state=await ui.status(key);
-      const output = getOutput?.();
-      output?.appendLine(`谷神 API · pull · ${key} · 拉取前状态检查 · 耗时 ${statusElapsed()}`);
       const scopePending=!!state.pendingScope;
       let pulled,refreshError,scopeError;
       try {
@@ -361,7 +471,7 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
         pulled=await withDeferredIndexEvents(key,async()=>{
           await editorState.flush(key);
           return withOperationProgress(vscode, {
-            title:scopePending?'更新所选范围的源码和索引':'通过 API 拉取当前范围源码'},()=>run(key,'pull'));
+            title:scopePending?'更新所选范围的源码和索引':'通过 API 拉取当前范围源码'},()=>run(key,'pull',expectedRevision?{expectedRevision}:undefined,timing));
         });
       } catch(error) {
         if(!scopePending)throw error;
@@ -369,10 +479,12 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
       }
       const scopeResult=pulled?.kind==='scope-apply';
       if(scopeError || scopeResult)ui.invalidate(key);
-      ui.setIndexResult(key,pulled?.index);
-      const scmElapsed = operationTimer();
-      try {await ui.updateScm(key);} catch(error) {refreshError=error;}
-      finally {output?.appendLine(`谷神 API · pull · ${key} · 源代码管理刷新 · 耗时 ${scmElapsed()}`);}
+      const index=pulled?.failedStage==='INDEXING' && !pulled.index
+        ? {complete:false,code:pulled.error?.code || 'API_INDEX_UPDATE_FAILED'} : pulled?.index;
+      ui.setIndexResult(key,index,{reconciled:true});
+      timing?.mark('SCM');
+      try {await ui.updateScm(key);} catch(error) {refreshError=error;if(timing)timing.outcome='SCM刷新失败';}
+      timing?.mark('呈现');
       onUpdated?.();
       if(scopeError) {
         if(scopeError.code==='API_SCOPE_LOCAL_CHANGES') {
@@ -411,10 +523,10 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
     unstageApiSource: async (key,p) => ui.applyScmChangeAction(key,'unstage',p),
     unstageApiScmChanges: async key => ui.applyScmChangeAction(key,'unstage'),
     revertApiScmChanges: async key => ui.applyScmChangeAction(key,'revert'),
-    uploadStagedApiSources: async key => ui.uploadScm(key),
-    uploadUnstagedApiSources: async key => ui.uploadScm(key,'unstaged'),
+    uploadStagedApiSources: async (key,_path,value,timing) => ui.uploadScm(key,value?.stagedOnly?'staged':'auto',timing),
+    uploadUnstagedApiSources: async (key,_path,_value,timing) => ui.uploadScm(key,'unstaged',timing),
     showApiOriginalPath: async (key,p) => ui.showOriginalPath(key,p),
-    refreshApiObject: async (key,p,value) => ui.refreshScope(typeof value==='string' ? {workspaceKey:key,path:p} : value),
+    refreshApiObject: async (key,p,value,timing) => ui.refreshScope(typeof value==='string' ? {workspaceKey:key,path:p} : value,{timing}),
     showApiIndexDiagnostics: async key => ui.showIndexDiagnostics(key),
     openApiSource: async (key,p,value) => ui.open(key,p,false,{lineNumber:value?.lineNumber}),
     openApiChangeInNexus: async (key,p) => ui.revealSource(key,p,{edit:true}),
@@ -422,7 +534,7 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
     openApiOriginalSource: async (key,p) => ui.openOriginalSources(key,p),
     showApiDiff: async (key,p) => ui.diff(key,p),
     revertApiSource: async (key,p) => ui.applyScmChangeAction(key,'revert',p),
-    uploadApiSource: async (key,p) => ui.upload(key,Array.isArray(p) ? p : p ? [p] : undefined),
+    uploadApiSource: async (key,p,value,timing) => ui.upload(key,Array.isArray(p) ? p : p ? [p] : undefined,{timing,scmMode:(value?.resourceUri || value)?.scheme==='guthon-api-change'?'selected':undefined}),
     openApiDesigner: async (key,p) => openDesigner({vscode,run,ui,key,sourcePath:p,onUpdated,editorState,panels:designerPanels,
       ensureWorkspace:async key=>{
         const known=ui.workspaces.get(key)?.checkoutPath;
@@ -478,15 +590,25 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
         const result=await run(key,'configure',{includeProjectFiles:choice.value});ui.invalidate(key);ui.setIndexResult(key,result.index || {});await ui.updateScm(key);onUpdated?.();
       });
     },
-    verifyApiUpload: async key => ui.verifyUpload(key),
+    verifyApiUpload: async (key,_path,_value,timing) => ui.verifyUpload(key,undefined,timing),
     searchApiSource: async key => vscode.commands.executeCommand('gushenCompletion.searchWorkspace',key),
     editApiPage: async (key,p,value) => handlers.openApiPageEditor(key,p,value),
   });
   if(vscode.window.registerCustomEditorProvider)require('./page-custom-editor').registerPageEditor({vscode,context,ui,getController:getPageEditor});
   const pathCommands=new Set(['editModuleParameter','previewModuleParameter','openApiSource','openApiChangeInNexus','previewApiSource','openApiOriginalSource','showApiDiff','showApiOriginalPath','stageApiScmChanges','unstageApiSource','revertApiSource','uploadApiSource','openApiDesigner','openApiFragment','openApiFieldCollection','openApiPageEditor','editApiPage','refreshApiObject','resolveApiConflict','syncApiDatabase','createApiFunction']);
   const batchCommands=new Set(['openApiOriginalSource','stageApiScmChanges','unstageApiSource','revertApiSource','uploadApiSource','uploadModuleParameters']);
+  const measuredCommands = new Set(['pullApiSource','refreshApiObject','uploadStagedApiSources','uploadUnstagedApiSources','uploadApiSource','verifyApiUpload']);
   const execute = name => async (value,sourcePath,...remaining)=>{
+    const output=measuredCommands.has(name) && getOutput?.();
+    const timing=output ? new ApiTiming(name,output) : undefined;
     try {
+      if(name==='resolveApiConflict') {
+        const uri=value || vscode.window.activeTextEditor?.document.uri || vscode.window.tabGroups?.activeTabGroup.activeTab?.input?.modified;
+        if(uri?.scheme===require('./merge-editor').MERGE_SCHEME) {
+          if(!ui.mergeEditor)throw new Error('原合并审阅已关闭，请从当前项目重新打开');
+          return await ui.mergeEditor.choose(ui.mergeEditor.session(uri));
+        }
+      }
       if(name==='openApiOriginalSource' && value?.kind?.startsWith('legacy-'))return await openLegacyOriginalSource(value);
       if (!value && selectWorkspace) value=(await selectWorkspace(''))?.workspaceKey;
       if (!value) throw new Error('请从具体 API 项目执行操作');
@@ -505,8 +627,11 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
             : [...new Set([objectPath,...entries.map(item=>item.path)])];
         }
       }
-      ui.track(key);return await handlers[name](key,selected,value);
-    } catch(error) {return vscode.window.showErrorMessage(`${value?.kind?.startsWith('legacy-')?'谷神源码':'谷神 API'}：${error.message}`);}
+      ui.track(key);return await handlers[name](key,selected,value,timing);
+    } catch(error) {
+      if(timing)timing.outcome=logCode(error.code) || 'COMMAND_FAILED';
+      return vscode.window.showErrorMessage(`${value?.kind?.startsWith('legacy-')?'谷神源码':'谷神 API'}：${error.message}`);
+    } finally {timing?.finish();}
   };
   const official = action => async()=>{try {return await action({vscode,context});} catch(error) {return vscode.window.showErrorMessage(`官方能力更新：${error.message}`);}};
   const registrations = [
@@ -600,6 +725,6 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
     if(generation!==workspaceSyncGeneration)return;
     return Promise.all(visible.map(w=>ui.updateScm(typeof w==='string'?w:w.workspaceKey)));
   }
-  return {run,readProjectSummary,sourceUpdateInProgress,restartToolHosts,sourceTree:ui,editorState,inheritedRange:document=>virtualFs?.records.get(document.uri.toString())?.inherited,sourceUri:async(key,p)=>{const state=await ui.ensureWorkspace(key),source=await run(key,'read',{path:p});if(['METADATA_ONLY','IDENTITY_MISMATCH','SQL_ABSENT'].includes(source.contentState)) return ui.readonlyUri(key,p,source.content);if(source.metadata?.sourceType==='module-parameter'){getPageEditor();return uriFor(vscode,{workspaceKey:key,sourcePath:p,sourceType:'module-parameter',jsonPointer:'/data',fragmentType:'json'});}if(source.metadata?.sourceType==='view' || isInlineInherited(key,p,source)){getPageEditor();const uri=uriFor(vscode,{workspaceKey:key,sourcePath:p,sourceType:source.metadata.sourceType,jsonPointer:source.metadata.sourceType==='view'?'/viewSql':'',fragmentType:source.metadata.sourceType==='view'?'sql':source.metadata.sourceType==='system-script'?'js':'gss'});editorState.assertNoDirtyDocumentsExcept(key,p,uri);return uri;}return vscode.Uri.file(filePath(state.checkoutPath,p));},setSelectWorkspace:selector=>{selectWorkspace=selector;},openFragment:async target=>{await ui.ensureWorkspace(target.workspaceKey);getPageEditor();return virtualFs.open(target,{viewColumn:vscode.ViewColumn.Beside});},syncWorkspaces,refreshWorkspace:key=>ui.updateScm(key),retryIndex:key=>sourceWatcher.retry(key),markIndexed:(key,generation)=>sourceWatcher.markIndexed(key,generation),reset:async()=>{workspaceSyncGeneration++;requestLifecycle++;statusRequests.clear();sessionRequests.clear();statusEpochs.clear();lastStatus.clear();authentications.clear();await sourceWatcher.reset();await editorState.reset();await mcpSessionHost.close();mcpSessionHost=new McpSessionHost({run:runSessionAction});pageEditor?.dispose();if(pageEditor) await Promise.all([...pageEditor.pages.values()].map(session=>session.persistence).filter(Boolean));virtualRegistration?.dispose();inheritanceDecorations?.dispose();virtualFs?.dispose();pageEditor=virtualFs=virtualRegistration=inheritanceDecorations=moduleEditor=undefined;ui.clear();},dispose:async()=>{await mcpSessionHost.close();pageEditor?.dispose();await sourceWatcher.close();ui.dispose();try {await closeEditorState();} finally {statusProcessClient.dispose();try {await remoteProcessClient.stop();} finally {remoteProcessClient.dispose();}}}};
+  return {run,readProjectSummary,sourceUpdateInProgress,hasDifferentBackend,restartToolHosts,sourceTree:ui,editorState,inheritedRange:document=>virtualFs?.records.get(document.uri.toString())?.inherited,sourceUri:async(key,p)=>{const state=await ui.ensureWorkspace(key),source=await run(key,'read',{path:p});if(['METADATA_ONLY','IDENTITY_MISMATCH','SQL_ABSENT'].includes(source.contentState)) return ui.readonlyUri(key,p,source.content);if(source.metadata?.sourceType==='module-parameter'){getPageEditor();return uriFor(vscode,{workspaceKey:key,sourcePath:p,sourceType:'module-parameter',jsonPointer:'/data',fragmentType:'json'});}if(source.metadata?.sourceType==='view' || isInlineInherited(key,p,source)){getPageEditor();const uri=uriFor(vscode,{workspaceKey:key,sourcePath:p,sourceType:source.metadata.sourceType,jsonPointer:source.metadata.sourceType==='view'?'/viewSql':'',fragmentType:source.metadata.sourceType==='view'?'sql':source.metadata.sourceType==='system-script'?'js':'gss'});editorState.assertNoDirtyDocumentsExcept(key,p,uri);return uri;}return vscode.Uri.file(filePath(state.checkoutPath,p));},setSelectWorkspace:selector=>{selectWorkspace=selector;},openFragment:async target=>{await ui.ensureWorkspace(target.workspaceKey);getPageEditor();return virtualFs.open(target,{viewColumn:vscode.ViewColumn.Beside});},syncWorkspaces,refreshWorkspace:key=>ui.updateScm(key),retryIndex:key=>sourceWatcher.retry(key),markIndexed:(key,generation)=>sourceWatcher.markIndexed(key,generation),reset:async()=>{workspaceSyncGeneration++;requestLifecycle++;statusRequests.clear();sessionRequests.clear();statusEpochs.clear();lastStatus.clear();authentications.clear();await sourceWatcher.reset();await editorState.reset();await mcpSessionHost.close();mcpSessionHost=createSessionHost();const pendingPagePersistence=pageEditor?[...pageEditor.pages.values()].map(session=>session.persistence).filter(Boolean):[];disposePageEditorSlot();if(pendingPagePersistence.length) await Promise.all(pendingPagePersistence);moduleEditor=undefined;ui.clear();},dispose:async()=>{await mcpSessionHost.close();pageEditor?.dispose();await sourceWatcher.close();ui.dispose();try {await closeEditorState();} finally {statusProcessClient.dispose();try {await remoteProcessClient.stop();} finally {remoteProcessClient.dispose();}}}};
 }
 module.exports={activateApi};

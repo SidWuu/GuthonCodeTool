@@ -15,17 +15,17 @@ from urllib.parse import quote
 
 from common import page_editor
 from common.page_merge import merge_page_models
-from common.persistence import atomic_text
+from common.persistence import atomic_bytes, atomic_text
+from common.write_receipts import recovery_action
 from .client import ApiError
+from .content import BATCH_EXPORT, ORIGIN, has_editable_baseline
 from .download import BASE, SourceFile, page_source_path, required
 from . import native_page
-from .progress import emit
+from .progress import emit, stage, submitted_bytes
 
 READ = "/develop/dev/pages/getPageModuleXml.htm"
 INFO = "/develop/dev/pages/getPageBaseInfo.htm"
 SAVE = "/develop/dev/models/savePageModuleXml.htm"
-ORIGIN = "native-editor"
-BATCH_EXPORT = "batch-export"
 
 
 @dataclass(frozen=True)
@@ -40,10 +40,6 @@ def structured(metadata, path=""):
 
 def service_component(metadata):
     return metadata.get("sourceType", "page") == "page" and str(metadata.get("pageType")) == "0"
-
-
-def has_editable_baseline(metadata):
-    return metadata.get("pageSource") == ORIGIN and metadata.get("nativeState") not in {"ABSENT", "METADATA_ONLY"}
 
 
 def model(text):
@@ -125,7 +121,7 @@ def read(client, metadata, *, check_info=False, require_checkout_owner=True):
     identity = f"子系统 {metadata['systemId']} / PAGE {metadata['pageId']}"
 
     def invalid(reason):
-        emit(f"原生 PAGE 校验失败 · {json.dumps(identity, ensure_ascii=False)} · {reason}")
+        emit(f"原生 PAGE 校验失败 · {reason}")
         return ApiError("API_PAGE_NATIVE_INVALID", f"{identity} 的原生应答{reason}")
 
     if not isinstance(response, dict):
@@ -136,10 +132,10 @@ def read(client, metadata, *, check_info=False, require_checkout_owner=True):
         raise invalid(f"缺少 {', '.join(missing)}")
     value = response["bean"]
     version = response.get("version")
-    if service and version == "":
-        version = None
     metadata_only = isinstance(value, dict) and bool(value) and set(value) <= {"pageId", "pageType", "isProduct", "pageAliasId"}
-    if not (isinstance(version, str) and version) and not (version is None and (metadata_only or service)):
+    if version == "" and (service or value is None or metadata_only):
+        version = None
+    if not (isinstance(version, str) and version) and not (version is None and (metadata_only or value is None or service)):
         raise invalid("没有可核验版本")
     if (service or value is not None) and (not isinstance(value, dict) or value.get("pageId") != metadata["pageId"]):
         raise ApiError("API_IDENTITY_MISMATCH", "原生 PAGE 编码与请求身份不一致")
@@ -176,11 +172,15 @@ def baseline(store, path):
         return None
 
 
-def as_file(snapshot, source, *, template=None):
+def as_file(snapshot, source, *, template=None, allow_initial_save=False):
     if service_component(source.metadata):
+        from .store import digest
+        meta = {**source.metadata, "versionMac": snapshot.version}
+        if isinstance(snapshot.model.get("superScript"), str):
+            meta["superScriptHash"] = digest(snapshot.model["superScript"])
         return SourceFile(
             source.path, snapshot.model["compScript"], "page",
-            {**source.metadata, "versionMac": snapshot.version}, source.readonly,
+            meta, source.readonly,
         )
     metadata = {**source.metadata, "pageSource": ORIGIN, "nativeVersion": snapshot.version,
                 "nativeModelHash": fingerprint(snapshot.model), "versionMac": snapshot.version}
@@ -205,7 +205,7 @@ def as_file(snapshot, source, *, template=None):
             except (ValueError, TypeError) as error:
                 raise ApiError("API_PAGE_NATIVE_INVALID", "原生 PAGE 无法无损表示为本地 XML") from error
         metadata["nativeState"] = "METADATA_ONLY" if snapshot.version is None else "PRESENT"
-    return SourceFile(source.path, text, "page", metadata, source.readonly or snapshot.version is None)
+    return SourceFile(source.path, text, "page", metadata, source.readonly or (snapshot.version is None and not allow_initial_save))
 
 
 def cached_snapshot(source, cached):
@@ -256,7 +256,7 @@ def from_bulk(client, source, store):
             except ApiError as error:
                 if error.code in {"API_LOGIN_REQUIRED", "API_IDENTITY_MISMATCH"}:
                     raise
-                emit(f"批量更新未取得编辑中的 PAGE 原生源码 · {json.dumps(source.path, ensure_ascii=False)} · {error.code}")
+                emit(f"批量更新未取得编辑中的 PAGE 原生源码 · {error.code}")
     return SourceFile(source.path, source.content, source.kind,
                       {**source.metadata, "pageSource": BATCH_EXPORT}, readonly=True)
 
@@ -271,17 +271,50 @@ def resolve(client, source, *, store=None):
     return as_file(snapshot, source, template=cached["baseContent"] if cached else None)
 
 
-def check_before_upload(client, current, original):
+def _is_empty_remote_page_baseline(metadata, snapshot):
+    local_unversioned = (
+        metadata.get("versionMac") in (None, "")
+        and metadata.get("nativeVersion") in (None, "")
+        and metadata.get("nativeState") in {None, "ABSENT", "METADATA_ONLY"}
+    )
+    remote_empty = snapshot.model is None or (
+        isinstance(snapshot.model, dict)
+        and set(snapshot.model) <= {"pageId", "pageType", "isProduct", "pageAliasId"}
+    )
+    return snapshot.version is None and local_unversioned and remote_empty
+
+
+def check_before_upload(client, current, original, *, initial_save=False, store=None):
+    from .store import digest
+
     meta = current["metadata"]
     if service_component(meta):
         snapshot = read(client, meta, check_info=True)
+        local_version = meta.get("versionMac")
         if snapshot.version is None and (
-            meta.get("versionMac") not in (None, "") or original != snapshot.model["compScript"]
+            local_version not in (None, "") or original != snapshot.model["compScript"]
         ):
             raise ApiError("API_SOURCE_STALE", "服务组件的空版本与本地同步基线不一致，请更新该组件并审阅差异")
+        if (
+            snapshot.version is not None
+            and local_version not in (None, "")
+            and str(local_version) != str(snapshot.version)
+        ):
+            raise ApiError("API_SOURCE_STALE", "服务组件的平台版本与本地同步基线不一致，请更新该组件并审阅差异")
+        local_super_hash = meta.get("superScriptHash")
+        if local_super_hash is None and store is not None:
+            related = store.related("page-inherit", meta, ("systemId", "pageId"))
+            if related:
+                local_super_hash = digest(store.read(related[0]["path"])["content"])
+        if local_super_hash is not None:
+            remote_super = snapshot.model.get("superScript")
+            if isinstance(remote_super, str):
+                if digest(remote_super) != local_super_hash:
+                    raise ApiError("API_INHERITANCE_STALE", "服务组件的继承父脚本 superScript 已变化，请先同步更新后再上传")
+            elif "superScript" in snapshot.model and remote_super is None:
+                raise ApiError("API_INHERITANCE_STALE", "服务组件的继承父脚本 superScript 已变化，请先同步更新后再上传")
         return snapshot
     if meta.get("nativeState") == "ABSENT":
-        from .store import digest
         bound = {**meta, "remoteHash": digest(original)}
         if not native_page.is_metadata_only(original, bound, current["path"]):
             raise ApiError("API_PAGE_NATIVE_BASE_REQUIRED", "原生空模型基线已变化，请重新刷新并核对")
@@ -289,6 +322,8 @@ def check_before_upload(client, current, original):
     else:before = model(original)
     snapshot = read(client, meta, check_info=True)
     if snapshot.version is None:
+        if initial_save and _is_empty_remote_page_baseline(meta, snapshot):
+            return snapshot
         raise ApiError("API_PAGE_NATIVE_VERSION_REQUIRED", "平台仅有 PAGE 元数据，尚无原生源码版本；请先在平台初始化源码并同步")
     if meta.get("pageSource") == ORIGIN:
         if fingerprint(before) != meta.get("nativeModelHash"):
@@ -408,10 +443,11 @@ def merge_checkout(base, local, remote, path, metadata):
         return local if remote == base else None
 
 
-def save(client, snapshot, metadata, candidate):
+def save(client, snapshot, metadata, candidate, *, allow_initial_save=False):
     service = service_component(metadata)
     if snapshot.version is None and not service:
-        raise ApiError("API_PAGE_NATIVE_VERSION_REQUIRED", "原生保存必须绑定当前源码版本")
+        if not (allow_initial_save and _is_empty_remote_page_baseline(metadata, snapshot)):
+            raise ApiError("API_PAGE_NATIVE_VERSION_REQUIRED", "原生保存必须绑定当前源码版本")
     if candidate.get("pageId") != metadata["pageId"]:
         raise ApiError("API_IDENTITY_MISMATCH", "原生保存候选页面编码不一致")
     text = json.dumps(candidate, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -450,29 +486,35 @@ def _verified_upload_file(client, source, result, candidate):
     return accepted, proof
 
 
-def recover_upload_file(store, client, source, result, operation):
-    """Use the frozen submission and a fresh readback without sending a save."""
+def submission_snapshot(store, operation, result):
     from .store import digest
+    from .upload_history import submitted_text
 
+    submitted = submitted_text(store, operation, result)
     folder = store.directory / "operations" / operation["operationId"]
-    path_hash = digest(source.path)
+    path_hash = digest(result["path"])
     try:
-        submitted = (folder / ("submitted-" + path_hash + ".txt")).read_bytes().decode("utf-8")
-        candidate = json.loads((folder / ("submitted-native-" + path_hash + ".json")).read_text(encoding="utf-8"))
+        candidate = json.loads((folder / ("submitted-native-" + path_hash + ".json")).read_bytes())
+        if not isinstance(candidate, dict) or fingerprint(candidate) != result.get("submittedModelHash"):
+            raise ApiError("API_OPERATION_INVALID", "原生 PAGE 提交记录与哈希不一致")
     except (OSError, ValueError) as error:
         raise ApiError("API_OPERATION_INVALID", "无法读取原生 PAGE 提交记录") from error
-    if digest(submitted) != result["submittedHash"] or fingerprint(candidate) != result["submittedModelHash"]:
-        raise ApiError("API_OPERATION_INVALID", "原生 PAGE 提交记录与哈希不一致")
+    return submitted, candidate
+
+
+def recover_upload_file(store, client, source, result, operation):
+    """Use the frozen submission and a fresh readback without sending a save."""
+    submitted, candidate = submission_snapshot(store, operation, result)
     accepted, proof = _verified_upload_file(
         client, SourceFile(source.path, submitted, "page", source.metadata), result, candidate,
     )
     return accepted, submitted, proof
 
 
-def finish_upload(store, client, current, result, operation, snapshot=None, *, expected_source_hash=None):
+def finish_upload(store, client, current, result, operation, snapshot=None, *, allow_initial_save=False, mutation=None):
     """Send at most one native JSON save, then independently read the editor model."""
     from .content import validate_candidate
-    from .editor_state import assert_writable
+    from . import upload_review
     from .store import digest
     path = current["path"]
     if snapshot is not None:
@@ -489,36 +531,43 @@ def finish_upload(store, client, current, result, operation, snapshot=None, *, e
         if remote_path != path:
             raise ApiError("API_REMOTE_PATH_CHANGED", "PAGE 目录路径已变化，未发布或上传，请核对对象迁移")
         # Only directory identity is used above. Its XML is never a save candidate.
-        source = SourceFile(path, store.baseline(path), "page", metadata)
-        remote = as_file(snapshot, source, template=source.content)
-        publication = store.publish([remote])
-        if publication["conflicts"]:raise ApiError("API_MERGE_CONFLICT", "原生 PAGE 与本地修改冲突，未上传")
-        current = store.read(path)
-        validate_candidate(path, current["metadata"], store.baseline(path), current["content"])
-        candidate = {**snapshot.model, "compScript": current["content"]} if service else model(current["content"])
-        already_remote = current["content"] == remote.content if service else saved_model_matches(candidate, snapshot.model)
-        if already_remote:
-            accepted = as_file(snapshot, remote, template=current["content"])
-            store.publish([accepted], uploaded_content={path: current["content"]})
-            result["stage"] = "ALREADY_REMOTE"
-            return
-        if expected_source_hash is not None and current["sourceHash"] != expected_source_hash:
-            raise ApiError("API_SOURCE_STALE", "合并后的 PAGE 源码已变化，请重新审阅合并结果")
+        initial_structured = not service and allow_initial_save and _is_empty_remote_page_baseline(metadata, snapshot)
+        if not initial_structured:
+            source = SourceFile(path, current["baseContent"], "page", metadata)
+            remote = as_file(snapshot, source, template=source.content)
+            candidate = {**snapshot.model, "compScript": current["content"]} if service else model(current["content"])
+            already_remote = current["content"] == remote.content if service else saved_model_matches(candidate, snapshot.model)
+            if already_remote:
+                accepted = as_file(snapshot, remote, template=current["content"])
+                stage("本地源码更新")
+                store.publish([accepted], uploaded_content={path: current["content"]})
+                result["stage"] = "ALREADY_REMOTE"
+                return
+            upload_review.check_remote(store, current, remote, operation["operationId"])
+        else:
+            candidate = model(current["content"])
+        validate_candidate(path, metadata, current["baseContent"], current["content"])
         result.update(stage="REMOTE_REQUEST_PREPARED", pageProtocol="native-json", beforeHash=current["baseHash"],
                       submittedHash=current["sourceHash"], submittedModelHash=fingerprint(candidate), nativeBeforeVersion=snapshot.version)
         folder = store.directory / "operations" / operation["operationId"]
-        atomic_text(folder / ("submitted-" + digest(path) + ".txt"), current["content"])
+        payload = current["content"].encode()
+        atomic_bytes(folder / ("submitted-" + digest(path) + ".txt"), payload)
+        byte_count = len(payload)
+        del payload
         atomic_text(folder / ("submitted-native-" + digest(path) + ".json"), json.dumps(candidate, ensure_ascii=False))
         store._receipt(operation)
-        assert_writable(store.workspace, [path])
-        if service and snapshot.version is None and read(client, metadata, check_info=True) != snapshot:
-            raise ApiError("API_SOURCE_STALE", "服务组件的原生版本或正文已变化，请更新并重新审阅")
-        if store.read(path)["sourceHash"] != current["sourceHash"]:
-            raise ApiError("API_SOURCE_STALE", "原生 PAGE 上传前本地内容已变化")
+        if snapshot.version is None and (service or initial_structured) and read(client, metadata, check_info=True) != snapshot:
+            raise ApiError("API_SOURCE_STALE", "PAGE 的原生版本或正文已变化，请更新并重新审阅")
+        upload_review.before_send(store, current, operation, result)
         result["stage"] = "REMOTE_REQUEST_STARTED"
         store._receipt(operation)
+        mutation["state"] = "WRITE_STARTED"
+        stage("保存")
+        submitted_bytes(byte_count)
         try:
-            result["nativeAcceptedVersion"] = save(client, snapshot, current["metadata"], candidate)
+            result["nativeAcceptedVersion"] = save(
+                client, snapshot, current["metadata"], candidate, allow_initial_save=initial_structured,
+            )
         except ApiError as error:
             if error.code not in {"API_CONNECTION_FAILED", "API_RESPONSE_INVALID", "API_HTTP_ERROR"}:
                 result["stage"] = "REMOTE_REJECTED"
@@ -528,12 +577,47 @@ def finish_upload(store, client, current, result, operation, snapshot=None, *, e
             result["stage"] = "REMOTE_ACKNOWLEDGED"
             store._receipt(operation)
         submitted = current["content"]
+        stage("回读")
         accepted, proof = _verified_upload_file(client, SourceFile(path, submitted, "page", current["metadata"]), result, candidate)
     else:
         source = SourceFile(path, current["content"], "page", current["metadata"])
         accepted, submitted, proof = recover_upload_file(store, client, source, result, operation)
-    publication = store.publish([accepted], uploaded_content={path: submitted})
-    if publication["conflicts"]:raise ApiError("API_LOCAL_AFTER_UPLOAD_CONFLICT", "原生保存已回读，本地合并存在冲突，保留本地修改")
     result.update(proof)
+    publication = upload_review.publish_verified(store, [accepted], submitted, result)
+    if publication["conflicts"]:
+        result.update(
+            stage="REMOTE_VERIFIED_LOCAL_CONFLICT",
+            platformResult="VERIFIED",
+            readbackStatus="VERIFIED",
+            localWrite="CONFLICT",
+            receiptStatus="CONFLICT",
+            localConflicts=publication["conflicts"],
+            code="API_LOCAL_AFTER_UPLOAD_CONFLICT",
+            message="原生保存已回读，本地合并存在冲突，保留本地修改",
+            recoveryActions=[
+                recovery_action(
+                    "inspect-conflict",
+                    "查看本地与平台回读的冲突差异（远端已保存成功，切勿重复上传）",
+                    "api conflict",
+                    {"workspaceKey": store.workspace["workspaceKey"], "path": path},
+                    safe_to_retry=True,
+                ),
+                recovery_action(
+                    "resolve-conflict",
+                    "解决本地合并冲突并推进基线",
+                    "api resolve-conflict",
+                    {"workspaceKey": store.workspace["workspaceKey"], "path": path},
+                    safe_to_retry=False,
+                ),
+            ],
+        )
+        raise ApiError("API_LOCAL_AFTER_UPLOAD_CONFLICT", "原生保存已回读，本地合并存在冲突，保留本地修改")
+    result.update(
+        platformResult="VERIFIED",
+        readbackStatus="VERIFIED",
+        localWrite="VERIFIED",
+        receiptStatus="VERIFIED",
+        recoveryActions=[],
+    )
     result.pop("code", None)
     result.pop("message", None)

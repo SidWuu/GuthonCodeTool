@@ -52,7 +52,7 @@ test('HTML escapes errors and never emits pairing tokens', () => {
   assert.ok(html.includes('nonce-nonce'));
 });
 
-function fixture(t, { marketplace = true } = {}) {
+function fixture(t, { marketplace = true, manual = false, initialized = true } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'guthon-onboarding-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const write = (relative, value) => { const file = path.join(home, relative); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };
@@ -61,7 +61,7 @@ function fixture(t, { marketplace = true } = {}) {
     delete evidence.report.marketplaceUrl;
     delete evidence.governanceBundleId;
   }
-  write('var/nexus/setup-result.json', { ...evidence.report, bundleId: 'bundle' });
+  if (!manual) write('var/nexus/setup-result.json', { ...evidence.report, bundleId: 'bundle' });
   write('var/.guthon/hook-runtime.json', evidence.hook);
   write('var/nexus/onboarding.json', { schemaVersion: 1, governanceBundleId: evidence.governanceBundleId });
   write('var/nexus/updates/chrome/extension/managed-install.json', { schemaVersion: 1, version: '0.3.1', installId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' });
@@ -80,10 +80,14 @@ function fixture(t, { marketplace = true } = {}) {
     repositoryCheck: async source => { assert(marketplace); assert.equal(source, evidence.report.marketplaceUrl); },
     client: { run: async (_key, command, args) => {
       if (command === 'version') return { version: '0.3.1' };
+      if (command === 'configuration-info') return {ok:true, initialized, workspaceRoot:path.join(home,'var')};
+      if (command === 'governance-status') return {ok:true, workspaceRoot:path.join(home,'var'), installed:marketplace,
+        status:marketplace?'ready':'not-installed', linter:{valid:marketplace},gitHook:{isGitRepo:true,ready:marketplace}};
       assert(marketplace, 'installation without a rule source must not call setup');
       assert.equal(command, 'setup', 'must not query business workspaces or indexes');
       assert.deepEqual(args, ['--team-source', evidence.report.marketplaceUrl]);
-      return { governance: 'ready' };
+      return { governance: 'ready', governanceDetail:{ok:true,workspaceRoot:path.join(home,'var'),installed:true,
+        status:'ready',linter:{valid:true},gitHook:{isGitRepo:true,ready:true}} };
     } },
     getWorkspaces: async () => assert.fail('installation must not enumerate business workspaces'),
     bridge: { isRunning: () => true, request: async () => ({ clients: [{ installId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', version: '0.3.1', protocolVersion: 2 }] }) } });
@@ -117,9 +121,33 @@ test('installation without a team source can open the development directory and 
   await f.wizard.action('workspace');
   assert.deepEqual(f.calls, [['revealFileInOS', { fsPath: path.join(f.home, 'var') }]]);
   await f.wizard.action('continue');
+  assert.equal(f.disposed(), false);
+  await f.wizard.action('finish');
   assert.equal(f.disposed(), true);
   assert.equal(fs.readFileSync(rules, 'utf8'), 'department rules');
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.home, 'var/nexus/onboarding.json'))).completedBundleId, 'bundle');
+});
+
+test('manually installed tools check the real backend and bound root without requiring an installer report', async t=>{
+  for(const initialized of [true,false]) {
+    const f=fixture(t,{marketplace:false,manual:true,initialized});
+    await f.wizard.open();
+    assert.equal((await f.wizard.snapshot()).complete, initialized);
+    assert.equal((await f.wizard.snapshot()).governance,false);
+    await f.wizard.action('refresh');
+    assert.equal(f.disposed(),false);
+    await f.wizard.action('finish');
+    assert.equal(f.disposed(),initialized);
+  }
+});
+
+test('rechecking an already ready installation never records completion', async t=>{
+  const f=fixture(t);
+  await f.wizard.open();
+  assert.match(f.panel.webview.html,/data-action="refresh">重新检查/);
+  await f.wizard.action('continue');
+  assert.equal(f.disposed(),false);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.home,'var/nexus/onboarding.json'))).completedAt, undefined);
 });
 
 test('onboarding synchronizes the team bundle before finishing, with no agent hook', async t => {

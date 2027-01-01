@@ -539,10 +539,24 @@ test('archiving an unattributed version requires the same observation and preser
   await assert.rejects(journal.verify(workspaceKey,operationId,true,later.archiveProof),/归档/);
   const archived = await check(later.archiveProof);
   assert.equal(archived.state,'CLOSED_UNATTRIBUTED');
+  assert.equal(archived.receiptStatus, 'closed_unattributed');
+  assert.equal(archived.localWrite, 'unchanged');
+  assert.equal(archived.dispatchStatus, 'dispatched_unknown');
+  assert.equal(archived.platformResult, 'unknown');
+  assert.equal(archived.readbackStatus, 'unattributed');
+  assert.deepEqual(archived.recoveryActions.map(item => [item.action, item.safeToRetry]), [['sync-and-re-review', false]]);
+  assert.equal(archived.archiveProof, undefined);
+  const {publicationStatus} = require('./database-publication');
+  const visible = publicationStatus(archived);
+  assert.equal(visible.observedVersion, 'v2');
+  assert.equal(visible.matchesCandidate, false);
+  assert.equal(visible.submittedContent, undefined);
   const restarted = createDatabasePublishJournal(directory, transport);
   assert.deepEqual(await restarted.verify(workspaceKey,operationId),archived);
   assert.deepEqual(restarted.list(workspaceKey,true),[]);
   assert.equal(restarted.list(workspaceKey).length,1);
+  assert.deepEqual(publicationStatus(restarted.list(workspaceKey)[0]), visible);
+  assert.deepEqual(publicationStatus(restarted.status(workspaceKey, operationId)), visible);
   actual = {version:'v1',content:'original'};
   assert.equal((await restarted.publish({...request,operationId:'c'.repeat(64)})).reason,'VERSION_RESERVED');
   assert.equal(writes,1);
@@ -583,4 +597,109 @@ test('read failures and same-version anomalies explain the blocker without grant
     assert.equal(result.reason,receipt.version ? 'RECEIPT_VERSION_CHANGED' : 'READBACK_DIFFERS');
     assert.equal(result.state,'PLATFORM_UNKNOWN');
   }
+});
+
+test('archive persists the accepted version separately from the observation and keeps the old version occupied', async t => {
+  const {publicationStatus} = require('./database-publication');
+  const directory = fixture(t);
+  const {workspaceKey,operationId} = request;
+  let actual = {version:'v1', content:'original'}, writes = 0;
+  const transport = {
+    readPlatform:async target => ({...target,canSave:true,...actual}),
+    savePlatform:async () => {writes++; return {operationId,version:'v2'};},
+    refreshMirror:async () => assert.fail('never refresh an unattributed version'),
+  };
+  const journal = createDatabasePublishJournal(directory, transport);
+  const accepted = await journal.publish(request);
+  assert.equal(accepted.platformVersion,'v2');
+  const id = 'b'.repeat(64);
+  const blocked = await journal.publish({...request,operationId:id});
+  assert.equal(blocked.reason,'VERSION_RESERVED');
+  assert.equal(blocked.originalOperationId,operationId);
+  assert.equal(publicationStatus(blocked).originalState,'PLATFORM_UNKNOWN');
+  assert.equal(blocked.recoveryActions[0].action,'check-original-operation');
+  actual = {version:'v3', content:'later'};
+  const pending = await journal.verify(workspaceKey,operationId);
+  assert.equal(pending.reason,'RECEIPT_VERSION_CHANGED');
+  const archived = await journal.verify(workspaceKey,operationId,false,pending.archiveProof);
+  const reopened = createDatabasePublishJournal(directory, transport);
+  for (const item of [archived,reopened.status(workspaceKey,operationId),await reopened.verify(workspaceKey,operationId)]) {
+    const visible = publicationStatus(item);
+    assert.equal(visible.state,'CLOSED_UNATTRIBUTED');
+    assert.equal(visible.platformVersion,'v2');
+    assert.equal(visible.observedVersion,'v3');
+    assert.equal(visible.platformResult,'unknown');
+    assert.equal(visible.dispatchStatus,'dispatched_accepted');
+  }
+  assert.deepEqual(reopened.list(workspaceKey,true),[]);
+  actual = {version:'v1',content:'original'};
+  for (const item of [reopened.status(workspaceKey,id),await reopened.publish({...request,operationId:'c'.repeat(64)})]) {
+    const visible = publicationStatus(item);
+    assert.equal(visible.reason,'VERSION_RESERVED');
+    assert.equal(visible.originalState,'CLOSED_UNATTRIBUTED');
+    assert.equal(visible.dispatchStatus,'not_dispatched');
+    assert.deepEqual(visible.recoveryActions.map(a=>[a.action,a.safeToRetry]),[['sync-and-re-review',false]]);
+  }
+  const cross = publicationStatus(await reopened.publish({...request,workspaceKey:'projects.other',operationId:'d'.repeat(64)}));
+  assert.equal(cross.reason,'VERSION_RESERVED');
+  assert.equal(cross.originalOperationId,undefined);
+  assert.equal(cross.originalState,undefined);
+  assert.equal(writes,1);
+});
+
+test('an absent reservation owner keeps the version blocked without losing the rest of the history', async t => {
+  const {publicationStatus} = require('./database-publication');
+  const directory = fixture(t);
+  const {workspaceKey, operationId} = request;
+  let writes = 0;
+  const transport = {
+    readPlatform:async target => ({...target, canSave:true, version:'v1', content:'original'}),
+    savePlatform:async () => { writes++; return {operationId, version:'v2'}; },
+    refreshMirror:async () => assert.fail('the reserved version must stay blocked'),
+  };
+  const journal = createDatabasePublishJournal(directory, transport);
+  await journal.publish(request);
+  const id = 'b'.repeat(64);
+  await journal.publish({...request, operationId:id});
+  const file = path.join(directory, createHash('sha256').update(workspaceKey + '\n' + operationId).digest('hex') + '.json');
+  const original = fs.readFileSync(file);
+  fs.renameSync(file, file + '.backup');
+  const reopened = createDatabasePublishJournal(directory, transport);
+  const next = await reopened.publish({...request, operationId:'c'.repeat(64)});
+  const items = reopened.list(workspaceKey);
+  assert.equal(items.length, 2);
+  for (const record of [next, reopened.status(workspaceKey, id), ...items]) {
+    const visible = publicationStatus(record);
+    assert.equal(visible.reason, 'VERSION_RESERVED');
+    assert.equal(visible.originalOperationId, operationId);
+    assert.equal(visible.originalState, 'UNAVAILABLE');
+    assert.equal(visible.dispatchStatus, 'not_dispatched');
+    assert.equal(visible.recoveryActions[0].safeToRetry, false);
+    assert.match(visible.recoveryActions[0].label, /缺失.*勿.*上传/);
+  }
+  assert.equal(writes, 1);
+  fs.writeFileSync(file, 'broken');
+  assert.throws(() => reopened.status(workspaceKey, id), SyntaxError);
+  fs.writeFileSync(file, JSON.stringify({...JSON.parse(original), workspaceKey:'projects.other'}));
+  assert.throws(() => reopened.status(workspaceKey, id), /占用不一致/);
+  fs.writeFileSync(file, original);
+  assert.equal(reopened.status(workspaceKey, id).originalState, 'PLATFORM_UNKNOWN');
+  assert.equal(writes, 1);
+});
+
+test('an accepted version stays visible after archival without changing the unknown platform result', async t => {
+  const directory = fixture(t);
+  let version = 'v1';
+  const journal = createDatabasePublishJournal(directory, {
+    readPlatform:async target => ({...target,canSave:true,version,content:'original'}),
+    savePlatform:async () => ({operationId:request.operationId,version:'v2'}),
+    refreshMirror:async () => assert.fail('no baseline for a later platform version'),
+  });
+  assert.equal((await journal.publish(request)).platformVersion,'v2');
+  version = 'v3';
+  const unknown = await journal.verify(request.workspaceKey,request.operationId);
+  assert.equal(unknown.platformVersion,'v2');
+  const archived = await journal.verify(request.workspaceKey,request.operationId,false,unknown.archiveProof);
+  assert.deepEqual([archived.state,archived.platformVersion,archived.observedVersion,archived.platformResult],
+    ['CLOSED_UNATTRIBUTED','v2','v3','unknown']);
 });

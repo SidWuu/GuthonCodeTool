@@ -22,7 +22,7 @@ jobs:
           - name: Windows DATABASE directory links
             tests: test_database_procedure_links.py
           - name: Windows DATABASE checkout files
-            tests: test_database_checkout.py -k checkout_files
+            tests: test_database_checkout.py -k checkout_files -k undo -k inheritance -k revert
           - name: Windows DATABASE native locks
             tests: test_database_checkout.py -k windows_lock
     steps:

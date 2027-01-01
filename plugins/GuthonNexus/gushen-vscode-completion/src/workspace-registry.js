@@ -1,5 +1,24 @@
 const { spawn } = require('node:child_process');
-const { toolArguments } = require('./tool-runtime');
+const fs = require('node:fs');
+const path = require('node:path');
+const { runtimeKey } = require('./tool-process-client');
+const { toolArguments, writeRuntimeDescriptor } = require('./tool-runtime');
+const { workspaceRoot } = require('./workspace-root');
+
+// Discovery is passive. Only an explicit selection can replace another window's entry.
+function refreshDiscoveredRuntime(tool, selected, metadata) {
+  if (!selected || !metadata.toolVersion || runtimeKey(tool) !== runtimeKey(selected)) return;
+  const file = path.join(workspaceRoot(tool.toolHome), 'nexus', 'tool-runtime.json');
+  const command = [tool.toolPath, ...(tool.toolEntry ? [tool.toolEntry] : [])];
+  try {
+    const current = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (current.home !== tool.toolHome || current.mode !== tool.mode
+        || JSON.stringify(current.command) !== JSON.stringify(command)) return;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  writeRuntimeDescriptor(tool, metadata);
+}
 
 function workspaceSnapshot(payload) {
   if(payload?.ok!==true || !Array.isArray(payload.workspaces))throw new Error('缺少 ok=true 或 workspaces 数组');
@@ -47,7 +66,7 @@ class WorkspaceRegistry {
   }
 
   getSnapshot(tool) {
-    const key = JSON.stringify([tool.toolPath, tool.toolEntry || '', tool.toolHome]);
+    const key = runtimeKey(tool);
     if (this.key !== key) {
       this.invalidate();
       this.key = key;
@@ -75,4 +94,4 @@ class WorkspaceRegistry {
   }
 }
 
-module.exports = { readWorkspaces, readWorkspaceRegistry, workspaceSnapshot, WorkspaceRegistry };
+module.exports = { readWorkspaces, readWorkspaceRegistry, workspaceSnapshot, WorkspaceRegistry, refreshDiscoveredRuntime };

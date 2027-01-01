@@ -53,3 +53,61 @@ test('access levels update a single routing service and preserve the other MCP e
   }
   assert.throws(()=>configurationText('{}',CLIENTS[0],tool,true,true),/只读配置不能启用平台工具/);
 });
+
+const {inspectSourceHelper, showSourceHelper} = require('../src/api/mcp-check');
+test('manual source helper check probes a new stdio process and never calls a workspace tool', async t=>{
+  const root=path.resolve(__dirname,'../../../..'), home=fs.mkdtempSync(path.join(os.tmpdir(),'mcp-inventory-'));
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  const tool={mode:'source-development',toolEntry:path.join(root,'scripts/guthon_tool.py'),toolHome:home,
+    toolPath:path.join(root,'.venv',process.platform==='win32'?'Scripts':'bin',process.platform==='win32'?'python.exe':'python')};
+  const vscode={workspace:{isTrusted:true},env:{}};
+  const result=await inspectSourceHelper({vscode,getTool:()=>tool});
+  assert.ok(result.ok, result.message);
+  assert.equal(result.tools,41);
+  assert.match(result.message,/新进程.*41.*外部客户端/);
+  assert.deepEqual(fs.readdirSync(home),[]);
+});
+test('an old 129-tool inventory, a renamed tool and a switched backend cannot report ready',async()=>{
+  const tool={toolPath:'/test/tool',toolHome:'/test/home'};
+  const vscode={workspace:{isTrusted:true},env:{}};
+  for(const [tools,names] of [[129,['api_search_sources']],[41,['source_search','source_read']]]) {
+    const result=await inspectSourceHelper({vscode,getTool:()=>tool,probe:async server=>{
+      assert.deepEqual(server.args.slice(-4),['--stdio','--provider','auto','--enable-platform-tools']);
+      return {version:'0.5.0',tools,names};
+    }});
+    assert.equal(result.ok,false);
+    assert.match(result.message,/不符/);
+  }
+  const wrongVersion=await inspectSourceHelper({vscode,getTool:()=>tool,probe:async()=>({
+    version:'0.4.25',tools:41,names:['source_read','source_search','source_relations'],
+  })});
+  assert.equal(wrongVersion.ok,false);
+  assert.match(wrongVersion.message,/0\.4\.25.*0\.5\.0.*启动路径/);
+  let current=tool;
+  assert.match((await inspectSourceHelper({vscode,getTool:()=>current,probe:async()=>{
+    current={...tool,toolHome:'/other'};return {};
+  }})).message,/已切换/);
+  vscode.workspace.isTrusted=false;
+  const check=await inspectSourceHelper({vscode,getTool:()=>assert.fail('no check in untrusted workspace')});
+  assert.equal(check.ok,false);
+});
+test('source helper reconnect offers native server controls and copies only a chosen permission level', async()=>{
+  const tool={toolPath:'/tool',toolHome:'/fixture'},sent=[],executed=[];
+  let choice='打开 VS Code MCP 服务列表';
+  const vscode={workspace:{isTrusted:true},env:{clipboard:{writeText:value=>sent.push(JSON.parse(value))}},
+    commands:{getCommands:async()=>['workbench.mcp.listServer'],executeCommand:async name=>executed.push(name)},
+    window:{showQuickPick:async items=>items[0],setStatusBarMessage:()=>{},showInformationMessage:async(message,{detail},...buttons)=>{
+      assert.match(detail,/Magpie.*测试/);assert.match(detail,/重启该服务/);
+      assert.ok(buttons.includes(choice));return choice;
+    }}};
+  const run=()=>showSourceHelper({vscode,getTool:()=>tool,probe:async()=>({
+    tools:41,version:'0.5.0',names:['source_read','source_search','source_relations']
+  })});
+  await run();
+  assert.deepEqual(executed,['workbench.mcp.listServer']);
+  assert.deepEqual(sent,[]);
+  choice='复制启动配置';
+  await run();
+  const args=sent[0].mcpServers['guthon-source-helper'].args;
+  assert.ok(args.includes('--read-only'));assert.ok(!args.includes('--enable-platform-tools'));
+});

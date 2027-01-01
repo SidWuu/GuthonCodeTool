@@ -1,4 +1,5 @@
 const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 const { workspaceRoot } = require('./workspace-root');
 
@@ -125,11 +126,11 @@ function toolArguments(tool, command, extraArgs = [], workspaceKey = '') {
   ];
 }
 
-function writeRuntimeDescriptor(tool) {
+function writeRuntimeDescriptor(tool, metadata = {}) {
   const runtimeDir = path.join(workspaceRoot(tool.toolHome), 'nexus');
   const descriptorPath = path.join(runtimeDir, 'tool-runtime.json');
   const command = [tool.toolPath, ...(tool.toolEntry ? [tool.toolEntry] : [])];
-  const content = `${JSON.stringify({
+  const descriptor = {
     mode: tool.mode,
     protocolVersion: 1,
     command,
@@ -142,7 +143,18 @@ function writeRuntimeDescriptor(tool) {
     databaseDescribeCommand: [...command, 'database-describe', '--home', tool.toolHome],
     databaseQueryCommand: [...command, 'database-query-readonly', '--home', tool.toolHome],
     linterCommand: [...command, 'lint', '--home', tool.toolHome],
-  }, null, 2)}\n`;
+  };
+  const toolVersion = metadata.toolVersion ?? tool.toolVersion ?? tool.developmentVersion;
+  if (typeof toolVersion === 'string' && toolVersion.trim()) descriptor.toolVersion = toolVersion.trim();
+  const buildId = metadata.buildId ?? tool.buildId;
+  if (typeof buildId === 'string' && buildId.trim()) descriptor.buildId = buildId.trim();
+  const nexusVersion = metadata.nexusVersion ?? tool.nexusVersion;
+  if (typeof nexusVersion === 'string' && nexusVersion.trim()) descriptor.nexusVersion = nexusVersion.trim();
+  const rawCapabilities = metadata.capabilities ?? tool.capabilities;
+  if (rawCapabilities instanceof Set || Array.isArray(rawCapabilities)) {
+    descriptor.capabilities = [...new Set([...rawCapabilities].filter(item => typeof item === 'string' && item.trim()).map(item => item.trim()))].sort();
+  }
+  const content = `${JSON.stringify(descriptor, null, 2)}\n`;
   // 每条工具命令都会写描述符；内容不变时跳过读写，避免热路径上的同步 IO。
   try {
     if (fs.readFileSync(descriptorPath, 'utf8') === content) return descriptorPath;
@@ -150,7 +162,14 @@ function writeRuntimeDescriptor(tool) {
     // 描述符不存在或不可读时按需重建。
   }
   fs.mkdirSync(runtimeDir, { recursive: true });
-  fs.writeFileSync(descriptorPath, content, 'utf8');
+  // Readers in other windows and Guard must never observe a partial JSON file.
+  const temporary = path.join(runtimeDir, 'tool-runtime.' + randomUUID() + '.tmp');
+  try {
+    fs.writeFileSync(temporary, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    fs.renameSync(temporary, descriptorPath);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
   return descriptorPath;
 }
 

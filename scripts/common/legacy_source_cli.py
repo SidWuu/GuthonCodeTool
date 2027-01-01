@@ -248,6 +248,22 @@ def _run(command, args, config, workspace):
         elif arg.startswith("--workspace=") and arg.split("=", 1)[1] != workspace["workspaceKey"]:
             raise SystemExit("The provider command cannot change the selected workspace")
     if command == "legacy-source":
+        if args in (["workcopy-operation"], ["workcopy-undo-preview"]):
+            from common.database_workcopy_edit import get_workcopy_operation, preview_workcopy_undo
+
+            if mode != "database" or not workspace["capabilities"].get("workcopy.open"):
+                raise ValueError("需要可读取工作副本的 DATABASE 工作区")
+            payload = json.load(sys.stdin)
+            if not isinstance(payload, dict) or payload.get("workspaceKey") != workspace["workspaceKey"]:
+                raise ValueError("DATABASE 操作回执工作区不一致")
+            operation_id = payload.get("operationId")
+            if args == ["workcopy-operation"]:
+                result = get_workcopy_operation(workspace, operation_id)
+            else:
+                result = preview_workcopy_undo(workspace, config, payload.get("sourcePath"), operation_id,
+                                               control_flow_confirmed=payload.get("controlFlowConfirmed") is True)
+            print(json.dumps({"ok": True, **result}, ensure_ascii=False))
+            return 0
         if args == ["page-diff"]:
             from common.database_workcopy_edit import readable_page_diff
 
@@ -307,6 +323,7 @@ def _run(command, args, config, workspace):
         parser.add_argument("--type", default="")
         parser.add_argument("--folders")
         parser.add_argument("--after", type=int, default=0)
+        parser.add_argument("--offset", type=int, default=0)
         parser.add_argument("--limit", type=int, default=100)
         parser.add_argument("--record-id", type=int, default=0)
         parser.add_argument("--source-id", default="")
@@ -338,7 +355,13 @@ def _run(command, args, config, workspace):
                 pointer=parsed.pointer, export_key=parsed.export_key, fragments=parsed.action == "fragments",
                 workcopy_path=parsed.workcopy_path)
         elif parsed.action == "search" and mode == "database":
-            result = legacy_source_read.search(workspace, parsed.keyword, source_type=parsed.type)
+            result = legacy_source_read.search(
+                workspace,
+                parsed.keyword,
+                limit=parsed.limit,
+                offset=parsed.offset,
+                source_type=parsed.type,
+            )
         elif parsed.action == "search":
             raise ValueError("此查询需要 DATABASE 源码工作区")
         else:
