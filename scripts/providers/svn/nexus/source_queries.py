@@ -18,6 +18,59 @@ MAX_BATCH_OBJECTS = 20
 MAX_READ_CHARS = 24_000
 
 
+def read_exact_procedure(workspace, *, data_source_id, procedure, fun_id, max_chars=12_000):
+    """Read one indexed, manifest-authorized function and its local SVN evidence."""
+    from pathlib import Path
+    from common import legacy_source, source_facts
+    from common.inheritance import project
+    from providers.svn.checkout import run_svn_binary, svn_info, svn_path_changes
+
+    require_capability(workspace, "browse")
+    require_capability(workspace, "status")
+    with operation_lock(workspace, "procedure-review", shared=True):
+        health = procedure_sources.source_index_status(workspace)
+        with index_queries._connection(workspace) as conn:
+            generation = page_nodes._require_source_ready(conn)
+            try:
+                row = source_facts.exact_procedure(conn, workspace["scopeId"], "svn", data_source_id, procedure, fun_id)
+            except ValueError as error:
+                raise page_nodes.PageIndexError("INVALID_LOCATOR", str(error),
+                                                next_action="Search authorized sources and use read_source_document") from error
+            # Callers use the alias, with no datasource or working-copy discriminator.
+            aliases = conn.execute(
+                """SELECT 1 FROM gusen_source_record WHERE provider='svn' AND source_table='procedure'
+                   AND source_alias_id=? AND fun_id=? AND status IN ('OK','SVN_DIRTY') LIMIT 2""",
+                (row["source_alias_id"], fun_id),
+            ).fetchall()
+            flags = legacy_source.procedure_call_flags(conn, row) if len(aliases) == 1 else None
+        item = read_source_document(workspace, source_type="procedure", source_namespace=row["source_namespace"],
+                                    source_id=row["source_id"], fun_id=fun_id, working_copy_id=row["working_copy_id"],
+                                    max_chars=max_chars)
+        entry, path, _ = resolve_authorized_path(load_authorized_scope(workspace), item["sourcePath"])
+        if (generation != item["indexGeneration"] or generation != health["indexGeneration"]
+                or row["source_hash"] != item["sourceHash"] or row["source_path"] != item["sourcePath"]
+                or entry.id != row["scope_entry_id"] or row["working_copy_id"] != item["workingCopyId"]
+                or path.resolve() != Path(item["absolutePath"]) or svn_info(path)["revision"] != item["svnBaseRevision"]):
+            raise page_nodes.PageIndexError("SOURCE_STALE", "SVN identity or BASE revision changed; refresh the index")
+        changes = svn_path_changes(entry.root, path)
+        base = run_svn_binary(["cat", "-r", "BASE", "--", str(path)], check=False)
+        if hashlib.sha256(path.read_bytes()).hexdigest() != item["sourceHash"]:
+            raise page_nodes.PageIndexError("SOURCE_STALE", "SVN source changed while checking BASE")
+        matches = hashlib.sha256(base.stdout).hexdigest() == item["sourceHash"] if not base.returncode else None
+        conflict = any(change["treeConflicted"] or "conflicted" in (change["item"], change["properties"])
+                       for change in changes)
+        calls = None
+        if health["buildStatus"] == "READY" and flags is not None and flags["source_hash"] == item["sourceHash"]:
+            calls = {k: bool(flags[k]) for k in ("incoming", "outgoing", "dynamic")}
+        inactive = item["complete"] and project(item["content"], None)["status"] == "INACTIVE"
+        return {**item, "checkoutRuleFiles": source_facts.checkout_rule_files(workspace, path), "procedureReview": {
+            "dataSourceId": data_source_id, "alias": row["source_alias_id"], "funId": fun_id,
+            "indexStatus": health["buildStatus"], "indexedCalls": calls, "matchesBaseline": matches,
+            "conflict": conflict, "workingCopyClean": not changes,
+            "inheritance": "INACTIVE" if inactive else "CHECK_REQUIRED",
+        }}
+
+
 def read_source_document(workspace: dict, *, source_type: str, source_namespace: str,
                          source_id: str, fun_id: str = "", working_copy_id: str = "",
                          json_pointer: str = "", offset: int = 0, max_chars: int = 12_000) -> dict:

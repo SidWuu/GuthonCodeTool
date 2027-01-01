@@ -114,12 +114,16 @@ function resolveDialectFilter(workspaceRoot, workspaceKey = '', explicitDialect 
     if (effectiveKey && map && typeof map === 'object' && typeof map[effectiveKey] === 'string' && map[effectiveKey].trim()) {
       rawVersion = map[effectiveKey].trim();
       source = 'api-versions';
-    } else if (!effectiveKey && typeof versionsEntry.data.default === 'string' && versionsEntry.data.default.trim()) {
+    } else if (!effectiveKey && options?.allowDefault !== false && typeof versionsEntry.data.default === 'string' && versionsEntry.data.default.trim()) {
       rawVersion = versionsEntry.data.default.trim();
       source = 'api-versions';
     }
   }
 
+  if (!rawVersion && effectiveKey && normalizeDialect(options?.configuredVersion)) {
+    rawVersion = options.configuredVersion.trim();
+    source = 'workspace-config';
+  }
   const dialect = normalizeDialect(rawVersion);
   const platformVersion = rawVersion || null;
   const confirmed = Boolean(dialect);

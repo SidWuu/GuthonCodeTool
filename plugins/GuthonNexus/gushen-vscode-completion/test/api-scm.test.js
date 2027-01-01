@@ -145,9 +145,9 @@ test('API SCM stages exact files, confirms the entire queue and retains files wi
   if(action==='status') return {checkoutPath:'/checkout',files};
   if(action==='read') {
    const file=files.find(row=>row.path===input.path);
-   return {sourceHash:file.sourceHash,metadata:{sourceType:file.sourceType}};
+   return {sourceHash:file.sourceHash,reviewHash:file.path,metadata:{sourceType:file.sourceType}};
   }
-  if(action==='upload') {
+  if(action==='upload-reviewed') {
    uploads.push(input);
    files[0].state='CLEAN';
    return {stage:'PARTIAL',remark:input.remark,results:[{path:'a.gss',stage:'REMOTE_READBACK_VERIFIED'},{path:'b.gss',stage:'FAILED'}]};
@@ -155,7 +155,7 @@ test('API SCM stages exact files, confirms the entire queue and retains files wi
   assert.fail(action);
  });
  t.after(()=>f.ui.dispose());
- f.ui.syncWorkspaces([{workspaceKey:key,name:'项目甲'}]);
+ f.ui.syncWorkspaces([{workspaceKey:key,name:'项目甲',sourceUpload:{enabled:true}}]);
  let answer;
  f.ui.vscode.workspace.openTextDocument=async options=>options;
  f.ui.vscode.window={
@@ -166,7 +166,7 @@ test('API SCM stages exact files, confirms the entire queue and retains files wi
  f.ui.reviewUpload=async()=>assert.fail('staged upload already has an exact file selection');
  await f.ui.applyScmChangeAction(key,'stage',['a.gss','b.gss']);
  const {inputBox,acceptInputCommand}=f.controls[0];
- assert.equal(inputBox.placeholder,'上传备注（可选）');
+ assert.equal(inputBox.placeholder,'上传已暂存 2 项 · 其他可上传 1 项 · 备注可选');
  assert.deepEqual(acceptInputCommand,{command:'gushenCompletion.uploadStagedApiSources',title:'上传源码',arguments:[key]});
  inputBox.value='  修订后上传\n已审阅差异  ';
  const {changes,staged}=f.controls[0].groups;
@@ -188,7 +188,8 @@ test('API SCM stages exact files, confirms the entire queue and retains files wi
  assert.equal(uploads.length,0);
  await f.ui.applyScmChangeAction(key,'stage','b.gss');
  await f.ui.uploadScm(key);
- assert.deepEqual(uploads,[{paths:['a.gss','b.gss'],confirm:true,remark:'修订后上传\n已审阅差异',
+ assert.match(uploads[0].operationId,/^[a-f0-9]{32}$/);
+ assert.deepEqual(uploads,[{operationId:uploads[0].operationId,reviewHashes:{'a.gss':'a.gss','b.gss':'b.gss'},paths:['a.gss','b.gss'],confirm:true,remark:'修订后上传\n已审阅差异',
   expectedHashes:{'a.gss':'hash-a.gss','b.gss':'new-b'}}]);
  assert.equal(inputBox.value,'  修订后上传\n已审阅差异  ');
  assert.deepEqual(staged.resourceStates.map(row=>identity(row).path),['b.gss']);
@@ -211,16 +212,16 @@ test('SCM confirms all eligible unstaged files without changing the staged selec
   if(action==='status')return {checkoutPath,files};
   if(action==='read') {
    const file=files.find(item=>item.path===input.path);
-   return {...file,metadata:{sourceType:file.sourceType}};
+   return {...file,reviewHash:file.path,metadata:{sourceType:file.sourceType}};
   }
-  if(action==='upload') {
+  if(action==='upload-reviewed') {
    uploads.push(input);
    return {complete:true,results:input.paths.map(path=>({path,stage:'REMOTE_READBACK_VERIFIED'}))};
   }
   assert.fail(action);
  });
  t.after(()=>f.ui.dispose());
- f.ui.syncWorkspaces([{workspaceKey:key,name:'项目甲'}]);
+ f.ui.syncWorkspaces([{workspaceKey:key,name:'项目甲',sourceUpload:{enabled:true}}]);
  f.ui.vscode.workspace.openTextDocument=async options=>options;
  let answer;
  f.ui.vscode.window={
@@ -237,12 +238,13 @@ test('SCM confirms all eligible unstaged files without changing the staged selec
 
  answer='上传';
  await f.ui.uploadScm(key);
- assert.deepEqual(uploads[0],{paths:['a.gss','b.xml'],confirm:true,expectedHashes:{'a.gss':'a','b.xml':'b'}});
+ assert.deepEqual(uploads[0],{operationId:uploads[0].operationId,reviewHashes:{'a.gss':'a.gss','b.xml':'b.xml'},paths:['a.gss','b.xml'],confirm:true,expectedHashes:{'a.gss':'a','b.xml':'b'}});
  assert.deepEqual(f.controls[0].groups.staged.resourceStates,[]);
 
  await f.ui.applyScmChangeAction(key,'stage','b.xml');
  await f.ui.uploadScm(key,'unstaged');
- assert.deepEqual(uploads[1],{paths:['a.gss'],confirm:true,expectedHashes:{'a.gss':'a'}});
+ assert.notEqual(uploads[0].operationId,uploads[1].operationId);
+ assert.deepEqual(uploads[1],{operationId:uploads[1].operationId,reviewHashes:{'a.gss':'a.gss'},paths:['a.gss'],confirm:true,expectedHashes:{'a.gss':'a'}});
  assert.deepEqual([...f.ui.stagedFiles(key,checkoutPath).keys()],['b.xml']);
 });
 test('SCM keeps confirmation separate from the upload write and releases the write on error',async t=>{
@@ -254,15 +256,15 @@ test('SCM keeps confirmation separate from the upload write and releases the wri
  const writeStarted=new Promise(resolve=>{beginWrite=resolve;});
  const f=fixture(async(_key,action,input)=>{
   if(action==='status')return {checkoutPath,files};
-  if(action==='read')return {sourceHash:input.path,metadata:{sourceType:'procedure'}};
-  if(action==='upload')return new Promise((_,reject)=>{
+  if(action==='read')return {sourceHash:input.path,reviewHash:input.path,metadata:{sourceType:'procedure'}};
+  if(action==='upload-reviewed')return new Promise((_,reject)=>{
    failWrite=reject;
    beginWrite(input);
   });
   assert.fail(action);
  });
  t.after(()=>f.ui.dispose());
- f.ui.syncWorkspaces([key]);
+ f.ui.syncWorkspaces([{workspaceKey:key,sourceUpload:{enabled:true}}]);
  f.ui.vscode.workspace.openTextDocument=async options=>options;
  f.ui.vscode.window={
   showTextDocument:async()=>{},
@@ -355,6 +357,13 @@ test('staging uses one current scan and yields to a newer SCM refresh',async t=>
  assert.equal(scans,4);
  const row=f.controls[0].groups.staged.resourceStates[0];
  assert.match(row.decorations.tooltip,/源码已变化，请重新暂存/);
+ assert.deepEqual(f.ui.stagingSummary(key,'/checkout'),{stagedCount:1,staleStagedCount:1,otherUploadable:0});
+ assert.match(f.controls[0].inputBox.placeholder,/1 项需重新核对/);
+ files=[{...changed,uploadPending:true},{...changed,path:'other.gss'}];
+ await f.ui.updateScm(key);
+ assert.deepEqual(f.ui.stagingSummary(key,'/checkout'),{stagedCount:1,staleStagedCount:1,otherUploadable:1});
+ assert.equal(f.ui.stagingSummary(key,'/other'),undefined);
+ await assert.rejects(f.ui.uploadScm(key,'staged'),/不可上传|上传权限/);
 });
 test('API SCM group actions use every eligible file in the indicated group',async t=>{
  const key='projects.demo';

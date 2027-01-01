@@ -13,16 +13,19 @@ function fixture() {
       createWebviewPanel:()=>({webview:{html:'',postMessage:async()=>{},onDidReceiveMessage:f=>(events.message=f,{dispose(){}})},onDidDispose(){}})},
   };
   let sourceContent='{"pageId":"PG-1"}', sourceHash='hash';
-  const run=async(key,action,input)=>{calls.push({key,action,input});if(action==='status')return {checkoutPath:'/checkout',files:[{path:'page.gss',state:'MODIFIED'}]};if(action==='read') return {path:input.path,content:sourceContent,sourceHash,metadata:{sourceType:'page',pageId:'PG-1'},readonly:false};if(action==='designer-context')return {rootUrl:'https://example.invalid/project',accessToken:'secret',user:{id:'u'}};if(action==='upload')return {ok:true,complete:true,stage:'REMOTE_READBACK_VERIFIED',results:[{path:'page.gss',stage:'REMOTE_READBACK_VERIFIED'}]};if(action==='write'){sourceContent=input.content;sourceHash=require('node:crypto').createHash('sha256').update(sourceContent).digest('hex');return {sourceHash};}throw Error(action)};
+  const run=async(key,action,input)=>{calls.push({key,action,input});if(action==='status')return {checkoutPath:'/checkout',files:[{path:'page.gss',state:'MODIFIED'}]};if(action==='read') return {path:input.path,content:sourceContent,sourceHash,reviewHash:'token',metadata:{sourceType:'page',pageId:'PG-1'},readonly:false};if(action==='designer-context')return {rootUrl:'https://example.invalid/project',accessToken:'secret',user:{id:'u'}};if(action==='upload-reviewed')return {ok:true,complete:true,stage:'REMOTE_READBACK_VERIFIED',results:[{path:'page.gss',stage:'REMOTE_READBACK_VERIFIED'}]};if(action==='write'){sourceContent=input.content;sourceHash=require('node:crypto').createHash('sha256').update(sourceContent).digest('hex');return {sourceHash};}throw Error(action)};
   const ui=new ApiSourceUI({vscode,run,reviewUpload:async(_v,entries)=>entries.map(x=>x.path)});
+  ui.syncWorkspaces([{workspaceKey:'projects.a',checkoutPath:'/checkout',sourceUpload:{enabled:true}}]);
   ui.diffProvider.run=(...args)=>ui.run(...args);
   return {ui,vscode,run,calls,document,events,changes,warnings};
 }
 test('SCM upload binds paths and hashes, and blocks dirty documents',async()=>{
   const f=fixture();f.document.isDirty=true;
-  await assert.rejects(f.ui.upload('projects.a'),/未保存/);assert.equal(f.calls.some(x=>x.action==='upload'),false);
+  await assert.rejects(f.ui.upload('projects.a'),/未保存/);assert.equal(f.calls.some(x=>['upload','upload-reviewed'].includes(x.action)),false);
   f.document.isDirty=false;await f.ui.upload('projects.a');
-  assert.deepEqual(f.calls.find(x=>x.action==='upload').input,{paths:['page.gss'],confirm:true,expectedHashes:{'page.gss':'hash'}});
+  const {operationId,...request}=f.calls.find(x=>x.action==='upload-reviewed').input;
+  assert.match(operationId,/^[a-f0-9]{32}$/);
+  assert.deepEqual(request,{paths:['page.gss'],confirm:true,expectedHashes:{'page.gss':'hash'},reviewHashes:{'page.gss':'token'}});
 });
 test('source catalog builds tree for the selected API workspace',async()=>{
   const f=fixture();f.ui.run=async()=>({objects:[{path:'systems/1/a.gss',label:'页面',readonly:false},{path:'systems/1/b.gss',readonly:true}]});
@@ -147,7 +150,7 @@ test('designer rejects modified buffers and foreign target; save is local only',
   assert.equal(f.changes.length,0);
   f.document.isDirty=false;
   await f.events.message({type:'save',path:'page.gss',version:1,text:JSON.stringify({fileName:'page.gss',xml:'{"pageId":"PG-1","name":"new"}'})});
-  assert.equal(f.changes.length,0);assert.equal(f.calls.find(x=>x.action==='write').input.editorToken,'editor-token');assert.equal(f.calls.some(x=>x.action==='upload'),false);
+  assert.equal(f.changes.length,0);assert.equal(f.calls.find(x=>x.action==='write').input.editorToken,'editor-token');assert.equal(f.calls.some(x=>['upload','upload-reviewed'].includes(x.action)),false);
 });
 test('designer iframe only accepts its configured origin and escapes auth data',()=>{
   const html=designerHtml('https://example.invalid/project',{accessToken:'</script><script>bad</script>',user:{}});
@@ -270,8 +273,8 @@ test('partial upload reports unknown and unattempted files without claiming succ
   f.ui.getOutput=()=>({showResult:(title,lines)=>reports.push([title,...lines].join('\n'))});
   f.ui.run=async(_key,action,input)=>{
     if(action==='status')return {checkoutPath:'/checkout',files:[]};
-    if(action==='read')return {path:input.path,sourceHash:'hash',readonly:false};
-    if(action==='upload')return {operationId:'op',stage:'PARTIAL',complete:false,results:[{path:'a',stage:'UNKNOWN',code:'READBACK_MISMATCH',message:'未确认'}]};throw Error(action);};
+    if(action==='read')return {path:input.path,sourceHash:'hash',reviewHash:'token',readonly:false};
+    if(action==='upload-reviewed')return {operationId:'op',stage:'PARTIAL',complete:false,results:[{path:'a',stage:'UNKNOWN',code:'READBACK_MISMATCH',message:'未确认'}]};throw Error(action);};
   await f.ui.upload('projects.a',['a','b']);assert.match(reports[0],/操作编号：op/);assert.match(reports[0],/待核对 1 项 · 未执行 1 项/);
   assert.match(reports[0],/a · 待核对 · READBACK_MISMATCH · 未确认/);
   assert.match(reports[0],/b · 未执行/);assert.match(reports[0],/总体结果：未完成（PARTIAL）/);
@@ -281,8 +284,8 @@ test('upload reports platform normalization only for confirmed readback',async()
   f.ui.getOutput=()=>({showResult:(title,lines)=>reports.push([title,...lines].join('\n'))});
   f.ui.run=async(_key,action,input)=>{
     if(action==='status')return {checkoutPath:'/checkout',files:[]};
-    if(action==='read')return {path:input.path,sourceHash:'hash',readonly:false};
-    if(action==='upload')return {stage:'PARTIAL',complete:false,results:[{path:'a',stage:'REMOTE_READBACK_VERIFIED',sourceNormalized:true},{path:'b',stage:'UNKNOWN',sourceNormalized:true}]};throw Error(action);};
+    if(action==='read')return {path:input.path,sourceHash:'hash',reviewHash:'token',readonly:false};
+    if(action==='upload-reviewed')return {stage:'PARTIAL',complete:false,results:[{path:'a',stage:'REMOTE_READBACK_VERIFIED',sourceNormalized:true},{path:'b',stage:'UNKNOWN',sourceNormalized:true}]};throw Error(action);};
   await f.ui.upload('projects.a',['a','b']);assert.match(reports[0],/已回读 1 项 · 待核对 1 项/);assert.match(reports[0],/平台规范化并同步到本地 1 项/);
   assert.doesNotMatch(reports[0],/a · 已回读/);assert.match(reports[0],/b · 待核对/);
 });
@@ -299,11 +302,14 @@ test('upload recovery selects a receipt and only calls verify-upload',async()=>{
   const f=fixture(),calls=[],reports=[];f.vscode.workspace.openTextDocument=async()=>assert.fail('unexpected result editor');
   f.ui.getOutput=()=>({showResult:(title,lines)=>reports.push([title,...lines].join('\n'))});
   f.vscode.window.showQuickPick=async items=>items[0];f.ui.run=async(_key,action,input)=>{calls.push({action,input});
-    if(action==='history')return {operations:[{kind:'upload',operationId:'op',stage:'PARTIAL',paths:['a'],results:[{stage:'UNKNOWN'}]}]};
+    if(action==='history') {
+      assert.deepEqual(input,{pendingOnly:true});
+      return {pendingUploads:[{kind:'upload',operationId:'op',stage:'PARTIAL',paths:['a'],results:[{stage:'UNKNOWN'}]}]};
+    }
     if(action==='verify-upload')return {operationId:'op',stage:'PARTIAL',complete:false,mutationRetried:false,results:[{path:'a',stage:'UNKNOWN'}]};
     if(action==='status')return {checkoutPath:'/checkout',files:[]};throw Error(action);};
   await f.ui.verifyUpload('projects.a');assert.deepEqual(calls.find(x=>x.action==='verify-upload').input,{operationId:'op'});
-  assert.equal(calls.some(x=>x.action==='upload'),false);assert.match(reports[0],/本次仅核对原上传/);
+  assert.equal(calls.some(x=>['upload','upload-reviewed'].includes(x.action)),false);assert.match(reports[0],/本次仅核对原上传/);
 });
 function conflictResponse(input,local,remote,{remoteHash='rh',pageSource,readable}={}) {
   const revision={path:input.path,sourceHash:'lh',remoteHash,metadata:{pageSource}};
@@ -335,7 +341,7 @@ test('PAGE conflict reviews readable and raw snapshots from the same local and p
   assert.equal(f.ui.diffProvider.provideTextDocumentContent(diffs[1][2]),'<page>remote</page>');
   assert.deepEqual(calls.filter(x=>x.action==='conflict' && x.input.view).map(x=>x.input.view),['auto','raw']);
   assert.deepEqual(calls.find(x=>x.action==='resolve-conflict').input,{path:sourcePath,choice:'local',expectedHash:'lh',expectedRemoteHash:'rh'});
-  assert.equal(calls.some(x=>x.action==='upload'),false);
+  assert.equal(calls.some(x=>['upload','upload-reviewed'].includes(x.action)),false);
 });
 test('manual PAGE conflict editing opens the original file and keeps the conflict pending',async t=>{
   const f=fixture(),key='projects.a',sourcePath='systems/S/pages/PG/PG.xml';
@@ -467,7 +473,7 @@ test('local change bundle import previews and confirms the same plan without upl
   f.ui.run=async(_key,action,input)=>{calls.push({action,input});if(action==='status')return {checkoutPath:'/checkout',files:[]};
     if(action==='import-changes')return input.apply?{stage:'LOCAL_WRITE_VERIFIED',operationId:'op',applied:[{path:'a'}]}:{complete:true,planHash:'plan',changes:[{path:'a'}],conflicts:[]};throw Error(action);};
   await f.ui.importChanges('projects.a');assert.deepEqual(calls.filter(x=>x.action==='import-changes').map(x=>x.input),[{input:'/tmp/change.json'},{input:'/tmp/change.json',apply:true,planHash:'plan'}]);
-  assert.equal(calls.some(x=>x.action==='upload'),false);assert.equal(reports.length,1);assert.match(reports[0],/API 修改包预览/);
+  assert.equal(calls.some(x=>['upload','upload-reviewed'].includes(x.action)),false);assert.equal(reports.length,1);assert.match(reports[0],/API 修改包预览/);
   assert.match(summaries[0],/操作编号：op/);assert.match(summaries[0],/本地写入：1 个/);
 });
 test('conflicted change bundle is displayed but never applied',async()=>{
@@ -494,7 +500,7 @@ test('readonly conflict offers only restoration of the remote original',async()=
     if(action==='read')return {sourceHash:'lh',readonly:true};if(action==='resolve-conflict')return {sourceHash:'rh',operationId:'op'};throw Error(action);};
   await f.ui.resolveConflict('projects.a','parent');assert.deepEqual(choices.map(x=>x.choice),['remote']);
   assert.deepEqual(calls.find(x=>x.action==='resolve-conflict').input,{path:'parent',choice:'remote',expectedHash:'lh',expectedRemoteHash:'rh'});
-  assert.equal(calls.some(x=>x.action==='upload'),false);
+  assert.equal(calls.some(x=>['upload','upload-reviewed'].includes(x.action)),false);
 });
 test('acknowledged but unread uploads appear in both history and verification without replay',async()=>{
   const f=fixture(),calls=[],choices=[];f.vscode.workspace.openTextDocument=async data=>data;
@@ -502,12 +508,15 @@ test('acknowledged but unread uploads appear in both history and verification wi
   const operations=[{kind:'upload',operationId:'row-ack',stage:'PARTIAL',results:[{stage:'REMOTE_ACKNOWLEDGED'}]},
     {kind:'upload',operationId:'top-ack',stage:'REMOTE_ACKNOWLEDGED',results:[]},
     {kind:'upload',operationId:'done',stage:'REMOTE_READBACK_VERIFIED',results:[]}];
-  f.ui.run=async(_key,action,input)=>{calls.push({action,input});if(action==='history')return {operations};
+  f.ui.run=async(_key,action,input)=>{calls.push({action,input});if(action==='history'){
+    assert.ok(input.includePending || input.pendingOnly);
+    return {operations:operations.slice(2),pendingUploads:operations.slice(0,2)};
+  }
     if(action==='verify-upload')return {operationId:input.operationId,stage:'REMOTE_READBACK_VERIFIED',complete:true,mutationRetried:false,results:[]};
     if(action==='status')return {checkoutPath:'/checkout',files:[]};throw Error(action);};
   await f.ui.history('projects.a');await f.ui.verifyUpload('projects.a');
   assert.deepEqual(choices,[['row-ack','top-ack'],['row-ack','top-ack']]);
-  assert.equal(calls.filter(x=>x.action==='verify-upload').length,2);assert.equal(calls.some(x=>x.action==='upload'),false);
+  assert.equal(calls.filter(x=>x.action==='verify-upload').length,2);assert.equal(calls.some(x=>['upload','upload-reviewed'].includes(x.action)),false);
 });
 test('project inherited procedures open the inline editor while original preview stays physical',async()=>{
   const f=fixture(),opened=[],physical=[];f.ui.onOpenVirtual=async identity=>(opened.push(identity),identity);
@@ -554,8 +563,8 @@ test('the index diagnostic row opens the report and routes full rebuild and incr
     run:async(...args)=>{
       calls.push(args);
       return args[1]==='index-repair'
-        ? {complete:false,updatedPaths:['systems/S/conflict.xml'],diagnosticCount:1,indexGeneration:'repaired'}
-        : {complete:true,objects:2,indexGeneration:'rebuilt'};
+        ? {workspaceKey:key,complete:false,updatedPaths:['systems/S/conflict.xml'],diagnosticCount:1,indexGeneration:'repaired'}
+        : {workspaceKey:key,complete:true,objects:2,indexGeneration:'rebuilt'};
     },
     markIndexed:async(...args)=>calls.push(args)};
   const nav=createApiNavigation({vscode:f.vscode,context:{subscriptions:[]},api,
@@ -577,6 +586,77 @@ test('the index diagnostic row opens the report and routes full rebuild and incr
     assert.deepEqual(calls,[[key,'index-repair'],[key,'index',{}],[key,'rebuilt']]);
     assert.match(notices[0],/检查 1 个索引项，剩余 1 项诊断/);
   } finally {tree.dispose();nav.dispose();}
+});
+
+test('repair after failed index publication rebuilds the selected local snapshot without losing a pending failure',async t=>{
+  const {createApiNavigation}=require('../src/api/navigation');
+  const {ui,vscode,warnings}=fixture(),calls=[],notices=[],commands=new Map(),disposable={dispose(){}};
+  const key='projects.a',other='projects.b';
+  ui.syncWorkspaces([{workspaceKey:key,checkoutPath:'/checkout'},other]);
+  vscode.workspace.onDidOpenTextDocument=vscode.workspace.onDidCloseTextDocument=()=>disposable;
+  vscode.languages={createDiagnosticCollection:()=>disposable,registerCompletionItemProvider:()=>disposable};
+  vscode.commands={registerCommand:(name,fn)=>(commands.set(name,fn),disposable)};
+  vscode.window.showInformationMessage=message=>notices.push(message);
+  let busy=true,reply={workspaceKey:key,complete:true,objects:3,indexGeneration:'new'};
+  const api={sourceTree:ui,editorState:{workspaces:new Map()},markIndexed:(...args)=>calls.push(args),
+    run:async(...args)=>{
+      calls.push(args);
+      if(args[1]==='index-repair')return {workspaceKey:args[0],complete:true,indexGeneration:'existing',updatedPaths:[],diagnosticCount:0};
+      if(busy)throw new Error('索引被占用');
+      return reply;
+    }};
+  const nav=createApiNavigation({vscode,context:{subscriptions:[]},api,
+    selectWorkspace:async workspaceKey=>({workspaceKey,sourceMode:'api'})});
+  t.after(()=>nav.dispose());
+  const repair=commands.get('gushenCompletion.repairApiIndex');
+  ui.setIndexResult(key,{complete:false,code:'API_INDEX_UPDATE_FAILED'});
+  ui.setIndexResult(other,{complete:false,code:'API_INDEX_INCOMPLETE'});
+  await repair(other);
+  assert.deepEqual(calls,[[other,'index-repair']]);
+  ui.setIndexResult(key,{complete:true,indexGeneration:'unrelated',updatedPaths:['other.gss']});
+  await repair({key});
+  assert.deepEqual(calls.slice(1),[[key,'index',{}]]);
+  assert.match(warnings[0],/索引被占用/);
+  assert.equal(notices.length,1);
+  assert.equal(ui.indexDiagnostics.get(key).code,'API_INDEX_UPDATE_FAILED');
+  busy=false;
+  await repair({key});
+  assert.deepEqual(calls.slice(2),[[key,'index',{}],[key,'new']]);
+  assert.equal(ui.indexDiagnostics.has(key),false);
+  assert.match(notices.at(-1),/3 个对象/);
+  ui.setIndexResult(key,{complete:false,code:'API_INDEX_UPDATE_FAILED'});
+  for(reply of [{workspaceKey:key,complete:true},{workspaceKey:other,indexGeneration:'unrelated',complete:true}]) {
+    await repair({key});
+    assert.equal(ui.requiresIndexRebuild(key),true);
+    assert.match(warnings.at(-1),/索引结果/);
+  }
+  assert.deepEqual(calls.slice(4),[[key,'index',{}],[key,'index',{}]]);
+  assert.equal(notices.length,2);
+});
+
+test('a failed publication takes precedence over old diagnostics only in its original checkout',async()=>{
+  const {ui,vscode}=fixture(),key='projects.a',reports=[];
+  vscode.workspace.openTextDocument=async data=>(reports.push(data.content),data);
+  ui.run=async()=>({objects:[{path:'page.xml',diagnostic:'BAD_PAGE',status:'PARTIAL'}],partialSourceCount:1,indexGeneration:'old'});
+  ui.setIndexResult(key,{complete:false,code:'API_INDEX_UPDATE_FAILED'});
+  assert.ok((await ui.getChildren()).some(row=>row.label.startsWith('本地索引未更新')));
+  await ui.showIndexDiagnostics(key);
+  assert.match(reports[0],/本地源码重建.*无需重新下载或上传/);
+  ui.setIndexResult(key,{complete:false,code:'API_INDEX_IDENTITY_MISMATCH'});
+  await ui.showIndexDiagnostics(key);
+  assert.match(reports[1],/核对项目和本地数据目录/);
+  assert.doesNotMatch(reports[1],/重建/);
+  ui.setIndexResult(key,{complete:false,indexGeneration:'new',diagnosticCount:1},{reconciled:true});
+  assert.equal(ui.requiresIndexRebuild(key),false);
+  assert.equal(ui.indexDiagnostics.get(key).diagnosticCount,1);
+  ui.setIndexResult(key,{complete:false,code:'API_INDEX_UPDATE_FAILED'});
+  ui.syncWorkspaces([{workspaceKey:key,checkoutPath:'/replacement'}]);
+  assert.equal(ui.indexDiagnostics.has(key),false);
+  ui.setIndexResult(key,{complete:false,code:'API_INDEX_INCOMPLETE'});
+  await ui.getChildren();
+  assert.equal(ui.indexDiagnostics.get(key).diagnostics[0].code,'BAD_PAGE');
+  ui.syncWorkspaces([]);
+  assert.equal(ui.indexDiagnostics.has(key),false);
 });
 
 test('procedure layout retains package identity, signature and physical refresh scope',()=>{
@@ -676,20 +756,32 @@ test('create function requires an unambiguous package and verifies its sample id
   pkg.packageIdentities.get('D/PKG').procedureId='WRONG';await assert.rejects(f.ui.createFunction('projects.a',pkg),/身份与源码不一致/);assert.equal(calls.filter(x=>x.action==='create-function').length,1);
 });
 
+test('incomplete receipts stay visible but cannot invoke verification or a save',async()=>{
+  const f=fixture();
+  f.vscode.window.showQuickPick=async items=>items[0];
+  f.ui.run=async(key,action,input)=>{
+    assert.equal(action,'history');
+    assert.deepEqual(input,{pendingOnly:true});
+    return {pendingUploads:[{kind:'unreadable',operationId:'broken',stage:'RECEIPT_UNREADABLE'}]};
+  };
+  await assert.rejects(f.ui.verifyUpload('projects.a'),/broken.*切勿重发/);
+  f.ui.run=async()=>({operations:[]});
+  await assert.rejects(f.ui.verifyUpload('projects.a'),/完整的未决/);
+});
 test('upload review submits only selected files and cancellation never writes',async()=>{
   const f=fixture();f.ui.reviewUpload=async()=>undefined;
-  await f.ui.upload('projects.a');assert.equal(f.calls.some(x=>x.action==='upload'),false);
+  await f.ui.upload('projects.a');assert.equal(f.calls.some(x=>['upload','upload-reviewed'].includes(x.action)),false);
   f.ui.reviewUpload=async()=>['b'];
   await f.ui.upload('projects.a',['a','b']);
-  assert.deepEqual(f.calls.find(x=>x.action==='upload').input.paths,['b']);
-  assert.deepEqual(f.calls.find(x=>x.action==='upload').input.expectedHashes,{b:'hash'});
+  assert.deepEqual(f.calls.find(x=>['upload','upload-reviewed'].includes(x.action)).input.paths,['b']);
+  assert.deepEqual(f.calls.find(x=>['upload','upload-reviewed'].includes(x.action)).input.expectedHashes,{b:'hash'});
 });
 test('upload review requires a fresh review after the selected source changes',async()=>{
   const f=fixture();let changed=false;const original=f.ui.run;
-  f.ui.run=async(key,action,input)=>action==='read'?{path:input.path,sourceHash:changed?'changed':'before',metadata:{sourceType:'procedure'},name:'保存'}:original(key,action,input);
+  f.ui.run=async(key,action,input)=>action==='read'?{path:input.path,sourceHash:changed?'changed':'before',reviewHash:'token',metadata:{sourceType:'procedure'},name:'保存'}:original(key,action,input);
   f.ui.reviewUpload=async()=>{changed=true;return ['page.gss'];};
   await assert.rejects(f.ui.upload('projects.a'),/源码已变化/);
-  assert.equal(f.calls.some(x=>x.action==='upload'),false);
+  assert.equal(f.calls.some(x=>['upload','upload-reviewed'].includes(x.action)),false);
 });
 
 test('module directory tree keeps same codes in separate systems and passes precise selectors',()=>{

@@ -26,7 +26,7 @@
       error: detail.error || detail.message || source?.message || 'Bridge 协议版本不匹配',
       expectedProtocolVersion: detail.expectedProtocolVersion ?? EXPECTED_PROTOCOL_VERSION,
       actualProtocolVersion: detail.actualProtocolVersion ?? detail.protocolVersion ?? EXPECTED_PROTOCOL_VERSION,
-      serverVersion: detail.serverVersion || '',
+      serverVersion: detail.serverVersion || detail.version || '',
       serverBuildId: detail.serverBuildId || '',
       extensionVersion: extensionVersion || '',
       remediation: detail.remediation || '请在 Nexus 更新中心同步最新 Chrome 扩展，或在 chrome://extensions 中重新加载扩展后重试。',
@@ -159,6 +159,6 @@
     return { state: 'offline', extensionVersion: chrome?.runtime?.getManifest?.()?.version || '' };
   }
 
-  root.GuthonBridgeComponents = { heartbeat, getState, STORAGE_KEY };
-  if (typeof module === 'object' && module.exports) module.exports = { heartbeat, getState, STORAGE_KEY };
+  root.GuthonBridgeComponents = { heartbeat, getState, extractMismatch, STORAGE_KEY };
+  if (typeof module === 'object' && module.exports) module.exports = root.GuthonBridgeComponents;
 })(globalThis);

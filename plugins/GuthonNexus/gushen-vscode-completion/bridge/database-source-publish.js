@@ -146,6 +146,17 @@ function normalizePublicationReceipt(record, { dispatched = undefined, accepted 
                 safeToRetry: true,
             });
         }
+    } else if (state === 'CLOSED_UNATTRIBUTED') {
+        localWrite = 'unchanged';
+        receiptStatus = 'closed_unattributed';
+        dispatchStatus = hasAccepted ? 'dispatched_accepted' : 'dispatched_unknown';
+        platformResult = 'unknown';
+        readbackStatus = 'unattributed';
+        recoveryActions.push({
+            action: 'sync-and-re-review',
+            label: '已归档未确认记录，先同步该节点并核对差异，勿直接重传',
+            safeToRetry: false,
+        });
     } else if (state === 'CLOSED_UNCHANGED') {
         localWrite = 'unchanged';
         receiptStatus = 'closed_unchanged';
@@ -163,10 +174,22 @@ function normalizePublicationReceipt(record, { dispatched = undefined, accepted 
         dispatchStatus = wasDispatched ? 'dispatched_rejected' : 'not_dispatched';
         platformResult = 'not_written';
         readbackStatus = wasDispatched ? 'base_unchanged' : 'not_run';
-        if (reason === 'VERSION_RESERVED') {
+        if (reason === 'VERSION_RESERVED' && record.originalState === 'UNAVAILABLE') {
             recoveryActions.push({
                 action: 'check-original-operation',
-                label: '先核对同版本正在进行的原发布记录',
+                label: '原上传记录缺失，仍保留版本占用。请核对备份与平台历史，勿重复上传',
+                safeToRetry: false,
+            });
+        } else if (reason === 'VERSION_RESERVED' && record.originalState === 'CLOSED_UNATTRIBUTED') {
+            recoveryActions.push({
+                action: 'sync-and-re-review',
+                label: '同版本的原上传记录已归档，请先同步节点并核对差异，勿直接重传',
+                safeToRetry: false,
+            });
+        } else if (reason === 'VERSION_RESERVED') {
+            recoveryActions.push({
+                action: 'check-original-operation',
+                label: '先核对同版本的原上传记录与平台现状，勿重复上传',
                 safeToRetry: false,
             });
         } else if (DRIFT_REJECTIONS.has(reason)) {
@@ -251,9 +274,24 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
 
   function statusWithReceipt(file, record = read(file)) {
     const accepted = savedReceipt(file);
-    const enriched = record.state === 'PLATFORM_UNKNOWN' && accepted?.version
+    let enriched = ['PLATFORM_UNKNOWN','CLOSED_UNATTRIBUTED'].includes(record.state) && accepted?.version
       ? { ...record, platformVersion: accepted.version }
       : record;
+    // The owner can be archived after this refusal. Consult only the same workspace's journal.
+    if (record.reason === 'VERSION_RESERVED' && record.originalOperationId) {
+      const owner = location(record.workspaceKey, record.originalOperationId);
+      try {
+        const original = read(owner);
+        if (original.workspaceKey !== record.workspaceKey || original.operationId !== record.originalOperationId
+            || reservationPath(original.target, original.expectedVersion) !== reservationPath(record.target, record.expectedVersion)) {
+          throw new Error('原上传记录与版本占用不一致，请核对上传历史');
+        }
+        enriched = {...record, originalState:original.state};
+      } catch (error) {
+        if (error.code !== 'ENOENT' || error.path !== owner) throw error;
+        enriched = {...record, originalState:'UNAVAILABLE'};
+      }
+    }
     return normalizePublicationReceipt(enriched, {
       dispatched: fs.existsSync(`${file}.dispatch`),
       accepted: Boolean(accepted),
@@ -334,22 +372,42 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
     return '无法完成源库核验与本地更新，请检查源码连接和本地索引';
   }
 
-  async function reconcile(file, record, closeUnchanged = false, candidateContent = record.submittedContent) {
+  function readFailure(error) {
+    const message = String(error?.message || '');
+    if (/登录|HTTP 401|HTTP 403|权限/.test(message)) return 'READ_ACCESS_DENIED';
+    if (/未及时返回|超时|timed? ?out/i.test(message)) return 'READ_TIMEOUT';
+    if (/页签|对象|身份|父过程/.test(message)) return 'READ_TARGET_MISMATCH';
+    if (/正文|版本/.test(message) || error instanceof SyntaxError) return 'READ_INVALID_SOURCE';
+    return 'READ_FAILED';
+  }
+
+  async function reconcile(file, record, {closeUnchanged, archiveProof, candidateContent = record.submittedContent} = {}) {
+    let reading = false;
     try {
       if (record.state === 'PLATFORM_UNKNOWN') {
         if (!fs.existsSync(`${file}.evidence`)) {
+          reading = true;
           const actual = await publicationStep(record, '保存后回读', () =>
             readPlatform(record.target, {operationId:record.operationId,
               ...(record.procedureInheritance ? {procedureInheritance:record.procedureInheritance} : {}),
               ...(record.emptyBaseVersion ? {emptyBaseVersion:record.emptyBaseVersion} : {})}));
           verifyIdentity(record.target, actual);
+          if (archiveProof && (fs.existsSync(file + '.evidence') || read(file).state !== 'PLATFORM_UNKNOWN')) {
+            throw new Error('原记录已变化');
+          }
           if (record.procedureInheritance && procedureProductHash(actual.productContent) !== record.procedureInheritance.productHash) {
               if (closeUnchanged) throw new Error('谷神产品层源码已变化，无法按原审阅核验');
               return statusWithReceipt(file, { ...read(file), reason: 'PROCEDURE_PRODUCT_CHANGED' });
           }
+          if (typeof actual.version !== 'string' || actual.version.length > 128 || /[\p{C}\p{Zl}\p{Zp}]/u.test(actual.version)
+              || (!actual.version.trim() && !(record.target.pageId && record.expectedVersion === '' && actual.version === ''))
+              || typeof actual.content !== 'string' || Buffer.byteLength(actual.content) > (record.target.pageId ? MAX_PAGE_BYTES : 196608)) {
+            throw new Error('回读版本或正文无效');
+          }
+          const actualHash = readbackHash(record, actual.content);
+          reading = false;
           const accepted = savedReceipt(file);
-          const actualHash = typeof actual.content === 'string' ? readbackHash(record, actual.content) : '';
-          if (!accepted && actual.version === record.expectedVersion && actualHash
+          if (!archiveProof && !accepted && actual.version === record.expectedVersion
               && publicationFingerprint(record, actualHash) === record.fingerprint) {
             if (fs.existsSync(`${file}.native-rejection`)) {
               const rejection = JSON.parse(fs.readFileSync(`${file}.native-rejection`, 'utf8'));
@@ -362,21 +420,40 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
             return statusWithReceipt(file, { ...read(file), reason: 'PLATFORM_BASE_UNCHANGED' });
           }
           if (closeUnchanged) throw new Error('谷神已返回保存回执，或源码与上传前不一致。请重新检查上传结果。');
-          if (!actualHash || typeof actual.version !== 'string' || !actual.version || actual.version.length > 128
-              || actual.version === record.expectedVersion) return statusWithReceipt(file);
+          const observed = {baseVersion:record.expectedVersion, observedVersion:actual.version,
+            matchesCandidate:actualHash === record.candidateHash};
+          const unknown = reason => statusWithReceipt(file, {...read(file), ...observed, reason});
+          if (actual.version === record.expectedVersion) {
+            return unknown(accepted ? 'RECEIPT_BASE_VERSION' : 'SAME_VERSION_DIFFERENT_CONTENT');
+          }
           const provenByVersion = !!accepted?.version && actual.version === accepted.version;
-          if (accepted?.version ? !provenByVersion
-            : accepted?.acknowledged !== true && actual.appliedOperationId !== record.operationId) {
+          const attributed = accepted?.version ? provenByVersion
+            : accepted?.acknowledged === true || actual.appliedOperationId === record.operationId;
+          const differs = !observed.matchesCandidate;
+          if (!attributed || (differs && !(record.target.pageId && provenByVersion))) {
+            const reason = !attributed ? (accepted?.version ? 'RECEIPT_VERSION_CHANGED' : 'NO_MATCHING_RECEIPT')
+              : 'READBACK_DIFFERS';
+            // A newer snapshot cannot prove who saved it. Bind explicit archival to the
+            // exact observation and receipt, never to just an operation ID or a version.
+            const proof = sha256(JSON.stringify([record.workspaceKey, record.operationId, record.fingerprint,
+              record.expectedVersion, actual.version, actualHash, accepted, actual.appliedOperationId]));
+            if (!archiveProof) return {...unknown(reason), archiveProof:proof};
+            if (archiveProof !== proof) throw new Error('回读证据已变化');
+            // Existing readers recognize .rejected as terminal. Preserve the dispatch
+            // and old-version reservation: this is neither a rejection nor a verified save.
+            const archived = statusWithReceipt(file, {
+              ...record, ...observed, reason, state:'CLOSED_UNATTRIBUTED', observedHash:actualHash,
+            });
+            persist(file + '.rejected', archived);
             return statusWithReceipt(file);
           }
-          const differs = actualHash !== record.candidateHash;
-          if (differs && !(record.target.pageId && provenByVersion)) return statusWithReceipt(file);
+          if (archiveProof) throw new Error('保存结果已有证据');
           persist(`${file}.evidence`, {version:actual.version, content:actual.content,
             ...(differs ? {contentHash:actualHash} : {}),
             ...(differs && candidateContent !== undefined ? {
               pageDifferences:summarizeComparison(pageComparison(record.target, candidateContent, actual.content, record.pageHashVersion, true)),
             } : {})});
-        } else if (closeUnchanged) {
+        } else if (closeUnchanged || archiveProof) {
           throw new Error('这次保存已有回读证据，请继续核对本地更新。');
         }
         const proof = JSON.parse(fs.readFileSync(`${file}.evidence`, 'utf8'));
@@ -409,12 +486,13 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
         dispatched: true, accepted: true,
       }));
     } catch (error) {
+      if (archiveProof) throw new Error('未能复核相同的谷神版本、正文和回执，已停止归档。请核对原记录和平台最新源码。');
       if (closeUnchanged) throw error;
       const current = statusWithReceipt(file);
       if (current.state === 'MIRROR_PENDING') {
         return statusWithReceipt(file, { ...read(file), reason: 'MIRROR_FAILED', mirrorMessage: mirrorFailure(error) });
       }
-      return current;
+      return {...current, reason:reading ? readFailure(error) : 'JOURNAL_FAILED'};
     }
     return statusWithReceipt(file);
   }
@@ -422,7 +500,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
   return {
     async publish({ workspaceKey, operationId, target: requested, databaseIdentity, databaseBaseVersion,
                     expectedVersion, expectedContent, content, emptyBaseVersion, reviewedWorkcopyHash,
-                    mergedWorkcopy, reviewedContent, sourceIdentity, procedureInheritance }) {
+                    mergedWorkcopy, reviewedContent, sourceIdentity, procedureInheritance, overwriteReview }) {
       const file = location(workspaceKey, operationId);
       const target = Object.fromEntries([...identityFields(requested), 'sourceId'].map(key => [key, requested?.[key]]));
       const maxBytes = target.pageId ? MAX_PAGE_BYTES : 196608;
@@ -465,7 +543,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
         throw new Error('谷神回读缺少可核对的版本，或正文为空或超过大小限制');
       }
       let reason;
-      if (before.version !== expectedVersion && (!expectedVersion || !before.version)) {
+      if (before.version !== expectedVersion && (overwriteReview || !expectedVersion || !before.version)) {
           reason = 'PLATFORM_VERSION_CHANGED';
       } else if (sourceHash(target, before.content) !== expectedHash) {
           reason = before.version !== expectedVersion ? 'PLATFORM_VERSION_CHANGED' : 'PLATFORM_CONTENT_CHANGED';
@@ -485,6 +563,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
         ...(databaseIdentity ? {databaseIdentity} : {}),
         ...(reviewedWorkcopyHash ? {reviewedWorkcopyHash} : {}),
         ...(mergedWorkcopy ? {mergedWorkcopy:true} : {}),
+        ...(overwriteReview ? {overwriteReview} : {}),
         ...(reviewedContent !== undefined ? {reviewedContent,
           submittedContent:target.pageId ? content : content.replaceAll('\r\n', '\n'), sourceIdentity} : {}),
         ...(target.pageId && reviewedContent !== undefined && !reason ? {hasBeforeContent:true} : {}),
@@ -532,7 +611,7 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
       } catch {
         return statusWithReceipt(file);
       }
-      return reconcile(file, record, false, content);
+      return reconcile(file, record, {candidateContent:content});
     },
     status(workspaceKey, operationId) {
       return statusWithReceipt(location(workspaceKey, operationId));
@@ -589,10 +668,15 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
           return record.workspaceKey === workspaceKey ? [statusWithReceipt(file, record)] : [];
         });
     },
-    async verify(workspaceKey, operationId, closeUnchanged = false) {
+    async verify(workspaceKey, operationId, closeUnchanged = false, archiveProof) {
+      if (archiveProof !== undefined && (closeUnchanged || typeof archiveProof !== 'string' || !/^[a-f0-9]{64}$/.test(archiveProof))) {
+        throw new Error('归档需要原核查结果');
+      }
       const file = location(workspaceKey, operationId);
       const record = read(file);
-      if (['NOT_WRITTEN', 'VERIFIED', 'SAVED_WITH_DIFFERENCES', 'CLOSED_UNCHANGED'].includes(record.state)) return statusWithReceipt(file, record);
+      if (record.workspaceKey !== workspaceKey || record.operationId !== operationId) throw new Error('原上传记录身份不一致');
+      if (['NOT_WRITTEN', 'VERIFIED', 'SAVED_WITH_DIFFERENCES', 'CLOSED_UNCHANGED', 'CLOSED_UNATTRIBUTED'].includes(record.state)) return statusWithReceipt(file, record);
+      if (archiveProof && (record.state !== 'PLATFORM_UNKNOWN' || !fs.existsSync(file + '.dispatch'))) throw new Error('原上传记录已变化');
       if (closeUnchanged && record.state !== 'PLATFORM_UNKNOWN') throw new Error('这次保存已有回执，请继续核对本地更新。');
       // There is no asynchronous step between persisting the record and its
       // dispatch marker. A missing marker here proves the adapter was never called.
@@ -602,7 +686,9 @@ function createDatabasePublishJournal(directory, { readPlatform, savePlatform, r
         }));
         return statusWithReceipt(file);
       }
-      return reconcile(file, record, closeUnchanged);
+      const result = await reconcile(file, record, {closeUnchanged, archiveProof});
+      if (archiveProof && result.state !== 'CLOSED_UNATTRIBUTED') throw new Error('核查结果已变化，未归档。请核对谷神当前版本和正文。');
+      return result;
     },
   };
 }

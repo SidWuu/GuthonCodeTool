@@ -152,6 +152,81 @@ test('P0-06 & P0-10: Bridge /health, /status capacity, /jobHistory pagination & 
   assert.equal(hbRes.body.expectedProtocolVersion, 2);
 });
 
+test('history limits and cleanup retain original job results and prevent re-execution after restart', async (t) => {
+  const crypto = require('node:crypto');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'guthon-bridge-history-'));
+  const stateDir = path.join(home, 'var', 'nexus', 'bridge');
+  const jobs = path.join(stateDir, 'jobs');
+  fs.mkdirSync(jobs, { recursive: true });
+  const hash = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const workspaceKey = 'projects.fixture';
+  const pageOrigin = 'https://demo.invalid';
+  const operation = 'refresh-api-source';
+  const now = Date.now();
+  function seed(state, age) {
+    const createdAt = now - age;
+    const requestId = createdAt + '_' + crypto.randomUUID();
+    const id = hash([requestId, workspaceKey, pageOrigin]);
+    const payload = { sourceId: state, workspaceKey, pageOrigin };
+    const body = { requestId, workspaceKey, pageOrigin, operation, payload };
+    const job = { id, requestId, workspaceKey, pageOrigin, operation, state, createdAt, updatedAt: createdAt,
+      result: { ok: state === 'COMPLETED', sourceId: payload.sourceId }, fingerprint: hash([operation, payload]) };
+    fs.writeFileSync(path.join(jobs, id + '.json'), state === 'INVALID' ? '{broken' : JSON.stringify(job));
+    return body;
+  }
+  const completed = seed('COMPLETED', 4000);
+  const failed = seed('FAILED', 3000);
+  const unknown = seed('UNKNOWN', 2000);
+  const invalid = seed('INVALID', 1000);
+  const expired = seed('COMPLETED', 8 * 86400000);
+  const socket = http.createServer();
+  await new Promise(resolve => socket.listen(0, '127.0.0.1', resolve));
+  const port = socket.address().port;
+  await new Promise(resolve => socket.close(resolve));
+  let child;
+  async function stop() {
+    if (child && child.exitCode === null && !child.signalCode) {
+      await new Promise(resolve => { child.once('exit', resolve); child.kill(); });
+    }
+  }
+  t.after(async () => { await stop(); fs.rmSync(home, { recursive: true, force: true }); });
+  async function start() {
+    child = spawn(process.execPath, [path.join(__dirname, 'server.js')], { stdio: 'ignore',
+      env: { ...process.env, GUTHON_TOOL_HOME: home, GUTHON_BRIDGE_PORT: String(port),
+        GUTHON_BRIDGE_MAX_JOB_HISTORY: '1' } });
+    await waitForHealth(port);
+    const token = fs.readFileSync(path.join(stateDir, 'token'), 'utf8').trim();
+    return (route, body) => httpRequest(port, body ? 'POST' : 'GET', route, body, { Authorization: 'Bearer ' + token });
+  }
+  const request = await start();
+  const initial = (await request('/jobHistory')).body;
+  assert.deepEqual(initial.items.map(x => x.state).sort(), ['FAILED', 'INVALID', 'UNKNOWN']);
+  assert.equal((await request('/jobStatus', completed)).body.state, 'COMPLETED');
+  assert.equal((await request('/jobStatus', expired)).status, 404);
+  assert.equal((await request('/submitJob', expired)).status, 400);
+  const clean = await request('/jobHistoryCleanup', {});
+  assert.equal(clean.body.removed, 3);
+  assert.equal(clean.body.remaining, 0);
+  async function checkReceipts(call) {
+    for (const [body, state] of [[completed, 'COMPLETED'], [failed, 'FAILED'], [unknown, 'UNKNOWN']]) {
+      const status = await call('/jobStatus', body);
+      assert.equal(status.body.state, state);
+      assert.equal(status.body.result.sourceId, state);
+      assert.deepEqual((await call('/submitJob', body)).body, status.body);
+    }
+    assert.equal((await call('/submitJob', { ...completed, payload: { sourceId: 'other' } })).status, 400);
+    assert.equal((await call('/jobStatus', { ...completed, workspaceKey: 'projects.other' })).status, 404);
+    assert.equal((await call('/jobStatus', invalid)).body.state, 'UNKNOWN');
+    assert.equal((await call('/submitJob', invalid)).status, 400);
+    assert.equal((await call('/jobHistory')).body.total, 0);
+    assert.equal((await call('/jobHistoryCleanup', {})).body.removed, 0);
+    assert.equal((await call('/status')).body.capacity.activeJobs, 0);
+  }
+  await checkReceipts(request);
+  await stop();
+  await checkReceipts(await start());
+});
+
 test('P0-10: createBrowserUpdates rejects non-v2 heartbeat with structured BRIDGE_PROTOCOL_MISMATCH payload', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'guthon-bu-m2-'));
   try {

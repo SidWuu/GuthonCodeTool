@@ -113,8 +113,8 @@ def error_recovery_actions(tool_name, arguments, error, mutation=None):
                     recovery_action(
                         "inspect-operation",
                         "查看原上传操作回执",
-                        "api_get_api_operation",
-                        {"workspaceKey": workspace_key, "operationId": op_id},
+                        "source_status",
+                        {"workspaceKey": workspace_key, "action": "get_api_operation", "args": {"operationId": op_id}},
                         safe_to_retry=True,
                     )
                 )
@@ -123,8 +123,8 @@ def error_recovery_actions(tool_name, arguments, error, mutation=None):
                 recovery_action(
                     "inspect-status",
                     "核对本地源码状态后重新审阅上传",
-                    "api_get_api_status",
-                    {"workspaceKey": workspace_key},
+                    "source_status",
+                    {"workspaceKey": workspace_key, "action": "get_api_status"},
                     safe_to_retry=True,
                 )
             )
@@ -132,7 +132,7 @@ def error_recovery_actions(tool_name, arguments, error, mutation=None):
 
     if tool_name in {"create_procedure_function", "sync_database_structure", "platform_request"}:
         if op_id or idem_key:
-            lookup = {"workspaceKey": workspace_key}
+            lookup = {}
             if op_id:
                 lookup["operationId"] = op_id
             elif idem_key:
@@ -141,8 +141,8 @@ def error_recovery_actions(tool_name, arguments, error, mutation=None):
                 recovery_action(
                     "inspect-operation",
                     "只读查询原操作回执，核实平台状态前禁止重放",
-                    "api_get_api_operation",
-                    lookup,
+                    "source_status",
+                    {"workspaceKey": workspace_key, "action": "get_api_operation", "args": lookup},
                     safe_to_retry=True,
                 )
             )
@@ -151,15 +151,15 @@ def error_recovery_actions(tool_name, arguments, error, mutation=None):
                 recovery_action(
                     "inspect-history",
                     "查看近期 API 操作记录以确认是否已落盘",
-                    "api_get_api_history",
-                    {"workspaceKey": workspace_key, "limit": 20},
+                    "source_status",
+                    {"workspaceKey": workspace_key, "action": "get_api_history", "args": {"limit": 20}},
                     safe_to_retry=True,
                 )
             )
         return actions
 
     if tool_name == "apply_page_lifecycle":
-        lookup = {"workspaceKey": workspace_key}
+        lookup = {}
         if op_id:
             lookup["operationId"] = op_id
         elif idem_key:
@@ -168,8 +168,8 @@ def error_recovery_actions(tool_name, arguments, error, mutation=None):
             recovery_action(
                 "inspect-page-lifecycle",
                 "查询整页原操作回执，未知状态禁止重放",
-                "api_get_page_lifecycle_operation",
-                lookup,
+                "platform_query",
+                {"workspaceKey": workspace_key, "action": "get_page_lifecycle_operation", "args": lookup},
                 safe_to_retry=True,
             )
         )
@@ -178,8 +178,8 @@ def error_recovery_actions(tool_name, arguments, error, mutation=None):
                 recovery_action(
                     "resume-page-lifecycle",
                     "恢复查询整页平台回执（不重发写入）",
-                    "api_resume_page_lifecycle_operation",
-                    {"workspaceKey": workspace_key, "operationId": op_id},
+                    "platform_prepare",
+                    {"workspaceKey": workspace_key, "action": "resume_page_lifecycle_operation", "args": {"operationId": op_id}},
                     safe_to_retry=True,
                 )
             )
@@ -192,8 +192,8 @@ def error_recovery_actions(tool_name, arguments, error, mutation=None):
                 recovery_action(
                     "verify-module-upload",
                     "只读回读核对模块参数上传结果（不重发保存）",
-                    "api_verify_module_parameter_upload",
-                    {"workspaceKey": workspace_key, "operationId": plan_id},
+                    "platform_prepare",
+                    {"workspaceKey": workspace_key, "action": "verify_module_parameter_upload", "args": {"operationId": plan_id}},
                     safe_to_retry=True,
                 )
             )
@@ -202,8 +202,8 @@ def error_recovery_actions(tool_name, arguments, error, mutation=None):
                 recovery_action(
                     "inspect-history",
                     "核对模块参数上传记录与预览状态",
-                    "api_get_api_history",
-                    {"workspaceKey": workspace_key, "limit": 20},
+                    "source_status",
+                    {"workspaceKey": workspace_key, "action": "get_api_history", "args": {"limit": 20}},
                     safe_to_retry=True,
                 )
             )

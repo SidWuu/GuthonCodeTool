@@ -53,9 +53,12 @@ test('root window registers dirty buffers and watchers for both workspaces but s
 
 test('old status and session requests cannot merge into a new toolHome with the same key',async t=>{
   const {ToolProcessClient}=require('../src/tool-process-client');
-  let tool={toolHome:'/old',toolPath:'/runtime'},updates=0;const pending=[];
+  let tool={toolHome:'/old',toolPath:'/runtime'},updates=0,sourceCount=2;const pending=[];
   t.mock.method(ToolProcessClient.prototype,'request',async(current,_command,args,key,input)=>{
-    if(args[0]==='status' && input?.summaryOnly)return {ok:true,checkoutPath:'/same/checkout',settings:{},summary:{sourceCount:99}};
+    if(args[0]==='status' && input?.summaryOnly){
+      assert.equal(current.toolHome,'/new');
+      return {ok:true,checkoutPath:'/same/checkout',settings:{},summary:{sourceCount,changedCount:null},summaryComplete:false};
+    }
     if(args[0]==='status' || args[0]==='session')return new Promise(resolve=>pending.push({home:current.toolHome,action:args[0],key,resolve}));
     throw Error('unexpected request '+args[0]);
   });
@@ -79,6 +82,11 @@ test('old status and session requests cannot merge into a new toolHome with the 
   assert.equal((await newStatus).summary.sourceCount,2);assert.equal((await newSession).session.userName,'new');
   assert.equal((await duplicateStatus).summary.sourceCount,2);assert.equal((await duplicateSession).session.userName,'new');
   const summary=await api.readProjectSummary('same');assert.equal(summary.summary.sourceCount,2);assert.equal(summary.summaryComplete,true);
+  sourceCount=99;
+  const changed=await api.readProjectSummary('same');
+  assert.equal(changed.summary.sourceCount,99);
+  assert.equal(changed.summary.changedCount,null);
+  assert.equal(changed.summaryComplete,false);
   assert.equal(updates,1);assert.equal(pending.length,4);
 });
 

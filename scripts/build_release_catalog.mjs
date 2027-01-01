@@ -13,10 +13,22 @@ if (args.length !== 4 || args[0] !== '--release-dir' || args[2] !== '--version' 
 const root = fs.realpathSync(args[1]), version = args[3];
 const nexusArchive = readArchive(path.join(root, ASSETS.nexus));
 const bridgeArchive = readArchive(path.join(root, ASSETS.bridge));
+const scriptArchive = readArchive(path.join(root, ASSETS.script));
+const scriptVersion = scriptArchive.get('VERSION');
+const backend = archiveJson(scriptArchive, 'BUILD_INFO.json');
+if (!scriptVersion || scriptVersion.directory || scriptVersion.size > 128
+    || scriptVersion.data().toString('utf8').trim() !== version || backend?.component !== 'tool-backend'
+    || typeof backend.buildId !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(backend.buildId)) {
+  throw new Error('Packaged backend identity does not match the release');
+}
 const nexus = archiveJson(nexusArchive, 'extension/package.json');
 const tool = archiveJson(nexusArchive, 'extension/tool-version.json');
 const bridge = archiveJson(bridgeArchive, 'extension/manifest.json');
-if (nexus.publisher + '.' + nexus.name !== NEXUS_ID || tool.version !== version || bridge.version !== version) throw new Error('Packaged component identities or versions differ from the release');
+// A verified, unchanged browser archive can retain its own tracked version.
+const browser = require('../plugins/GuthonBridge/extension/manifest.json');
+if (nexus.publisher + '.' + nexus.name !== NEXUS_ID || tool.version !== version
+    || bridge.name !== browser.name || bridge.manifest_version !== browser.manifest_version
+    || (bridge.version !== version && bridge.version !== browser.version)) throw new Error('Packaged component identities or versions differ from the release');
 const assets = {};
 const publishedFiles = { assets: fs.readdirSync(root, { withFileTypes: true }).map(file => ({ name: file.name })) };
 for (const name of releaseAssetNames(publishedFiles)) {
@@ -32,7 +44,7 @@ try {
   extractArchive(new Map([...nexusArchive].filter(([name]) => name.startsWith('extension/'))), nexusDir, 'extension/');
   extractArchive(bridgeArchive, bridgeDir, 'extension/');
   const catalog = { schemaVersion: 1, channel: 'stable', releaseVersion: version,
-    components: { tool: { version, pythonMinimum: '3.12' },
+    components: { tool: { version, pythonMinimum: '3.12', buildId: backend.buildId },
       nexus: { id: NEXUS_ID, version: nexus.version, vscodeEngine: nexus.engines.vscode,
         buildId: packageFingerprint(nexusFiles(nexusDir)) },
       bridge: { version: bridge.version, protocolVersion: 2,
@@ -41,4 +53,4 @@ try {
 } finally {
   fs.rmSync(temporary, { recursive: true, force: true });
 }
-console.log('Generated release catalog from packaged VSIX and Chrome metadata');
+console.log('Generated release catalog from packaged Python, VSIX and Chrome metadata');

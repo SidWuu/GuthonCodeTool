@@ -186,6 +186,41 @@ def _workspace(config, key, item, legacy):
     return result
 
 
+def _conflicting_indices(workspaces, *, legacy):
+    """Index this snapshot only. Keep the first conflicting pair for diagnostic order."""
+    owners = {}
+    folded = {}
+    identifiers = {}
+    first = {}
+
+    def record(left, right):
+        if left == right:
+            return
+        pair = (left, right) if left < right else (right, left)
+        for index in pair:
+            if index not in first or pair < first[index]:
+                first[index] = pair
+
+    for index, item in enumerate(workspaces):
+        if legacy:
+            record(identifiers.setdefault(item['id'], index), index)
+        paths = [item['root'], item['contextDir'], item['runtimeDir'], item['docsDir']]
+        paths.extend(source['path'] for source in item['sourceRoots'])
+        for path in paths:
+            # Exact matches are case-folded on every host. Parent containment
+            # uses native Path equality, just like the provider path checks.
+            record(folded.setdefault(str(path).casefold(), index), index)
+            owners.setdefault(path, set()).add(index)
+
+    for path, children in owners.items():
+        for parent in path.parents:
+            if parent in owners:
+                for owner in owners[parent]:
+                    for child in children:
+                        record(owner, child)
+    return sorted(first, key=lambda index: (first[index], index))
+
+
 def list_workspaces(config, *, errors=None, strict=False):
     result = []
     diagnostics = errors if errors is not None else []
@@ -200,18 +235,15 @@ def list_workspaces(config, *, errors=None, strict=False):
                 diagnostic['name'] = name.strip()
             diagnostics.append(diagnostic)
     invalid = set()
-    for index, left in enumerate(result):
-        for right in result[index+1:]:
-            a = [left['root'], left['contextDir'], left['runtimeDir'], left['docsDir'], *[x['path'] for x in left['sourceRoots']]]
-            b = [right['root'], right['contextDir'], right['runtimeDir'], right['docsDir'], *[x['path'] for x in right['sourceRoots']]]
-            overlap = any(str(x).casefold() == str(y).casefold() or x in y.parents or y in x.parents for x in a for y in b)
-            duplicate_id = config.get('_configuration', {}).get('format') == 'legacy-yaml' and left['id'] == right['id']
-            if overlap or duplicate_id:
-                for item in (left, right):
-                    if item['workspaceKey'] not in invalid:
-                        diagnostics.append({'workspaceKey': item['workspaceKey'], 'name': item['name'], 'code': 'CONFIG_AMBIGUOUS',
-                                            'message': 'Workspace identities or storage paths overlap'})
-                        invalid.add(item['workspaceKey'])
+    if len(result) > 1:
+        legacy = config.get('_configuration', {}).get('format') == 'legacy-yaml'
+        for index in _conflicting_indices(result, legacy=legacy):
+            item = result[index]
+            if item['workspaceKey'] in invalid:  # YAML keys 1 and "1" share a public ID.
+                continue
+            diagnostics.append({'workspaceKey': item['workspaceKey'], 'name': item['name'], 'code': 'CONFIG_AMBIGUOUS',
+                                'message': 'Workspace identities or storage paths overlap'})
+            invalid.add(item['workspaceKey'])
     if strict and diagnostics:
         raise SystemExit('; '.join(x['workspaceKey'] + ': ' + x['message'] for x in diagnostics))
     return [item for item in result if item['workspaceKey'] not in invalid]
@@ -275,14 +307,14 @@ def require_workspace_binding(workspace, expected):
     return current
 
 
-def workspace_index_state(workspace):
+def workspace_index_state(workspace, *, include_generation=False):
     if workspace['sourceMode'] != 'api':
         from common.legacy_workspace_state import workspace_index_state as legacy_index_state
         return legacy_index_state(workspace)
     from providers.api.index import health
 
     path = workspace["indexPath"]
-    state = health(workspace)
+    state = health(workspace, include_generation=include_generation)
     return {
         "path": str(path),
         **state,

@@ -1,47 +1,30 @@
-"""Record API progress with allowlisted source sync parameters."""
+"""Per-operation timings. Never log source text, credentials, paths or parameter values."""
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-import json
 import re
 import sys
+from threading import Lock
 import time
 from urllib.error import HTTPError, URLError
+from common.operation_control import OperationCancelled
 
 _current = ContextVar("api_progress", default=None)
 _output = ContextVar("api_progress_output", default=None)
 _ACTIONS = {
     "pull": "更新源码", "scope-apply": "更新源码范围", "refresh": "更新指定源码",
-    "upload": "上传源码", "verify-upload": "回读核对上传", "create-function": "创建过程函数",
-    "module-parameters-sync": "同步模块参数清单", "module-parameter-load": "读取模块参数详情", "module-upload": "上传模块参数",
+    "upload": "上传源码", "upload-reviewed": "上传已审阅源码", "verify-upload": "回读核对上传",
+    "create-function": "创建过程函数", "module-parameters-sync": "同步模块参数清单",
+    "module-parameter-load": "读取模块参数详情", "module-upload": "上传模块参数",
+    "index": "重建索引", "index-repair": "修复索引",
 }
-_SYNC_REQUEST_FIELDS = {
-    f"/develop/vscode/source/download/{name}.htm": fields
-    for name, fields in {
-        "getModulePages": ("systemId",),
-        "getNextPage": ("guid",),
-        "getSystemScripts": (),
-        "getProcedures": ("dataSourceId",),
-        "getTables": ("dataSourceId",),
-        "getViews": ("dataSourceId",),
-        "getOtherConfig": (),
-        "getSkills": (),
-        "getModuleTree": (),
-        "getModulePage": ("pageId",),
-        "getProcFun": ("procedureId", "funId"),
-        "getTable": ("tableId", "dataSourceId"),
-        "getView": ("viewId", "dataSourceId"),
-        "getSystemScript": ("systemId", "scriptType"),
-    }.items()
+_SAVE_ENDPOINTS = {
+    "/develop/vscode/source/upload/" + name + ".htm"
+    for name in ("commitProcFun", "commitModulePage", "commitTable", "commitView", "commitSystemScript")
+} | {
+    "/develop/dev/models/savePageModuleXml.htm", "/develop/procedure/admin/saveFunInfo.htm",
+    "/develop/dev/models/config/version/checkOut.htm", "/develop/dev/models/config/saveConfigContext.htm",
 }
-_SYNC_REQUEST_FIELDS.update({
-    "/develop/systems/apps/developSystemList.htm": (),
-    "/develop/systems/datasource/list.htm": (),
-    "/develop/dev/models/config/getConfigs.htm": ("systemId", "tempId", "flName"),
-    "/develop/dev/models/config/getConfig.htm": ("systemId", "configId"),
-    "/develop/dev/pages/getPageModuleXml.htm": ("pageId",),
-    "/develop/dev/pages/getPageBaseInfo.htm": ("pageId",),
-})
 
 
 @contextmanager
@@ -54,7 +37,8 @@ def output_to(write):
 
 
 def emit(message):
-    if _current.get() is None:
+    state = _current.get()
+    if state is None or state.inline:
         return
     line = "[谷神 API] " + message
     write = _output.get()
@@ -64,61 +48,151 @@ def emit(message):
         write(line)
 
 
+def _code(error, fallback):
+    code = getattr(error, "error_code", None) or getattr(error, "code", "")
+    return code if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{2,63}", code) else fallback
+
+
+class _Timings:
+    def __init__(self, action, inline):
+        self.action = action
+        self.inline = inline
+        self.start = self.since = time.monotonic_ns()
+        self.current = "准备"
+        self.durations = {}
+        self.requests = {}
+        self.lock = Lock()
+        self.identifier = ""
+        self.candidates = self.changed_bytes = self.submitted_bytes = 0
+        self.index = ""
+
+    def advance(self, label):
+        now = time.monotonic_ns()
+        self.durations[self.current] = self.durations.get(self.current, 0) + now - self.since
+        self.current, self.since = label, now
+
+    def summary(self):
+        self.advance("完成")
+        elapsed = (self.since - self.start) // 1000
+        fields = [f"{label}{duration // 1000}" for label, duration in self.durations.items()]
+        if self.index:
+            fields.append(self.index)
+        fields.append(f"候选{self.candidates} 写入{self.changed_bytes}B")
+        if self.submitted_bytes:
+            fields.append(f"提交{self.submitted_bytes}B")
+        if self.requests:
+            # Requests may overlap. Their sum is not wall time.
+            fields.append("请求(次/累计/最长) " + " ".join(
+                f"{endpoint}={count}/{total // 1000}/{maximum // 1000}"
+                for endpoint, (count, total, maximum) in sorted(self.requests.items())))
+        return f"计时 {self.identifier or self.action} 总{elapsed}μs " + " ".join(fields)
+
+
 @contextmanager
-def operation(workspace_key, action):
+def operation(workspace_key, action, *, response=None):
     label = _ACTIONS.get(action)
     if label is None and action != "status":
         yield
         return
-    token = _current.set({"seen": set()})
-    started = time.monotonic()
+    # These commands have no progress stream in older hosts. Keep stderr
+    # silent and attach a single volatile measurement to the response only.
+    inline = response is not None and action in {"upload-reviewed", "index", "index-repair"}
+    state = _Timings(action, inline)
+    token = _current.set(state)
+    failure = None
     try:
         if label:
-            emit(f"开始{label} · {workspace_key}")
+            emit(f"开始{label}")
         yield
-    except Exception as error:
+    except (Exception, SystemExit, OperationCancelled) as error:
+        failure = error
         if label:
-            code = getattr(error, "code", "API_OPERATION_FAILED")
-            emit(f"处理失败 · {code if re.fullmatch(r'[A-Z][A-Z0-9_]{2,63}', str(code)) else 'API_OPERATION_FAILED'}")
+            emit("处理失败 · " + _code(error, "API_OPERATION_FAILED"))
         raise
     finally:
-        if label:
-            emit(f"处理结束 · 耗时 {round((time.monotonic() - started) * 1000)} ms")
-        _current.reset(token)
+        try:
+            if inline:
+                summary = state.summary()
+                if failure is None:
+                    response["timing"] = summary
+                elif isinstance(getattr(failure, "details", None), (dict, type(None))):
+                    failure.details = {**(getattr(failure, "details", None) or {}), "timing": summary}
+            elif label:
+                emit(state.summary())
+        finally:
+            _current.reset(token)
+
+
+def stage(label):
+    state = _current.get()
+    if state is not None:
+        state.advance(label)
 
 
 @contextmanager
 def phase(label):
-    started = time.monotonic()
-    emit(f"开始{label}")
+    stage(label)
     try:
         yield
     finally:
-        emit(f"{label}结束 · 耗时 {round((time.monotonic() - started) * 1000)} ms")
+        stage("其他")
+
+
+def index_route(route, *, default=False):
+    state = _current.get()
+    if state is not None and (not default or not state.index):
+        state.index = route
+
+
+def changed_bytes(count):
+    state = _current.get()
+    if state is not None:
+        state.changed_bytes += count
+
+
+def submitted_bytes(count):
+    state = _current.get()
+    if state is not None:
+        state.submitted_bytes += count
+
+
+def show_local_progress():
+    state = _current.get()
+    return state is not None and state.action in {"pull", "refresh", "scope-apply"}
+
+
+def receipt(record):
+    state = _current.get()
+    if state is None:
+        return
+    identifier = record.get("operationId")
+    if state.identifier and identifier != state.identifier:
+        return
+    if isinstance(identifier, str) and re.fullmatch(r"[a-f0-9]{32}", identifier):
+        state.identifier = identifier
+        paths = record.get("paths")
+        if isinstance(paths, list):
+            state.candidates = len(paths)
+        elif type(record.get("downloadedFiles")) is int:
+            state.candidates = record["downloadedFiles"]
 
 
 @contextmanager
 def request(path, *, params=None, form=None):
-    # Log only the fields used by approved source reads, never raw query or form data.
-    native_page = path in {"/develop/dev/pages/getPageModuleXml.htm", "/develop/dev/pages/getPageBaseInfo.htm", "/develop/dev/models/savePageModuleXml.htm"}
-    if _current.get() is None or not (native_page or re.fullmatch(r"/develop/(?:vscode/source/(?:download|upload)/|procedure/admin/|systems/(?:apps|datasource)/|dev/models/config/(?:version/)?)[A-Za-z]+\.htm", path)):
+    from .client import READ_ENDPOINTS
+
+    state = _current.get()
+    if state is None or (path not in _SAVE_ENDPOINTS and
+                         (path not in READ_ENDPOINTS or path.startswith("/develop/login/"))):
         yield
         return
-    started = time.monotonic()
-    fields = _SYNC_REQUEST_FIELDS.get(path)
-    if fields is None:
-        emit("发起平台请求 · " + path)
-    else:
-        method = "GET" if form is None else "POST"
-        sent = (params if form is None else form) or {}
-        details = {field: sent[field] for field in fields if type(sent.get(field)) in (str, int)}
-        encoded = json.dumps(details, ensure_ascii=False, separators=(",", ":"))
-        emit(f"发起平台请求 · {method} {path} · {encoded}")
+    method = "GET" if form is None else "POST"
+    endpoint = method + "/" + path.rsplit("/", 1)[-1].removesuffix(".htm")
+    started = time.monotonic_ns()
     try:
         yield
     except Exception as error:
-        code = getattr(error, "code", "API_REQUEST_FAILED")
-        details = [path, code if re.fullmatch(r"[A-Z][A-Z0-9_]{2,63}", str(code)) else "API_REQUEST_FAILED"]
+        details = [path, _code(error, "API_REQUEST_FAILED")]
         cause = error.__cause__
         if isinstance(cause, HTTPError):
             details.append(f"HTTP {cause.code}")
@@ -130,27 +204,12 @@ def request(path, *, params=None, form=None):
                     value = getattr(reason, field, None)
                     if type(value) is int:
                         details.append(f"{field}={value}")
-        details.append(f"耗时 {round((time.monotonic() - started) * 1000)} ms")
+        details.append(f"耗时 {round((time.monotonic_ns() - started) / 1_000_000)} ms")
         emit("平台请求未完成 · " + " · ".join(details))
         raise
-    else:
-        emit(f"收到平台成功应答 · {path} · {round((time.monotonic() - started) * 1000)} ms")
-
-
-def receipt(record):
-    state = _current.get()
-    if state is None:
-        return
-    operation_id = record.get("operationId", "")
-    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", operation_id):
-        return
-    rows = [("", record.get("stage"))] + [
-        (row.get("path", ""), row.get("stage")) for row in record.get("results", [])
-    ]
-    for path, stage in rows:
-        if not isinstance(stage, str) or not re.fullmatch(r"[A-Z_]{1,64}", stage):
-            continue
-        event = (operation_id, path, stage)
-        if event not in state["seen"]:
-            state["seen"].add(event)
-            emit(f"已记录阶段 · {operation_id} · {stage}" + (" · " + json.dumps(path, ensure_ascii=False) if path else ""))
+    finally:
+        duration = time.monotonic_ns() - started
+        # Parallel download workers share this operation's counters.
+        with state.lock:
+            count, total, maximum = state.requests.get(endpoint, (0, 0, 0))
+            state.requests[endpoint] = count + 1, total + duration, max(maximum, duration)

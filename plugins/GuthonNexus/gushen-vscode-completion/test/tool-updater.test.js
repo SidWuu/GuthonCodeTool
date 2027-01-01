@@ -438,3 +438,64 @@ test('update errors release the recovered lock and allow a later check',async t=
   await assert.rejects(withUpdateLock(root,async()=>{throw new Error('fixture failed');}),/fixture failed/);assert(!fs.existsSync(lock));
   assert.equal(await withUpdateLock(root,async()=> 'next check'),'next check');
 });
+
+test('a same-size replacement with the original mtime cannot reuse an old application probe', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'guthon-replaced-'));
+  t.after(() => fs.rmSync(root, {recursive:true,force:true}));
+  const file = path.join(root, 'tool'), stamp = new Date('2026-01-01T00:00:00Z');
+  function replace(body) {
+    fs.writeFileSync(file + '.next', body);
+    fs.utimesSync(file + '.next', stamp, stamp);
+    fs.renameSync(file + '.next', file);
+  }
+  let probes = 0;
+  const probe = async () => { probes++; return {stdout: JSON.stringify({version:fs.readFileSync(file, 'utf8')})}; };
+  replace('0.4.9');
+  const first = fs.statSync(file);
+  assert.equal(await detectCurrentVersion(root, root, file, probe), '0.4.9');
+  replace('0.5.0');
+  assert.equal(first.mtimeMs, fs.statSync(file).mtimeMs);
+  assert.equal(first.size, fs.statSync(file).size);
+  assert.equal(await detectCurrentVersion(root, root, file, probe), '0.5.0');
+  assert.equal(probes, 2);
+});
+
+test('changing the application during version discovery does not persist the stale result', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'guthon-changing-'));
+  t.after(() => fs.rmSync(root, {recursive:true,force:true}));
+  const file = path.join(root, 'tool');
+  fs.writeFileSync(file, 'original');
+  await assert.rejects(detectCurrentVersion(root,root,file,async()=>{
+    fs.writeFileSync(file,'different');
+    return {stdout:'{"version":"0.4.26"}'};
+  }), /探测期间/);
+  assert.equal(fs.existsSync(path.join(root,'version-cache')),false);
+  assert.equal(await detectCurrentVersion(root,root,file,async()=>({stdout:'{"version":"0.5.0"}'})), '0.5.0');
+});
+
+test('a Windows onedir update also invalidates the probe when only the bundled metadata changes', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'guthon-onedir-'));
+  t.after(() => fs.rmSync(root,{recursive:true,force:true}));
+  const tool = path.join(root,'GuthonCodeTool.exe'), data = path.join(root, '_internal');
+  fs.mkdirSync(data);
+  fs.writeFileSync(tool,'fixed launcher');
+  fs.writeFileSync(path.join(data,'VERSION'),'0.5.0');
+  const info = path.join(data,'BUILD_INFO.json');
+  const { detectCurrentBackend } = require('../src/tool-updater');
+  let probes=0;
+  const probe = async () => {
+    probes++;
+    const version=fs.readFileSync(path.join(data,'VERSION'),'utf8');
+    return {stdout:JSON.stringify({version,...JSON.parse(fs.readFileSync(info,'utf8'))})};
+  };
+  for (const digit of ['1','2']) {
+    const buildId='sha256:'+digit.repeat(64);
+    fs.writeFileSync(info+'.next',JSON.stringify({buildId}));
+    fs.renameSync(info+'.next',info);
+    const found = await Promise.all([detectCurrentBackend(root,root,tool,probe),detectCurrentBackend(root,root,tool,probe)]);
+    assert.deepEqual(found,[{version:'0.5.0',buildId},{version:'0.5.0',buildId}]);
+  }
+  fs.writeFileSync(path.join(data,'VERSION'),'0.5.10');
+  assert.equal(await detectCurrentVersion(root,root,tool,probe),'0.5.10');
+  assert.equal(probes,3);
+});

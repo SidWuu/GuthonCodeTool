@@ -123,6 +123,13 @@ class DatabaseSourceMergeTest(unittest.TestCase):
         self.assertEqual([], conflicts)
         self.assertEqual({"fieldId": "CODE", "width": 100, "isTrimValue": 0}, self.fields(json.loads(result))[0])
 
+    def test_repeated_service_statements_merge_once_each(self):
+        sources = [json.dumps({"pageId": "PG-SERVICE", "pageType": 0, "compScript": script})
+                   for script in ("a();\na();\na();\n", "local();\na();\na();\n", "a();\nremote();\na();\n")]
+        content, conflicts = merge_database_source(*sources, page_type="0")
+        self.assertEqual(conflicts, [])
+        self.assertEqual(json.loads(content)["compScript"], "local();\nremote();\na();\n")
+
     def test_procedures_and_service_scripts_merge_disjoint_lines(self):
         base, local, remote = "a();\nb();\nc();\n", "local();\nb();\nc();\n", "a();\nb();\nremote();\n"
         merged, conflicts = merge_database_source(base, local, remote)

@@ -740,6 +740,10 @@ document.getElementById("pairBridgeBtn").addEventListener("click", async () => {
     if (!/^[a-f0-9]{64}$/.test(token)) throw new Error("请粘贴 Nexus 复制的完整配对令牌");
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("端口必须在 1 到 65535 之间");
     await chrome.storage.local.set({ guthonBridgeToken: token, guthonBridgePort: port });
+    bridgeConnected = false;
+    popupWorkspaceKey = "";
+    outputDirEl.value = "";
+    ++inspection;
     const result = await chrome.runtime.sendMessage({ type: "bridge-health" });
     renderComponentBanner(result?.componentState, result);
     renderCapacityMetrics(result);

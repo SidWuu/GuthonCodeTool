@@ -31,7 +31,8 @@ ASSERTION_TYPES = {
 }
 TRUNCATION_VALUES = {"none", "rows", "cell", "unknown"}
 CASE_LEVELS = {"query", "platform-result"}
-ENVIRONMENTS = {"dev", "test"}
+TEST_ENVIRONMENTS = {"dev", "test"}
+ENVIRONMENTS = TEST_ENVIRONMENTS | {"prod"}
 ENGINES = {"mysql", "postgresql", "oracle"}
 VALIDATION_SCOPES = {"diagnosis-only", "full"}
 CONFIG_FIELDS = {"schemaVersion", "connections", "expectedIdentities", "databaseTests", "profiles"}
@@ -155,6 +156,15 @@ def validate_config(config: dict) -> dict:
             if target["id"] in seen:
                 raise ArtifactError("CONFIG_INVALID", f"工作区 {workspace_key} 的 target ID 重复: {target['id']}")
             seen.add(target["id"])
+        if any(target["environment"] == "prod" for target in targets):
+            production = set()
+            non_production = set()
+            for target in targets:
+                identity = identities[target["expectedIdentityRef"]]
+                key = (identity["engine"], identity["endpoint"].lower(), identity["database"].lower())
+                (production if target["environment"] == "prod" else non_production).add(key)
+            if production & non_production:
+                raise ArtifactError("ENVIRONMENT_MISMATCH", "生产库与开发、测试库不能共用同一数据库目标")
         defaults = workspace_config.get("defaults") or {}
         if not isinstance(defaults, dict):
             raise ArtifactError("CONFIG_INVALID", f"工作区 {workspace_key} 的 defaults 必须是对象")
@@ -165,10 +175,12 @@ def validate_config(config: dict) -> dict:
                 "CONFIG_INVALID",
                 f"工作区 {workspace_key} 的 diagnosisTargetId 不存在: {diagnosis_target_id}",
             )
+        if any(item["id"] == diagnosis_target_id and item["environment"] == "prod" for item in targets):
+            raise ArtifactError("CONFIG_INVALID", "生产库不能设为默认排查目标")
         by_environment = defaults.get("byEnvironment") or {}
         if not isinstance(by_environment, dict):
             raise ArtifactError("CONFIG_INVALID", f"工作区 {workspace_key} 的 byEnvironment 必须是对象")
-        unknown_environments = sorted(set(by_environment) - ENVIRONMENTS)
+        unknown_environments = sorted(set(by_environment) - TEST_ENVIRONMENTS)
         if unknown_environments:
             raise ArtifactError(
                 "CONFIG_INVALID",
@@ -237,6 +249,21 @@ def validate_connection(connection: Any, connection_id: str, identities: dict) -
         raise ArtifactError("CONFIG_INVALID", f"Oracle 连接必须配置 schema: {connection_id}")
 
 
+def same_database(left: dict, right: dict) -> bool:
+    """Match an explicit endpoint without conflating case-sensitive database names."""
+    return (left["engine"] == right["engine"] and left["endpoint"].lower() == right["endpoint"].lower()
+            and left["database"] == right["database"]
+            and (left.get("schema") or "") == (right.get("schema") or ""))
+
+
+def query_schema(target: dict, engine: str) -> str:
+    if engine == "mysql":
+        if target.get("schema") and target["schema"] != target["database"]:
+            raise ArtifactError("CROSS_DATABASE_DENIED", "MySQL 的 schema 必须与目标数据库一致")
+        return target["database"]
+    return target.get("schema") or ("public" if engine == "postgresql" else target["database"])
+
+
 def validate_target(target: Any, workspace_key: str, identities: dict, connections: dict | None = None) -> None:
     if not isinstance(target, dict):
         raise ArtifactError("CONFIG_INVALID", f"工作区 {workspace_key} 的 target 必须是对象")
@@ -260,7 +287,9 @@ def validate_target(target: Any, workspace_key: str, identities: dict, connectio
     if connection_ref and (connections is None or connection_ref not in connections):
         raise ArtifactError("CONNECTION_MISSING", f"target {target['id']} 的 connectionRef 不存在")
     if target["environment"] not in ENVIRONMENTS:
-        raise ArtifactError("CONFIG_INVALID", f"target {target['id']} 的 environment 仅允许 dev/test")
+        raise ArtifactError("CONFIG_INVALID", f"target {target['id']} 的 environment 仅允许 dev/test/prod")
+    if target["environment"] == "prod" and validation_scope != "diagnosis-only":
+        raise ArtifactError("BINDING_UNSUPPORTED", "生产库仅用于显式只读排查，不能用于正式验证")
     if target["access"] != "read-only":
         raise ArtifactError("UNSUPPORTED", f"target {target['id']} 首版仅允许 read-only")
     if not IDENTIFIER.fullmatch(str(target["database"])):
@@ -276,6 +305,7 @@ def validate_target(target: Any, workspace_key: str, identities: dict, connectio
     if identity_ref not in identities:
         raise ArtifactError("CONFIG_INVALID", f"target {target['id']} 的 expectedIdentityRef 不存在")
     identity = identities[identity_ref]
+    query_schema(target, identity["engine"])
     if identity["database"].lower() != str(target["database"]).lower():
         raise ArtifactError("ENVIRONMENT_MISMATCH", f"target {target['id']} 与环境身份的 database 不一致")
     identity_schema = str(identity.get("schema") or "")
@@ -368,7 +398,7 @@ def resolve_diagnosis_target(
         selection_source = "profile" if profile else "explicit-target"
     elif environment:
         if environment not in ENVIRONMENTS:
-            raise ArtifactError("CONFIG_INVALID", f"数据库环境仅允许 dev/test: {environment}")
+            raise ArtifactError("CONFIG_INVALID", f"数据库环境仅允许 dev/test/prod: {environment}")
         preferred = str((defaults.get("byEnvironment") or {}).get(environment) or "")
         matches = [
             target for target in targets
@@ -377,7 +407,8 @@ def resolve_diagnosis_target(
         selection_source = "environment-default" if preferred else "explicit-environment"
     else:
         preferred = str(defaults.get("diagnosisTargetId") or "")
-        matches = [target for target in targets if not preferred or target["id"] == preferred]
+        matches = [target for target in targets if target["environment"] in TEST_ENVIRONMENTS
+                   and (not preferred or target["id"] == preferred)]
         selection_source = "workspace-default" if preferred else "single-target"
     if not matches:
         detail = f", environment={environment}" if environment else ""
@@ -387,6 +418,8 @@ def resolve_diagnosis_target(
         ids = ", ".join(sorted(target["id"] for target in matches))
         raise ArtifactError("BINDING_AMBIGUOUS", f"多个数据库排查目标同时匹配: {ids}")
     target = matches[0]
+    if target["environment"] == "prod" and environment != "prod":
+        raise ArtifactError("ENVIRONMENT_UNVERIFIED", "生产库仅允许显式指定 --environment prod 的只读排查")
     if environment and target["environment"] != environment:
         raise ArtifactError(
             "ENVIRONMENT_MISMATCH",
@@ -431,7 +464,8 @@ def validate_plan(plan: dict, config: dict | None = None) -> dict:
                 "BINDING_UNSUPPORTED",
                 f"用例 {case.get('caseId', '?')} 不能使用 diagnosis-only target: {target['id']}",
             )
-        validate_case(case, target)
+        engine = config["expectedIdentities"][target["expectedIdentityRef"]]["engine"] if target else ""
+        validate_case(case, target, engine=engine)
         if case["caseId"] in case_ids:
             raise ArtifactError("ARTIFACT_INVALID", f"caseId 重复: {case['caseId']}")
         case_ids.add(case["caseId"])
@@ -440,7 +474,7 @@ def validate_plan(plan: dict, config: dict | None = None) -> dict:
     return plan
 
 
-def validate_case(case: Any, target: dict | None = None) -> None:
+def validate_case(case: Any, target: dict | None = None, *, engine: str = "") -> None:
     if not isinstance(case, dict):
         raise ArtifactError("ARTIFACT_INVALID", "测试用例必须是对象")
     allowed = {
@@ -485,13 +519,13 @@ def validate_case(case: Any, target: dict | None = None) -> None:
 
     step_ids: set[str] = set()
     for step in [*preconditions, *case["checks"]]:
-        validate_step(step, case["caseId"], target)
+        validate_step(step, case["caseId"], target, engine=engine)
         if step["id"] in step_ids:
             raise ArtifactError("ARTIFACT_INVALID", f"用例 {case['caseId']} 的步骤 ID 重复: {step['id']}")
         step_ids.add(step["id"])
 
 
-def validate_step(step: Any, case_id: str, target: dict | None) -> None:
+def validate_step(step: Any, case_id: str, target: dict | None, *, engine: str = "") -> None:
     if not isinstance(step, dict):
         raise ArtifactError("ARTIFACT_INVALID", f"用例 {case_id} 的步骤必须是对象")
     _reject_unknown(step, {"id", "sql", "assert"}, f"用例 {case_id} 步骤")
@@ -505,17 +539,17 @@ def validate_step(step: Any, case_id: str, target: dict | None) -> None:
         raise ArtifactError("ASSERTION_UNSUPPORTED", f"用例 {case_id} 步骤 {step['id']} 的断言不支持")
     validate_assertion(assertion)
     if target is not None:
-        validate_sql_scope(str(step["sql"]), target, case_id, str(step["id"]))
+        validate_sql_scope(str(step["sql"]), target, case_id, str(step["id"]), engine=engine)
 
 
-def validate_sql_scope(sql: str, target: dict, case_id: str, step_id: str) -> None:
+def validate_sql_scope(sql: str, target: dict, case_id: str, step_id: str, *, engine: str = "") -> None:
     try:
         found = table_references(sql)
     except ValueError as error:
         raise ArtifactError("QUERY_UNSUPPORTED", f"用例 {case_id} 步骤 {step_id}: {error}") from error
     if not found:
         raise ArtifactError("QUERY_UNSUPPORTED", f"用例 {case_id} 步骤 {step_id} 无法识别数据表")
-    expected = str(target.get("schema") or target["database"]).lower()
+    expected = query_schema(target, engine).lower()
     for reference in found:
         parts = reference.split(".")
         if len(parts) > 2 or (len(parts) == 2 and parts[0].lower() != expected):

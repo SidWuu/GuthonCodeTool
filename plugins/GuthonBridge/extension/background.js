@@ -368,8 +368,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return pending;
     }
     if (message?.type === "bridge-health") {
-      const componentState = await reportComponent();
+      const heartbeat = await reportComponent();
       const status = await bridgeRequest("/status");
+      // A reachable status endpoint does not establish protocol compatibility.
+      const componentState = heartbeat?.state === 'version-mismatch' ? heartbeat
+        : globalThis.GuthonBridgeComponents?.extractMismatch(status, heartbeat?.extensionVersion) || heartbeat;
+      if (componentState?.state === 'version-mismatch' || componentState?.state === 'offline') {
+        lastComponentState = componentState;
+        return { ...status, ok: false, code: componentState.code, message: componentState.error, componentState };
+      }
       return componentState ? { ...status, componentState } : status;
     }
     if (message?.type === "open-nexus") {

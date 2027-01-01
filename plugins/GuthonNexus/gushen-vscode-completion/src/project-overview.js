@@ -1,4 +1,5 @@
 const {ViewTree}=require('./view-tree');
+const {uploadPermission}=require('./workspace-source-upload');
 
 class ProjectOverview {
   constructor({vscode}) {
@@ -28,7 +29,7 @@ class ProjectOverview {
   }
   updateSummary(key,status) {
     const workspace=this.snapshot.workspaces.find(item=>item.workspaceKey===key);
-    if(!workspace || workspace.sourceMode==='database')return;
+    if(!workspace)return;
     const files=status.files || status.changes || [];
     const changed=status.summaryComplete===false ? null : status.summary?.changedCount ?? (Array.isArray(status.changes)?status.changes.length:null);
     const conflict=files.some(file=>file.inScope!==false && file.state==='CONFLICT');
@@ -69,10 +70,12 @@ class ProjectOverview {
     }
     if(row.kind==='project') {
       const w=row.workspace,summary=this.summaries.get(key),health=this.healthSummaries.get(key)?.health || w.health,mode=(w.sourceMode || 'api').toUpperCase();
-      if(w.configuration?.format!=='legacy-yaml')item.contextValue='guthonProject.project.'+mode.toLowerCase();
+      const reason=uploadPermission(w);
+      if(w.configuration?.format!=='legacy-yaml')item.contextValue='guthonProject.project.'+mode.toLowerCase()+(reason?'.uploadOff':'');
       const state=summary?.conflict?'有冲突':summary?.changed!=null?`${summary.changed} 修改`:w.executionReady===false?'此版本未接入': w.status==='FAILED'?'同步失败': '状态待检查';
       const descParts=[mode,state];
       const tooltipLines=[label,key,mode,w.root,w.index?.path].filter(Boolean);
+      if(reason)tooltipLines.push(reason);
       if(health && typeof health==='object') {
         const dialectVal=health.dialect?.dialect || (health.dialect ? '未确认' : '');
         if(dialectVal) {

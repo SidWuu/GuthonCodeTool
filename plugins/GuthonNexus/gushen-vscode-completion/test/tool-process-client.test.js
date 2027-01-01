@@ -12,6 +12,49 @@ readline.createInterface({input:process.stdin}).on('line', line => {
 });
 `;
 
+test('reviewed requests require the capability of the actual host before sending any bytes', async () => {
+  const { ToolJsonClient } = require('../src/tool-json-client');
+  const tool = { toolHome: '/fixture', toolPath: '/unused' };
+  const options = { requiredCapability: 'api-source-review-v1' };
+  const writes = [];
+  let supportsReview = false;
+  const client = new ToolProcessClient({ spawnProcess: () => {
+    const capabilities = supportsReview ? [options.requiredCapability] : [];
+    const code = fakeHost.replace('result:{command:', 'result:{ok:true,command:')
+      .replace('protocolVersion:1', 'protocolVersion:1,version:"0.5.0",capabilities:' + JSON.stringify(capabilities));
+    const child = spawn(process.execPath, ['-e', code], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const write = child.stdin.write.bind(child.stdin);
+    child.stdin.write = (data, ...args) => {
+      writes.push(JSON.parse(data).args[0]);
+      return write(data, ...args);
+    };
+    return child;
+  } });
+  const api = new ToolJsonClient({ getTool: async () => tool, processClient: client });
+  const catalog = () => api.run('projects.demo', 'api', ['systems', '--stdin'], {forScope:true}, options);
+  const unsupported = { code:'TOOLHOST_CAPABILITY_REQUIRED', dispatched:false, outcomeKnown:true };
+  try {
+    await assert.rejects(catalog(), unsupported);
+    assert.deepEqual(writes, []);
+    await api.run('projects.demo', 'api', ['status']);
+    await client.stop();
+    supportsReview = true;
+    assert.equal((await catalog()).ok, true);
+    await client.stop();
+    supportsReview = false;
+    await assert.rejects(catalog(), unsupported);
+    assert.deepEqual(writes, ['status', 'systems']);
+    assert.equal(client.hasPendingRequests, false);
+  } finally { await client.stop(); }
+});
+
+test('a request requiring a host capability never falls back to an unchecked CLI', async () => {
+  const { ToolJsonClient } = require('../src/tool-json-client');
+  const api = new ToolJsonClient({getTool:async()=>({toolHome:'/fixture',toolPath:'/unused'}),spawnProcess:assert.fail});
+  await assert.rejects(api.run('projects.demo', 'api', ['scope-save'], {}, {requiredCapability:'api-source-review-v1'}),
+    {code:'TOOLHOST_CAPABILITY_REQUIRED', dispatched:false, outcomeKnown:true});
+});
+
 test('ToolHost receives the installed dependency environment explicitly', async () => {
   let environment;
   const client = new ToolProcessClient({ env: { PATH: '/old-parent', KEEP: 'preserved' }, spawnProcess: (_exe, _args, options) => {
@@ -347,4 +390,146 @@ test('queue timeout rejects unsent work without killing or replaying the active 
     assert.equal(starts,1);
     assert.match(logs.join(''),/请求排队/);
   } finally {await client.stop();}
+});
+
+test('stopping and replacing a ToolHost discards the previous runtime identity and capabilities', async t => {
+  let boots = 0;
+  const client = new ToolProcessClient({spawnProcess() {
+    const identity = boots++ === 0
+      ? 'version:"0.5.0",buildId:"candidate",capabilities:["cancel-index-v1","lint-structured-v1"]'
+      : 'version:"0.4.26",capabilities:["cancel-index-v1"]';
+    const host = fakeHost.replace('protocolVersion:1', 'protocolVersion:1,' + identity);
+    return spawn(process.execPath, ['-e', host], {stdio:['pipe','pipe','pipe']});
+  }});
+  t.after(() => client.stop());
+  const tool = {mode:'packaged',toolHome:'/fixture/home',toolPath:'/fixture/new'};
+  await client.request(tool, 'workspaces');
+  assert.equal(client.backendBuildId, 'candidate');
+  await client.stop();
+  assert.equal(client.backendVersion, undefined);
+  assert.equal(client.backendBuildId, undefined);
+  assert.equal(client.capabilities.size, 0);
+  assert.deepEqual(client.runtimeMetadata(tool), {});
+  const previous = {...tool,toolPath:'/fixture/old'};
+  await client.request(previous, 'workspaces');
+  assert.deepEqual(client.runtimeMetadata(previous), {
+    toolVersion:'0.4.26',buildId:undefined,capabilities:['cancel-index-v1'],
+  });
+  for (const changed of [tool, {...previous,toolHome:'/other'}, {...previous,env:{PATH:'/changed'}},
+    {...previous,toolEntry:'new.pyz'}, {...previous,developmentVersion:'0.5.0'}]) {
+    assert.deepEqual(client.runtimeMetadata(changed), {});
+  }
+  const child = client.child;
+  const closed = new Promise(resolve => child.once('close', resolve));
+  child.stdin.end();
+  await closed;
+  assert.equal(client.backendVersion, undefined);
+  assert.equal(client.backendBuildId, undefined);
+  assert.equal(client.capabilities.size, 0);
+  assert.deepEqual(client.runtimeMetadata(previous), {});
+});
+
+test('legacy runtime discovery obtains a missing build from the same host and does not mix versions', async t => {
+  const tool = {mode:'packaged',toolHome:'/fixture/home',toolPath:'/fixture/old'};
+  const buildId = 'sha256:' + 'a'.repeat(64);
+  for (const returned of ['0.4.26','0.5.0']) {
+    const host = fakeHost.replace('protocolVersion:1', 'protocolVersion:1,version:"0.4.26",capabilities:["cancel-index-v1"]')
+      .replace('result:{command:request.command,kind:request.requestKind}', 'result:' + JSON.stringify({version:returned,buildId}));
+    const client = new ToolProcessClient({spawnProcess:() => spawn(process.execPath,['-e',host],{stdio:['pipe','pipe','pipe']})});
+    t.after(() => client.stop());
+    await client.request(tool,'workspaces');
+    assert.equal(client.runtimeMetadata(tool).buildId, undefined);
+    if (returned === '0.4.26') {
+      const confirmed = await client.confirmRuntime(tool);
+      assert.deepEqual(confirmed,{toolVersion:returned,buildId,capabilities:['cancel-index-v1']});
+      assert.deepEqual(await client.confirmRuntime(tool),confirmed);
+      assert.equal(client.sequence,2,'repeated discovery uses the same confirmed build');
+    } else {
+      await assert.rejects(client.confirmRuntime(tool),/版本.*不一致/);
+      assert.equal(client.backendBuildId,undefined);
+    }
+    assert.deepEqual(await client.confirmRuntime({...tool,toolHome:'/different'}),{});
+    assert.equal(client.sequence,2);
+  }
+});
+
+test('a delayed version from a stopped host cannot update the replacement', async t => {
+  const tool={mode:'packaged',toolHome:'/fixture',toolPath:'/previous'};
+  const next={...tool,toolPath:'/current'};
+  const client = new ToolProcessClient({spawnProcess: exe => {
+    const info = exe === tool.toolPath ? 'version:"0.4.26"' : 'version:"0.5.0",buildId:"current"';
+    return spawn(process.execPath,['-e',fakeHost.replace('protocolVersion:1','protocolVersion:1,'+info)],{stdio:['pipe','pipe','pipe']});
+  }});
+  t.after(() => client.stop());
+  await client.request(tool,'workspaces');
+  const request=client.request.bind(client);
+  let finish;
+  client.request=async (runtime,command) => {
+    if (command==='version') return new Promise(resolve=>{finish=resolve;});
+    return request(runtime,command);
+  };
+  const pending=client.confirmRuntime(tool);
+  await client.stop();
+  await request(next,'workspaces');
+  finish({version:'0.4.26',buildId:'sha256:'+'a'.repeat(64)});
+  assert.deepEqual(await pending,{});
+  assert.equal((await client.confirmRuntime(next)).buildId,'current');
+  assert.equal(client.backendVersion,'0.5.0');
+});
+
+test('a request entering an idle host reserves its runtime before the next microtask', async t => {
+  const starts = [];
+  const client = new ToolProcessClient({spawnProcess: exe => {
+    starts.push(exe);
+    const script = fakeHost.replace('kind:request.requestKind', 'kind:request.requestKind,host:' + JSON.stringify(exe));
+    return spawn(process.execPath, ['-e', script], {stdio:['pipe','pipe','pipe']});
+  }});
+  t.after(() => client.stop());
+  const tool = {toolPath:'/first',toolHome:'/fixture'};
+  await client.request(tool, 'workspaces');
+  const write = client.request(tool, 'api', ['write'], 'projects.test');
+  const busy = client.hasPendingRequests;
+  const change = client.request({...tool,toolPath:'/second'}, 'workspaces');
+  const [saved, switched] = await Promise.allSettled([write, change]);
+  assert.equal(saved.status, 'fulfilled');
+  assert.equal(saved.value.host, '/first');
+  assert.equal(busy, true);
+  assert.equal(switched.status, 'rejected');
+  assert.equal(switched.reason.code, 'TOOLHOST_BUSY');
+  assert.equal(switched.reason.dispatched, false);
+  assert.deepEqual(starts, ['/first']);
+  assert.equal(client.hasPendingRequests, false);
+});
+
+test('stop before dispatch rejects the request and never leaves work for a later host', async t => {
+  const client = new ToolProcessClient({spawnProcess: () => spawn(process.execPath, ['-e', fakeHost], {stdio:['pipe','pipe','pipe']})});
+  t.after(() => client.stop());
+  const tool = {toolPath:'/fixture',toolHome:'/fixture-home'};
+  await client.request(tool, 'workspaces');
+  const result = client.request(tool, 'api', ['write'], 'projects.test').then(value => ({value}), error => ({error}));
+  await client.stop();
+  assert.equal(client.jobs.length, 0);
+  assert.equal(client.hasPendingRequests, false);
+  const {error} = await result;
+  assert.equal(error.code, 'TOOLHOST_STOPPED_BEFORE_DISPATCH');
+  assert.equal(error.dispatched, false);
+  assert.equal(error.outcomeKnown, true);
+});
+
+test('closing while the previous runtime exits cannot start the replacement afterwards', async t => {
+  const starts = [];
+  const client = new ToolProcessClient({spawnProcess:exe=>{
+    starts.push(exe);
+    return spawn(process.execPath, ['-e', fakeHost], {stdio:['pipe','pipe','pipe']});
+  }});
+  t.after(()=>client.stop());
+  const tool={toolPath:'/first',toolHome:'/fixture'};
+  await client.request(tool,'workspaces');
+  const pending=client.request({...tool,toolPath:'/next'}, 'api', ['write'], 'projects.test');
+  const refused=assert.rejects(pending,{code:'TOOLHOST_STOPPED_BEFORE_DISPATCH',dispatched:false,outcomeKnown:true});
+  await client.stop();
+  await refused;
+  assert.deepEqual(starts,['/first']);
+  assert.equal(client.child,null);
+  assert.equal(client.hasPendingRequests,false);
 });

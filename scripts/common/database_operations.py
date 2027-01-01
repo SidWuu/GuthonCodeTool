@@ -216,7 +216,7 @@ def compare_counts(config, workspace_key, *, tables: list[str], target_ids: list
             for table in tables:
                 query = f'SELECT COUNT(*) AS row_count FROM {qualifier}.{table}'
                 if str(target.get('validationScope') or 'full') == 'full':
-                    artifacts.validate_sql_scope(query, target, 'compare', table)
+                    artifacts.validate_sql_scope(query, target, 'compare', table, engine=connection['engine'])
                 result = readonly._query_cursor(cursor, connection, target, query, 1)
                 if result['truncation'] != 'none' or len(result['rows']) != 1:
                     raise readonly.DatabaseReadonlyError('RESULT_UNSUPPORTED', 'COUNT 查询未返回完整单行结果')

@@ -770,3 +770,401 @@ test('cross-layer contract compatibility: backend dict byRule, absolute path bou
   assert.equal(normalizeDialect('v2.0.1'), '2.0');
   assert.equal(normalizeDialect('v3.0.0'), '2.0');
 });
+
+test('impact jumps use the physical checkout and match the exact fragment, even after panel disposal', async () => {
+  const mock = createMockVscode();
+  let message, dispose, html, finish;
+  mock.vscode.window.createWebviewPanel = () => ({
+    webview: {
+      set html(value) { html = value; },
+      onDidReceiveMessage(handler) { message = handler; return { dispose() {} }; },
+    },
+    onDidDispose(handler) { dispose = handler; },
+  });
+  const result = {
+    executed: true, status: 'warning',
+    hotspots: [{ sourcePath: 'D/source.vm', jsonPointer: '/b', codes: ['GUTHON018'] }],
+    findings: ['/a', '/b'].map((jsonPointer, i) => ({
+      path: 'D/source.vm#' + jsonPointer + '.vm', sourcePath: 'D/source.vm', jsonPointer,
+      code: 'GUTHON018', line: i + 7, column: 4,
+    })),
+  };
+  const panel = new ImpactAssessmentPanel({ vscode: mock.vscode, runBackend: async () => result });
+  await panel.open({ workspaceKey: 'db', root: '/project', checkoutPath: '/project/checkout' });
+  assert.match(html, /data-jump-path="D\/source.vm" data-jump-line="8" data-jump-column="4"/);
+  assert.doesNotMatch(html, /data-jump-path="[^"]*#/);
+  message({ type: 'jump', sourcePath: 'D/source.vm', line: 8, column: 4 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(mock.openedDocs[0].doc.arg.fsPath, path.resolve('/project/checkout/D/source.vm'));
+  panel.runBackend = () => new Promise(resolve => { finish = resolve; });
+  const pending = panel.open({ workspaceKey: 'db' });
+  const loading = html;
+  dispose();
+  finish(result);
+  await pending;
+  assert.equal(html, loading);
+});
+
+test('registered source roots resolve dialects without editor state or source-mode markers', async t => {
+  const spaceRoot = createTempGuthonWorkspace(t, {
+    apiIndex: SAMPLE_API_INDEX,
+    versions: { workspaces: { old: '1.5', latest: '3.0.0', current: '2.0' } },
+  });
+  const home = path.dirname(spaceRoot);
+  const entries = [['old', 'database'], ['latest', 'svn'], ['current', 'api'], ['unknown', 'database']];
+  const workspaces = entries.map(([workspaceKey, sourceMode], i) => {
+    const root = path.join(spaceRoot, 'workspace', '项目' + (i === 1 ? '10' : i + 1));
+    const sourceRoots = [{ path: path.join(root, 'checkout') }];
+    if (sourceMode === 'svn') sourceRoots.push({path: path.join(spaceRoot, 'second-wc')});
+    for (const dir of sourceRoots) fs.mkdirSync(dir.path, {recursive: true});
+    return {workspaceKey, sourceMode, root, sourceRoots, spaceRoot};
+  });
+  const calls = [];
+  const api = {editorState: {workspaces: new Map()}, sourceTree: {indexGenerations: new Map()},
+    run: async (key) => { calls.push(key); return {items: []}; }};
+  const refs = new PlatformReferences(api, {
+    getWorkspaces: () => workspaces, getToolHome: () => home, getWorkspaceRoot: () => spaceRoot,
+  });
+  const physical = (i, source = 0) => makeDocument('$vs.dbTools.', path.join(workspaces[i].sourceRoots[source].path, 'part.gss'));
+  const { createProvider, createHoverProvider, context } = loadExtensionProviders();
+  const provider = createProvider(context, d => refs.data(d), d => refs.dialectFilter(d));
+  const hover = createHoverProvider(context, d => refs.dialectFilter(d));
+  for (const [i, expected] of [[0, '1.5'], [1, '2.0 (3.0.0)'], [2, '2.0'], [3, '公共集合（未确认方言）'], [0, '1.5']]) {
+    const doc = physical(i);
+    const filter = refs.dialectFilter(doc);
+    assert.equal(filter.workspaceKey, workspaces[i].workspaceKey);
+    assert.equal(filter.label, expected);
+    const items = await provider.provideCompletionItems(doc, {line: 0, character: '$vs.dbTools.'.length});
+    const has = name => items.some(item => item.detail.includes(name));
+    assert.equal(has('$vs.dbTools.callProc'), i === 0);
+    assert.equal(has('$vs.dbTools.globalTransContinue'), i === 1 || i === 2);
+    const target = makeDocument('$vs.dbTools.callProc', doc.uri.fsPath);
+    assert.equal(Boolean(hover.provideHover(target, {line: 0, character: 13})), i === 0);
+  }
+  assert.equal(refs.dialectFilter(physical(1, 1)).workspaceKey, 'latest');
+  assert.deepEqual(calls, ['current']);
+  const marker = path.join(workspaces[0].root, 'context');
+  fs.mkdirSync(marker);
+  fs.writeFileSync(path.join(marker, 'source-mode.json'), JSON.stringify({workspaceKey: 'current'}));
+  assert.equal(refs.dialectFilter(physical(0)).workspaceKey, 'old');
+  workspaces.push({...workspaces[2], sourceRoots: workspaces[0].sourceRoots});
+  assert.equal(refs.dialectFilter(physical(0)).confirmed, false);
+  assert.deepEqual(await refs.data(physical(0)), []);
+  assert.equal(refs.dialectFilter(makeDocument('', workspaces[0].root + '-copy/proc.gss')).confirmed, false);
+  assert.deepEqual(calls, ['current']);
+});
+
+test('virtual editors bind the registered project, mode and DATABASE home before choosing dialect', async t => {
+  const spaceRoot = createTempGuthonWorkspace(t, {apiIndex: SAMPLE_API_INDEX,
+    versions: {workspaces: {db: '1.5', svn: '3.0.0', api: '2.0'}}});
+  const home = path.dirname(spaceRoot);
+  const workspaces = [['db','database'],['svn','svn'],['api','api']].map(([workspaceKey,sourceMode]) => ({
+    workspaceKey, sourceMode, spaceRoot, root: path.join(spaceRoot, workspaceKey),
+  }));
+  const calls = [];
+  const refs = new PlatformReferences({sourceTree: {indexGenerations: new Map()},
+    run: async key => {calls.push(key);return {items: []};}}, {
+    getWorkspaces: () => workspaces, getToolHome: () => home, getWorkspaceRoot: () => spaceRoot,
+  });
+  for (const [mode, key, folder, expected] of [
+    ['database','db',home,'1.5'], ['svn','svn','','2.0'], ['api','api','','2.0'],
+    ['database','db',home+'-old',null], ['database','db','',null], ['svn','db','',null],
+    ['api','db','',null], ['database','missing',home,null],
+  ]) {
+    const doc = {uri: {scheme:'guthon-'+mode+'-edit', authority:key, query:new URLSearchParams({home:folder}).toString()}};
+    assert.equal(refs.dialectFilter(doc)?.dialect ?? null, expected, mode + ' ' + key);
+    await refs.data(doc);
+  }
+  assert.deepEqual(calls, ['api']);
+});
+
+test('late references from the previous toolHome cannot populate a reused project key', async t => {
+  const workspaces = ['1.5', '2.0'].map(version => {
+    const spaceRoot = createTempGuthonWorkspace(t, {apiIndex:SAMPLE_API_INDEX,
+      versions:{default:'1.5',workspaces:{}}});
+    return {workspaceKey:'shared',sourceMode:'api',root:path.join(spaceRoot, 'project'),spaceRoot,
+      dialect:{source:'workspace-config',platformVersion:version,confirmed:true}};
+  });
+  let current = workspaces[0], finish, calls = 0;
+  const refs = new PlatformReferences({sourceTree:{indexGenerations:new Map([['shared','generation']])},
+    run: async () => {
+      calls++;
+      if (calls === 1) return new Promise(resolve => { finish = resolve; });
+      return {items:[{apiPath:'$vs.util.isNull',description:'new home'}]};
+    }}, {getWorkspaces:() => [current],getWorkspaceRoot:()=>current.spaceRoot});
+  const doc = {uri:{scheme:'guthon-api-edit',authority:'shared'}};
+  assert.equal(refs.dialectFilter(doc).dialect,'1.5');
+  const prior = refs.data(doc);
+  current = workspaces[1];
+  assert.equal(refs.dialectFilter(doc).dialect,'2.0');
+  assert.equal(refs.dialectFilter({uri:{scheme:'untitled'}}).confirmed,false);
+  assert.equal((await refs.data(doc))[0].description,'new home');
+  finish({items:[{apiPath:'$vs.util.isNull',description:'old home'}]});
+  assert.deepEqual(await prior,[]);
+  assert.equal((await refs.data(doc))[0].description,'new home');
+  assert.equal(calls,2);
+  fs.writeFileSync(path.join(current.spaceRoot,'.guthon/api-versions.json'),JSON.stringify({workspaces:{shared:'1.5'}}));
+  assert.equal(refs.dialectFilter(doc).dialect,'1.5');
+  assert.equal(refs.dialectFilter(doc).source,'api-versions');
+});
+
+function assessmentWorkspace(root, digest = 'a') {
+  return {workspaceKey: 'projects.demo', name: path.basename(root), root, checkoutPath: path.join(root, 'checkout'),
+    sourceMode: 'database', workspaceBinding: {digest: digest.repeat(64)}};
+}
+
+function assessmentWindow() {
+  const mock = createMockVscode();
+  mock.vscode.window.createWebviewPanel = () => {
+    const panel = {
+      webview: {onDidReceiveMessage(handler) { panel.receive = handler; return {dispose() {}}; }},
+      onDidDispose(handler) { panel.closed = handler; },
+      dispose() { panel.disposed = true; panel.closed(); },
+    };
+    return panel;
+  };
+  return mock;
+}
+
+test('impact assessment rebinds same-key projects and ignores old panel messages', async t => {
+  const mock = assessmentWindow();
+  const a = assessmentWorkspace(createTempGuthonWorkspace(t));
+  const b = assessmentWorkspace(createTempGuthonWorkspace(t));
+  const sourcePath = 'D/source.vm';
+  let count = 0;
+  const manager = new ImpactAssessmentPanel({vscode: mock.vscode, runBackend: async key => ({
+    workspaceKey: key, executed: true, status: 'warning', hotspots: [{sourcePath, sourceName: 'result-' + ++count}],
+  })});
+  t.after(() => manager.dispose());
+  const old = await manager.open(a);
+  const current = await manager.open(b);
+  assert.match(current.webview.html, /result-2/);
+  current.receive({type: 'jump', sourcePath});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(mock.openedDocs[0].doc.arg.fsPath, path.join(b.checkoutPath, sourcePath));
+  old.receive({type: 'jump', sourcePath});
+  old.receive({type: 'refresh'});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(mock.openedDocs.length, 1);
+  assert.equal(count, 2);
+  assert.equal(old.disposed, true);
+  assert.equal(await manager.open({...b}), current);
+  assert.notEqual(await manager.open(assessmentWorkspace(b.root, 'b')), current);
+});
+
+test('impact assessment invalidates open panels and pending jumps when the selected binding changes', async t => {
+  const mock = assessmentWindow();
+  const a = assessmentWorkspace(createTempGuthonWorkspace(t));
+  const b = assessmentWorkspace(a.root, 'b');
+  const sourcePath = 'D/source.vm';
+  const runBackend = async key => ({workspaceKey: key, executed: true, status: 'warning', hotspots: [{sourcePath}]});
+  const manager = new ImpactAssessmentPanel({vscode: mock.vscode, runBackend});
+  const diagnostics = new RuleDiagnosticsManager({vscode: mock.vscode, runBackend, impactPanel: manager});
+  t.after(() => { manager.dispose(); diagnostics.dispose(); });
+  diagnostics.setActiveWorkspace(a);
+  const panel = await manager.open(a);
+  let finish;
+  mock.vscode.workspace.openTextDocument = arg => new Promise(resolve => { finish = () => resolve({arg}); });
+  panel.receive({type: 'jump', sourcePath});
+  await new Promise(resolve => setImmediate(resolve));
+  diagnostics.setActiveWorkspace(b);
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(mock.openedDocs.length, 0);
+  assert.equal(panel.disposed, true);
+});
+
+test('diagnostics discard clean results across roots, including a switch through no selection', async t => {
+  const mock = createMockVscode();
+  const a = assessmentWorkspace(createTempGuthonWorkspace(t));
+  const b = assessmentWorkspace(createTempGuthonWorkspace(t));
+  const key = a.workspaceKey;
+  let detail, published;
+  mock.vscode.window.showQuickPick = async items => { detail = items[0].detail; };
+  const manager = new RuleDiagnosticsManager({
+    vscode: mock.vscode, onHealthChange: (_, value) => { published = value; },
+    runBackend: async (workspaceKey, command, args) => {
+      if (command === 'lint') return {workspaceKey, executed: true, status: 'clean', checkedCount: 12};
+      if (command === 'governance-status') return {workspaceKey};
+      return {workspaceKey, lint: args.includes('--no-lint') ? {executed: false, status: 'not-executed'}
+        : {executed: true, status: 'error', errorCount: 1}};
+    },
+  });
+  t.after(() => manager.dispose());
+  manager.setActiveWorkspace(a);
+  await manager.runWorkspaceLint(key, {workspace: a});
+  await manager.refreshHealth(key, {workspace: {...a}, includeLint: false});
+  assert.match(mock.statusItems[0].text, /检查通过/);
+  manager.setActiveWorkspace(undefined);
+  manager.setActiveWorkspace(b);
+  await manager.refreshHealth(key, {workspace: b, includeLint: false});
+  assert.equal(published.lint.status, 'not-executed');
+  assert.doesNotMatch(mock.statusItems[0].text, /检查通过/);
+  await manager.showProjectHealth(key, {workspace: b});
+  assert.match(detail, /1 个错误/);
+  assert.equal(published.lint.status, 'error');
+  assert.doesNotMatch(projectCardHtml(cardModel(b, {}, undefined, published)), /检查通过/);
+});
+
+test('diagnostics reject late health and lint results after a binding-only change', async t => {
+  const mock = createMockVscode();
+  const a = assessmentWorkspace(createTempGuthonWorkspace(t));
+  const b = assessmentWorkspace(a.root, 'b');
+  const key = a.workspaceKey, updates = [];
+  const lint = {workspaceKey: key, status: 'error', executed: true,
+    findings: [{path: 'old.gss', severity: 'error', message: 'old'}]};
+  let release, pending = false;
+  const manager = new RuleDiagnosticsManager({
+    vscode: mock.vscode, onHealthChange: (_, value) => updates.push(value),
+    runBackend: async (_, command) => {
+      if (pending) await new Promise(resolve => release.push(resolve));
+      return command === 'lint' ? lint : {workspaceKey: key, lint: {status: 'clean', executed: true}};
+    },
+  });
+  t.after(() => manager.dispose());
+  manager.setActiveWorkspace(a);
+  await manager.runWorkspaceLint(key, {workspace: a, showSummary: false});
+  assert.equal(mock.collections.get(COLLECTION_NAME).entries.size, 1);
+  pending = true; release = [];
+  const jobs = [manager.refreshHealth(key, {workspace: a}), manager.runWorkspaceLint(key, {workspace: a})];
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(release.length, 2);
+  manager.setActiveWorkspace(b);
+  const before = updates.length;
+  release.forEach(finish => finish());
+  await Promise.all(jobs);
+  assert.equal(updates.length, before);
+  assert.equal(mock.collections.get(COLLECTION_NAME).entries.size, 0);
+  assert.equal(manager.getHealth(key), undefined);
+  assert.match(mock.statusItems[0].text, /未检查/);
+  assert.deepEqual(mock.messages.error, []);
+});
+
+test('diagnostics invalidate the old window before a new home finishes discovery', async t => {
+  const mock = assessmentWindow();
+  let changed, choose;
+  mock.vscode.workspace.onDidChangeConfiguration = listener => {
+    changed = listener;
+    return {dispose() { changed = undefined; }};
+  };
+  mock.vscode.window.showQuickPick = () => new Promise(resolve => { choose = resolve; });
+  const workspace = assessmentWorkspace(createTempGuthonWorkspace(t));
+  const runBackend = async workspaceKey => ({workspaceKey, executed: true, status: 'clean'});
+  const impact = new ImpactAssessmentPanel({vscode: mock.vscode, runBackend});
+  const manager = new RuleDiagnosticsManager({vscode: mock.vscode, runBackend, impactPanel: impact});
+  t.after(() => { impact.dispose(); manager.dispose(); });
+  manager.setActiveWorkspace(workspace);
+  const panel = await impact.open(workspace);
+  const picker = manager.showProjectHealth(workspace.workspaceKey, {workspace});
+  await new Promise(resolve => setImmediate(resolve));
+  changed?.({affectsConfiguration: name => name === 'gushenCompletion.toolHome'});
+  choose({action: 'impact'});
+  await picker;
+  assert.deepEqual(mock.commands, []);
+  assert.equal(panel.disposed, true);
+  assert.equal(mock.statusItems[0].visible, false);
+  assert.equal(manager.getHealth(workspace.workspaceKey), undefined);
+});
+
+test('impact assessment keeps independent keys in one home and rebinds only the replaced project', async t => {
+  const mock = assessmentWindow();
+  const home = createTempGuthonWorkspace(t);
+  const a = {...assessmentWorkspace(path.join(home, 'A')), spaceRoot: home};
+  const b = {...assessmentWorkspace(path.join(home, 'B')), spaceRoot: home, workspaceKey: 'projects.other'};
+  const calls = [];
+  const runBackend = async workspaceKey => {
+    calls.push(workspaceKey);
+    return {workspaceKey, executed: true, status: 'warning', hotspots: [{sourcePath: 'D/source.vm'}]};
+  };
+  const impact = new ImpactAssessmentPanel({vscode: mock.vscode, runBackend});
+  const manager = new RuleDiagnosticsManager({vscode: mock.vscode, runBackend, impactPanel: impact});
+  t.after(() => { impact.dispose(); manager.dispose(); });
+  manager.setActiveWorkspace(a);
+  const first = await impact.open(a);
+  manager.setActiveWorkspace(b, [a, b]);
+  const other = await impact.open(b);
+  assert.equal(first.disposed, undefined);
+  for (const panel of [first, other]) panel.receive({type: 'jump', sourcePath: 'D/source.vm'});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(mock.openedDocs.map(item => item.doc.arg.fsPath),
+    [a, b].map(item => path.join(item.checkoutPath, 'D/source.vm')));
+  const replacement = {...a, providerSourceRoot: path.join(home, 'new-source')};
+  manager.setActiveWorkspace(b, [replacement, b]);
+  assert.equal(first.disposed, true);
+  assert.equal(other.disposed, undefined);
+  first.receive({type: 'refresh'});
+  assert.equal(await impact.open({...b}), other);
+  assert.deepEqual(calls, [a.workspaceKey, b.workspaceKey, b.workspaceKey]);
+  manager.setActiveWorkspace(replacement, [replacement]);
+  assert.equal(other.disposed, true);
+});
+
+test('impact assessment ignores late callbacks from a replaced home without invalidating another window', async t => {
+  const mock = assessmentWindow();
+  let changeHome, finish, requests = 0;
+  mock.vscode.workspace.onDidChangeConfiguration = listener => {
+    changeHome = listener;
+    return {dispose() {}};
+  };
+  const a = assessmentWorkspace(createTempGuthonWorkspace(t));
+  const b = assessmentWorkspace(createTempGuthonWorkspace(t));
+  const runBackend = async workspaceKey => {
+    if (++requests === 2) return new Promise(resolve => { finish = resolve; });
+    return {workspaceKey, executed: true, status: 'warning', hotspots: [{sourceName: 'current-result'}]};
+  };
+  const impact = new ImpactAssessmentPanel({vscode: mock.vscode, runBackend});
+  const manager = new RuleDiagnosticsManager({vscode: mock.vscode, runBackend, impactPanel: impact});
+  const independent = new ImpactAssessmentPanel({vscode: mock.vscode, runBackend});
+  t.after(() => { independent.dispose(); impact.dispose(); manager.dispose(); });
+  manager.setActiveWorkspace(a);
+  const old = await impact.open(a);
+  const pending = impact.open(a);
+  const loading = old.webview.html;
+  const untouched = await independent.open(a);
+  changeHome?.({affectsConfiguration: name => name === 'gushenCompletion.toolHome'});
+  assert.equal(old.disposed, true);
+  assert.equal(untouched.disposed, undefined);
+  manager.setActiveWorkspace(b);
+  const next = await impact.open(b);
+  finish({workspaceKey: a.workspaceKey, executed: true, hotspots: [{sourceName: 'obsolete-result'}]});
+  await pending;
+  old.receive({type: 'refresh'});
+  old.receive({type: 'jump', sourcePath: 'D/source.vm'});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(old.webview.html, loading);
+  assert.match(next.webview.html, /current-result/);
+  assert.doesNotMatch(next.webview.html, /obsolete-result/);
+  assert.equal(mock.openedDocs.length, 0);
+  assert.equal(requests, 4);
+});
+
+test('M1 invalidates a replaced checkout before source views finish syncing', async t => {
+  const mock = assessmentWindow();
+  const a = assessmentWorkspace(createTempGuthonWorkspace(t));
+  const b = assessmentWorkspace(createTempGuthonWorkspace(t));
+  const runBackend = async workspaceKey => ({workspaceKey, executed: true, status: 'clean'});
+  const impact = new ImpactAssessmentPanel({vscode: mock.vscode, runBackend});
+  const manager = new RuleDiagnosticsManager({vscode: mock.vscode, runBackend, impactPanel: impact});
+  t.after(() => { impact.dispose(); manager.dispose(); });
+  manager.setActiveWorkspace(a);
+  const old = await impact.open(a);
+  const source = fs.readFileSync(path.join(__dirname, '../src/extension.js'), 'utf8');
+  const refresh = source.slice(source.indexOf('  const refreshApiWorkspaces ='), source.indexOf('  const refreshDeletedWorkspace ='));
+  let finish;
+  const pending = vm.runInNewContext(refresh + 'refreshApiWorkspaces()', {
+    refreshGeneration: 0, configuredToolFromSettings: () => ({}), workspaceRegistry: {getSnapshot: async () => ({workspaces: [b]})},
+    selection: {current: async () => b}, localWorkspaceFolders: () => [], legacyProjects: undefined,
+    vscode: {workspace: {getConfiguration: () => ({})}, commands: mock.vscode.commands},
+    projectOverview: {provider: {setSnapshot() {}, diagnostic() {}, setProjectError(_, error) { throw error; }}}, setSourceMenuContexts() {}, projectCard: {refresh() {}},
+    apiServices: {sourceTree: {setProjectPresentation() {}}, syncWorkspaces: () => new Promise(resolve => { finish = resolve; })},
+    onWorkspaceRefresh: (selected, workspaces) => manager.setActiveWorkspace(selected, workspaces),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(typeof finish, 'function');
+  old.receive({type: 'jump', sourcePath: 'D/source.vm'});
+  await new Promise(resolve => setImmediate(resolve));
+  finish();
+  await pending;
+  assert.equal(mock.openedDocs.length, 0);
+  assert.equal(old.disposed, true);
+});

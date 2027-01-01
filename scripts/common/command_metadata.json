@@ -159,6 +159,11 @@
       "kind": "write",
       "timeoutMs": 120000
     },
+    "database-dbx-readonly": {
+      "kind": "read",
+      "timeoutMs": 90000,
+      "writeFlags": ["--save"]
+    },
     "database-dbx-handoff": {
       "kind": "read",
       "timeoutMs": 120000

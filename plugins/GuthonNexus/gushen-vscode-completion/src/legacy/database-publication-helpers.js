@@ -9,6 +9,7 @@ const DATABASE_PUBLICATION_LABELS = {
   MIRROR_PENDING: '谷神已保存，本地只读源码待更新',
   VERIFIED: '谷神与本地只读源码均已更新',
   SAVED_WITH_DIFFERENCES: '谷神已保存，本地镜像已更新，保存结果与上传候选不同',
+  CLOSED_UNATTRIBUTED: '已归档未确认记录，未判定本次上传成功或失败',
   CLOSED_UNCHANGED: '上传记录已关闭，谷神源码仍是上传前的版本',
 };
 
@@ -34,8 +35,14 @@ function databaseTargetLabel(target) {
 }
 
 function databasePublicationMessage(result, workspace) {
+  const reservation = {
+    CLOSED_UNATTRIBUTED: '同版本的原上传记录已归档，仍保留版本占用。请先同步此节点源码并核对差异，勿直接重传',
+    UNAVAILABLE: '原上传记录缺失，仍保留版本占用。请先同步此节点源码，核对备份与平台修改历史，勿重复上传',
+  };
   const reasons = {
-    VERSION_RESERVED: '此版本已有上传记录。请在「本地修改 → 继续检查上传结果」查看原来的结果',
+    VERSION_RESERVED: ['PLATFORM_UNKNOWN', 'MIRROR_PENDING'].includes(result.originalState)
+      ? '此版本有待核验记录。请在「本地修改 → 继续检查上传结果」查看原来的结果'
+      : reservation[result.originalState] || '此版本已有上传记录。请先同步此节点源码并核对平台修改历史与本地差异，勿重复上传',
     DISPATCH_NOT_RECORDED: '上传在发送保存请求前中断。请重新查看差异，再确认上传',
     PLATFORM_BASE_CHANGED_OR_READONLY: '谷神源码或保存权限与确认上传时不同。请核对平台上的最新源码和签出状态',
     CHECKOUT_REQUIRED: '谷神要求当前账号签出该函数。请核对 Chrome 中登录的账号和签出状态',
@@ -50,6 +57,18 @@ function databasePublicationMessage(result, workspace) {
     PAGE_FIRST_SAVE_REJECTED: `谷神拒绝空版本 PAGE 的首次保存${result.platformCode === undefined ? '' : `（返回码 ${result.platformCode}）`}，且回读确认源码未变。请保留本地修改，在谷神原生设计器核对保存权限。若该环境要求先生成版本，请用原生设计器保存当前平台正文，确认版本已生成后同步该节点，再审阅本地差异`,
     PLATFORM_BASE_UNCHANGED: result.state === 'CLOSED_UNCHANGED'
       ? '可从「上传源码」重新审阅' : '已回读谷神，当前版本和正文仍与上传前一致',
+    READ_ACCESS_DENIED: '谷神拒绝回读，请在配对的 Chrome 页签重新登录并核对读取权限',
+    READ_TIMEOUT: '谷神回读超时，请检查网络、Chrome 页签和 Bridge 连接',
+    READ_TARGET_MISMATCH: '回读对象或页签与原记录不符，请核对项目、数据源和平台对象',
+    READ_INVALID_SOURCE: '缺少有效的谷神版本或正文，请在平台核对源码和读取权限',
+    READ_FAILED: '无法回读谷神源码，请确认配对页签已登录且能打开该对象',
+    JOURNAL_FAILED: '无法核对本地上传凭据，请检查磁盘及数据目录权限，保留原记录并联系维护者',
+    RECEIPT_BASE_VERSION: '已有保存回执，但平台仍返回原版本。请核对平台保存历史和同步延迟，勿重复上传',
+    SAME_VERSION_DIFFERENT_CONTENT: '平台版本未变但正文改变，请核对平台版本历史和签出状态，勿重复上传',
+    NO_MATCHING_RECEIPT: '缺少可匹配的保存回执，无法确认当前版本是否由这次上传产生',
+    RECEIPT_VERSION_CHANGED: '当前版本与保存回执不同，请核对平台是否已有后续修改',
+    READBACK_DIFFERS: '谷神已应答，但回读正文与上传候选不同，请核对平台修改历史',
+    BRIDGE_CHECK_REQUIRED: 'Bridge 未返回核查原因，请重启 Guthon Bridge 并核对 Nexus 构建标识',
     PAGE_DRAFT_PENDING: '谷神页面设计器里还有未保存的编辑。请先处理设计器中的草稿，再同步并审阅',
     MIRROR_FAILED: result.mirrorMessage || '源库核验与本地更新失败',
     MIRROR_VERSION_MISSING: '源库未查到谷神保存的版本，请检查源码连接、同步延迟及是否已有后续版本',
@@ -60,8 +79,12 @@ function databasePublicationMessage(result, workspace) {
   };
   const pending = result.state === 'MIRROR_PENDING'
     ? '无需重新上传。处理后可重新核验，或从「本地修改 → 继续检查上传结果」恢复'
-    : result.state === 'PLATFORM_UNKNOWN'
-    ? '请在「本地修改 → 继续检查上传结果」选择这次上传' : '';
+    : result.state === 'CLOSED_UNATTRIBUTED' ? '请先同步此节点源码，再核对本地差异。不要直接重传'
+    : result.state === 'PLATFORM_UNKNOWN' && !result.checked
+    ? '请在「本地修改 → 继续检查上传结果」选择这次上传'
+    : result.archiveDeclined ? '已保留原记录，请核对谷神修改历史，勿重复上传' : '';
+  const observation = result.observedVersion !== undefined
+    ? `上传前版本 ${result.baseVersion || '空'}，回读版本 ${result.observedVersion || '空'}，正文与上传候选${result.matchesCandidate ? '一致' : '不同'}` : '';
   const differences = result.pageDifferences;
   const differenceSummary = Number.isSafeInteger(differences?.reviewCount) && Number.isSafeInteger(differences?.formatCount)
     ? `回读需核对 ${differences.reviewCount} 项，平台格式整理 ${differences.formatCount} 项`
@@ -72,6 +95,7 @@ function databasePublicationMessage(result, workspace) {
   const detail = [
     result.saveBaseVersion ? `保存前正文一致，采用谷神版本 ${result.saveBaseVersion}` : '',
     reasons[result.reason],
+    observation,
     pending,
     pageRejection,
     differenceSummary,
@@ -87,6 +111,7 @@ function databasePublicationMessage(result, workspace) {
 function databasePublicationEvidence(result) {
   return [
     result.operationId && `操作编号：${result.operationId}`,
+    result.originalOperationId && `原上传编号：${result.originalOperationId}`,
     result.reason && `原因 ${result.reason}`,
     result.platformVersion && `谷神版本 ${result.platformVersion}`,
     result.workcopyState && `本地状态 ${result.workcopyState}`,

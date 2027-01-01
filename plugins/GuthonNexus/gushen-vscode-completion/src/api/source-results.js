@@ -117,14 +117,11 @@ function uploadResultLines(result, paths = result.paths || []) {
     const normalized = results.filter(item => item.stage === 'REMOTE_READBACK_VERIFIED' && item.sourceNormalized).length;
     if (normalized) lines.push(`平台规范化并同步到本地 ${normalized} 项`);
     if (counts.has('待核对')) lines.push('请按原操作编号回读核对，避免重复上传');
+    if (counts.has('本地待同步')) lines.push('平台已回读，按原操作编号同步本地，切勿重新上传');
+    if (result.index?.complete === false) lines.push('索引未完成，请修复本地索引，已回读的文件无需再上传');
     if (result.mutationRetried === false) lines.push('本次仅核对原上传');
     lines.push('平台最终提交：未执行');
     return lines;
 }
 
-function needsUploadVerification(item) {
-    return ['upload', 'module-upload'].includes(item.kind) && [item, ...(item.results || [])].some(row =>
-        UPLOAD_UNVERIFIED_STAGES.has(row.stage) || item.kind === 'module-upload' && row.stage === 'PREPARED');
-}
-
-module.exports = { UPLOAD_DONE, receiptLines, sourceSyncLines, scopeReportLines, uploadResultLines, needsUploadVerification, resultError };
+module.exports = { UPLOAD_DONE, receiptLines, sourceSyncLines, scopeReportLines, uploadResultLines, resultError };

@@ -896,6 +896,28 @@ def find_source_candidates(conn, scope_id, keyword, limit=10, include_paths=Fals
     ).fetchall()
 
 
+def procedure_call_flags(conn, row):
+    """Probe the same local edges as query_source_context, without loading caller lists."""
+    if not row["source_alias_id"] or not row["fun_id"] or row["status"] != "OK":
+        return None
+    if conn.execute(
+        """SELECT count(*) FROM sqlite_master WHERE name IN
+           ('source_body_content','gusen_invoke_call_detail','gusen_invoke_call','gusen_dynamic_call')"""
+    ).fetchone()[0] != 4:
+        return None  # Older read-only catalogs may not contain the derived indexes.
+    return conn.execute(
+        """SELECT source_hash,
+                  EXISTS(SELECT 1 FROM gusen_invoke_call_detail
+                         WHERE scope_id=? AND target_alias_id=? AND target_fun_id=?) AS incoming,
+                  EXISTS(SELECT 1 FROM gusen_invoke_call WHERE source_record_id=?) AS outgoing,
+                  EXISTS(SELECT 1 FROM gusen_dynamic_call WHERE source_record_id=?) AS dynamic
+           FROM source_body_content
+           WHERE source_record_id=? AND json_pointer='' AND indexed_chars=total_chars""",
+        (row["scope_id"], row["source_alias_id"], row["fun_id"],
+         row["record_id"], row["record_id"], row["record_id"]),
+    ).fetchone()
+
+
 def query_source_context(conn, scope_id, source_id, fun_id="", limit=20, source_namespace=""):
     limit = max(1, min(int(limit), 20))
     filters = ["scope_id=?", "source_id=?", "source_table NOT IN ('procedure-inherit','page-inherit')"]
@@ -2118,58 +2140,105 @@ def _index_database_details(conn, record_id, row, local_path, scripts, layer, sc
         )
 
 
-def refresh_database_checkout_object(workspace, row, target, content):
-    """Rebuild the derived details from a saved canonical checkout object."""
+def _index_saved_checkout_object(conn, row, target, content):
+    record_id = row["record_id"]
+    indexed = conn.execute("SELECT * FROM gusen_source_record WHERE record_id=?", (record_id,)).fetchone()
+    if indexed != row or target.read_bytes() != content:
+        raise ValueError("索引刷新前源码或登记信息已变化，请重新核对")
+    source_hash = hashlib.sha256(content).hexdigest()
+    procedure = row["source_table"] == PROCEDURE_SOURCE_TYPE
+    if procedure and conn.execute(
+        """SELECT 1 FROM source_body_content
+           WHERE source_record_id=? AND json_pointer='' AND source_hash=?""", (record_id, source_hash)
+    ).fetchone():
+        return source_hash
+    identity = tuple(row[key] for key in ("source_layer", "scope_id", "project_id", "source_table", "source_id", "fun_id"))
+    _delete_call_index(conn, identity)
+    scripts = []
+    if procedure:
+        scripts.append(("procedure_script", target, decode_source(content)[0]))
+    _index_database_details(conn, record_id, {**dict(row), "source_hash": source_hash}, target.parent, scripts, *identity[:3])
+    if target.read_bytes() != content:
+        raise ValueError("源码在索引刷新期间变化，请重新核对")
+    return source_hash
+
+
+@contextmanager
+def _checkout_index_writer(workspace):
     index_uri = workspace["indexPath"].as_uri() + "?mode=rw"
     with closing(sqlite3.connect(index_uri, uri=True, timeout=INDEX_BUSY_TIMEOUT_MS / 1000)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA recursive_triggers=ON")
-        record_id = row["record_id"]
-        indexed = conn.execute("SELECT * FROM gusen_source_record WHERE record_id=?", (record_id,)).fetchone()
-        if indexed != row or target.read_bytes() != content:
-            raise ValueError("源码已保存，但索引刷新前版本已变化，请重新核对")
-        source_hash = hashlib.sha256(content).hexdigest()
-        procedure = row["source_table"] == PROCEDURE_SOURCE_TYPE
-        if procedure and conn.execute(
-            """SELECT 1 FROM source_body_content
-               WHERE source_record_id=? AND json_pointer='' AND source_hash=?""", (record_id, source_hash)
-        ).fetchone():
-            return source_hash
-        identity = tuple(row[key] for key in ("source_layer", "scope_id", "project_id", "source_table", "source_id", "fun_id"))
-        _delete_call_index(conn, identity)
-        scripts = []
-        if procedure:
-            scripts.append(("procedure_script", target, decode_source(content)[0]))
-        _index_database_details(conn, record_id, {**dict(row), "source_hash": source_hash}, target.parent, scripts, *identity[:3])
-        if target.read_bytes() != content:
-            raise ValueError("源码在索引刷新期间变化，请重新核对")
+        yield conn
+
+
+def refresh_database_checkout_object(workspace, row, target, content):
+    """Rebuild the derived details from a saved canonical checkout object."""
+    with _checkout_index_writer(workspace) as conn:
+        digest = _index_saved_checkout_object(conn, row, target, content)
         conn.commit()
-        return source_hash
+        return digest
+
+
+def save_database_checkout_object(workspace, row, target, current, content, *, baseline=None, updated=None):
+    """Commit a controlled edit, its optional basis change and the index as one recoverable unit."""
+    from common import database_checkout
+    from common.source_store import require_recovered_checkout
+
+    with _checkout_index_writer(workspace) as conn:
+        require_recovered_checkout(conn, workspace)
+        stamp = checkout_stamp(target)
+        if stamp is None or read_checkout_file(target) != current:
+            raise ValueError("保存前源码已变化，请重新审阅")
+        if baseline is not None and database_checkout.require(workspace, row) != baseline:
+            raise ValueError("保存前同步基线已变化，请重新审阅")
+        try:
+            with source_transaction(conn, workspace):
+                if updated is not None and updated != baseline:
+                    database_checkout.write(workspace, row, updated)
+                if content != current:
+                    update_checkout_file(target, content, expected_stamp=stamp)
+                elif checkout_stamp(target) != stamp:
+                    raise ValueError("确认合并时本地源码已变化，请重新审阅")
+                _index_saved_checkout_object(conn, row, target, content)
+        except OSError as error:
+            try:
+                require_recovered_checkout(conn, workspace)
+            except ValueError:
+                raise OSError("保存中断且源码事务尚未恢复，已保留备份。请核对本地修改后重新更新源码，勿重放保存。") from error
+            raise
 
 
 def _retire_page_scripts(workspace, base, previous, outputs):
+    """Retire obsolete scripts and return write preconditions for newly projected paths."""
     from common.database_sync_receipts import unchanged_projections
 
     folder = base / "scripts"
+    keep = {path for path in outputs if path.parent == folder}
     if not folder.is_dir():
-        return
+        return dict.fromkeys(keep)
     if folder.resolve() != folder or is_directory_link(folder):
         raise ValueError(f"DATABASE 脚本目录包含链接：{folder}")
     known = set(_source_output_paths({"source_table": PAGE_SOURCE_TYPE, "source_content": previous}, base))
-    keep = {path for path in outputs if path.parent == folder}
     by_name = {path.name.casefold(): path for path in keep}
     obsolete = set(folder.iterdir()) - keep
-    # A case-only rename can refer to the very same file on macOS and Windows.
-    for path in list(obsolete):
-        alias = by_name.get(path.name.casefold())
-        if alias and alias.exists() and path.samefile(alias):
-            obsolete.remove(path)
     # A local PAGE edit may already have removed a field from raw.json.
-    # For paths absent from that model, require a matching sync receipt.
-    for path, stamp in unchanged_projections(workspace, obsolete - known).items():
-        update_checkout_file(path, None, expected_stamp=stamp)
+    # A path outside that model needs a current receipt to be removed or replaced.
+    verified = unchanged_projections(workspace, (obsolete | keep) - known)
+    # A case-only rename can refer to the very same file on macOS and Windows.
+    for path in (obsolete | known) - keep:
+        alias = by_name.get(path.name.casefold())
+        if alias and alias.exists() and path.is_file() and not path.is_symlink() and path.samefile(alias):
+            obsolete.discard(path)
+            if path in known:
+                known.add(alias)
+            elif path in verified:
+                verified[alias] = verified[path]
+    for path in obsolete & verified.keys():
+        update_checkout_file(path, None, expected_stamp=verified[path])
     for path in sorted(obsolete & known):
         update_checkout_file(path, None)
+    return {path: verified.get(path) for path in keep - known}
 
 
 def remove_source_path(path: Path, workspace, *, source_table, expected_stamp):
@@ -2323,7 +2392,7 @@ def write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, chan
     retained = None
     canonical = None
     if checkout:
-        from common.database_checkout import reconcile
+        from common.database_checkout import read, reconcile
         from common.database_sync_receipts import file_stamp, saved_version
         from common.legacy_source_read import _source_metadata
 
@@ -2338,6 +2407,10 @@ def write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, chan
             raise ValueError("DATABASE 源码路径包含链接")
         stamp = file_stamp(old_file.lstat()) if old_file.is_file() else None
         local = read_checkout_file(old_file) if stamp else None
+        # A failed first sync may leave a directory containing only someone else's files.
+        # Check ownership before reconcile creates the new baseline.
+        first_page = (not procedure_checkout and previous is None
+                      and (not base.is_dir() or read(workspace, row) is None))
         previous_meta = _source_metadata(old_file) if procedure_checkout and previous else {}
         migrating_expanded_source = (procedure_checkout and previous is not None
                                      and "procedure_product_hash" not in previous_meta
@@ -2355,13 +2428,14 @@ def write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, chan
                     retained = (str(old_file), stamp, digest)
         content = decode_source(working)[0]
     in_place = checkout and base.is_dir()
+    transactional = in_place
     if not in_place:
         if checkout and os.path.lexists(base):
             raise ValueError(f"DATABASE 目标目录已被占用：{base}")
-        prepare_path(base)
+        transactional = prepare_path(base) and checkout
         if not checkout and base.exists():
             shutil.rmtree(base)
-        base.mkdir(parents=True, exist_ok=True)
+        base.mkdir(parents=True, exist_ok=not checkout)
     status = "OK" if content else "EMPTY_CONTENT"
     meta = {
         key: _str(value)
@@ -2394,15 +2468,20 @@ def write_source(row, layer, scope_id, project_id, layer_cfg, system_scope, chan
         scripts = [("procedure_script", script_path, content)]
     outputs[base / "meta.json"] = json.dumps(meta, ensure_ascii=False, indent=2).replace("\n", os.linesep).encode("utf-8")
     changed = []
-    if in_place:
-        if not procedure_checkout:
+    if transactional:
+        script_stamps = {}
+        if in_place and not procedure_checkout and not first_page:
             previous_model = decode_source(local)[0] if local else ""
-            _retire_page_scripts(workspace, base, previous_model, outputs)
+            script_stamps = _retire_page_scripts(workspace, base, previous_model, outputs)
             if canonical not in outputs and local is not None:
                 outputs[canonical] = None
         for path, data in outputs.items():
-            if path == canonical:
+            if not in_place:
+                updated = update_checkout_file(path, data, expected_stamp=None, created_root=base)
+            elif path == canonical:
                 updated = update_checkout_file(path, data, expected_stamp=stamp)
+            elif first_page or path in script_stamps:
+                updated = update_checkout_file(path, data, expected_stamp=script_stamps.get(path))
             else:
                 updated = update_checkout_file(path, data)
             if updated and data is not None:

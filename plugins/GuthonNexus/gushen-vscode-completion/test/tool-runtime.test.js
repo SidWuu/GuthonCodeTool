@@ -279,3 +279,19 @@ test('finds the platform application in a runtime directory including the older 
   fs.writeFileSync(legacyLauncher, 'fixture');
   assert.equal(packagedToolInDirectory(path.dirname(legacyDir), 'darwin'), legacyLauncher);
 });
+
+test('failed descriptor replacement leaves the previous window metadata intact', (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'guthon-descriptor-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const tool = { mode: 'packaged', toolPath: '/fixture/app', toolHome: home };
+  const file = writeRuntimeDescriptor(tool, { buildId: 'first', capabilities: ['lint-structured-v1'] });
+  const before = fs.readFileSync(file, 'utf8');
+  t.mock.method(fs, 'renameSync', (source, destination) => {
+    assert.equal(destination, file);
+    assert.equal(JSON.parse(fs.readFileSync(source, 'utf8')).buildId, 'next');
+    throw Object.assign(new Error('fixture file busy'), { code: 'EBUSY' });
+  });
+  assert.throws(() => writeRuntimeDescriptor(tool, { buildId: 'next' }), /fixture file busy/);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['tool-runtime.json']);
+});

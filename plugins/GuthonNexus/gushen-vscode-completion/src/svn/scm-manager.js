@@ -1,3 +1,5 @@
+const { uploadPermission } = require('../workspace-source-upload');
+
 const CHANGE_STATES = {
   LOCAL_MODIFIED: { id: 'local', label: 'Nexus 修改', icon: 'edit' },
   EXTERNAL_MODIFIED: { id: 'external', label: '其他本地修改', icon: 'diff-modified' },
@@ -126,7 +128,7 @@ class SvnScmManager {
     if (this.quickDiffProvider) record.sourceControl.quickDiffProvider = this.quickDiffProvider;
     record.sourceControl.guthonWorkspaceKey = workspace.workspaceKey;
     record.sourceControl.inputBox.placeholder = 'SVN 提交说明（可选）';
-    record.sourceControl.acceptInputCommand = {
+    record.sourceControl.acceptInputCommand = uploadPermission(workspace) ? undefined : {
       command: 'gushenCompletion.saveSvnToGuthon',
       title: '保存到谷神',
       arguments: [workspace.workspaceKey],

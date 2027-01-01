@@ -118,3 +118,24 @@ test('P1-04: page-bridge.js isolates single-capability DOM failure without break
     resolve();
   }));
 });
+
+test('toolbar shortcut handles Option characters once and ignores synthetic input', () => {
+  const code = fs.readFileSync(path.join(__dirname, 'content.js'), 'utf8');
+  const start = code.indexOf('function handleQuickShortcut(');
+  const end = code.indexOf('listenDocument("click"', start);
+  const saved = [];
+  const context = vm.createContext({
+    currentUiPrefs: { toolbarHidden: false },
+    applyUiPrefs(prefs) { context.currentUiPrefs = prefs; },
+    getStorageLocal() { return {}; },
+    GuthonBridgeUiPrefs: { saveUiPrefs(storage, prefs) { saved.push(prefs.toolbarHidden); } },
+  });
+  vm.runInContext(code.slice(start, end), context);
+  const event = { altKey: true, shiftKey: true, code: 'KeyG', key: '˝', isTrusted: true, preventDefault() {} };
+  context.handleQuickShortcut(event);
+  for (const flag of [{ repeat: true }, { ctrlKey: true }, { isComposing: true }, { isTrusted: false }]) {
+    context.handleQuickShortcut({ ...event, ...flag });
+  }
+  context.handleQuickShortcut({ ...event, key: 'G' });
+  assert.deepEqual(saved, [true, false]);
+});

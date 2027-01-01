@@ -62,11 +62,17 @@ def delete_password(credential_ref: str, *, service: str = CREDENTIAL_SERVICE) -
         raise DatabaseReadonlyError("CREDENTIAL_STORE_FAILED", "无法删除系统凭据，请重新清理该凭据") from error
 
 
-def get_password(credential_ref: str, *, service: str = CREDENTIAL_SERVICE) -> str:
+def previous_password(credential_ref: str, *, service: str = CREDENTIAL_SERVICE) -> str | None:
     try:
-        password = _keyring().get_password(service, credential_ref)
+        return _keyring().get_password(service, credential_ref)
+    except DatabaseReadonlyError:
+        raise
     except Exception as error:
-        raise DatabaseReadonlyError("CREDENTIAL_STORE_FAILED", f"无法读取系统凭据存储: {error}") from error
+        raise DatabaseReadonlyError("CREDENTIAL_STORE_FAILED", "无法读取系统凭据存储，请检查系统凭据库") from error
+
+
+def get_password(credential_ref: str, *, service: str = CREDENTIAL_SERVICE) -> str:
+    password = previous_password(credential_ref, service=service)
     if not password:
         raise DatabaseReadonlyError("CREDENTIAL_MISSING", "系统凭据存储中没有已配置的密码，请在 Nexus 重新配置")
     return password
@@ -161,7 +167,11 @@ def build_diagnosis_config(config: dict, workspace_key: str, payload: dict) -> t
     if engine not in artifacts.ENGINES:
         raise DatabaseReadonlyError("UNSUPPORTED", "仅支持 MySQL/PostgreSQL/Oracle")
     if environment not in artifacts.ENVIRONMENTS:
-        raise DatabaseReadonlyError("CONFIG_INVALID", "数据库环境仅允许 dev/test")
+        raise DatabaseReadonlyError("CONFIG_INVALID", "数据库环境仅允许 dev/test/prod")
+    if environment == "prod" and payload.get("environment") != "prod":
+        raise DatabaseReadonlyError("ENVIRONMENT_UNVERIFIED", "更改生产连接必须显式选择生产环境")
+    if existing and existing["environment"] != environment:
+        raise DatabaseReadonlyError("ENVIRONMENT_MISMATCH", "不能改变已有目标的环境，请新增连接")
     if not host or any(char.isspace() for char in host):
         raise DatabaseReadonlyError("CONFIG_INVALID", "数据库服务器无效")
     if not artifacts.IDENTIFIER.fullmatch(database):
@@ -191,9 +201,10 @@ def build_diagnosis_config(config: dict, workspace_key: str, payload: dict) -> t
     identity = {"engine": engine, "endpoint": f"{host}:{port}", "database": database, "evidenceRef": evidence_ref}
     if schema:
         identity["schema"] = schema
+    if existing and existing.get("connectionId") and not artifacts.same_database(existing_identity, identity):
+        raise DatabaseReadonlyError("ENVIRONMENT_MISMATCH", "已绑定 DBX 的目标不能改变地址、库或 schema，请使用独立目标")
     if scope == "full" and was_full and not payload.get("evidenceRef"):
-        changed_identity = any(str(existing_identity.get(field) or "").lower() != str(identity.get(field) or "").lower() for field in ("engine", "endpoint", "database", "schema"))
-        if changed_identity:
+        if not artifacts.same_database(existing_identity, identity):
             raise DatabaseReadonlyError("ENVIRONMENT_UNVERIFIED", "修改 full 目标连接身份必须提供新的 evidenceRef")
     connection = {"engine": engine, "host": host, "port": port, "database": database, "username": username, "connectTimeoutSeconds": timeout}
     for field in ("credentialRef", "passwordEnv", "passwordFile"):
@@ -228,6 +239,18 @@ def build_diagnosis_config(config: dict, workspace_key: str, payload: dict) -> t
         target["schema"] = schema
     else:
         target.pop("schema", None)
+    # A credential or connection can be referenced by legacy targets in another project.
+    # Never mutate those indirectly from a single-project settings dialog.
+    for project in value["databaseTests"].values():
+        for other in project["targets"]:
+            if other is existing:
+                continue
+            other_ref = other.get("connectionRef")
+            if other_ref == connection_ref or (credential_ref and
+                    connections.get(other_ref, {}).get("credentialRef") == credential_ref):
+                raise DatabaseReadonlyError("BINDING_AMBIGUOUS", "此连接或凭据被多个目标使用，请先为当前项目登记独立连接")
+            if other["expectedIdentityRef"] == identity_ref and existing_identity != identity:
+                raise DatabaseReadonlyError("BINDING_AMBIGUOUS", "此身份由其他目标共用，请为当前项目登记独立连接")
     connections[connection_ref] = connection
     identities[identity_ref] = identity
     if existing is None:
@@ -239,7 +262,7 @@ def build_diagnosis_config(config: dict, workspace_key: str, payload: dict) -> t
     for name in list(by_environment):
         if by_environment[name] == target_id and name != environment:
             del by_environment[name]
-    make_default = payload.get("makeDefault", existing is None)
+    make_default = payload.get("makeDefault", existing is None and environment != "prod")
     if make_default:
         by_environment[environment] = target_id
         defaults["diagnosisTargetId"] = target_id
@@ -452,7 +475,7 @@ def verify_query_scope(cursor, connection: dict, target: dict, sql: str) -> str:
         raise DatabaseReadonlyError("QUERY_UNSUPPORTED", str(error)) from error
     if not references:
         raise DatabaseReadonlyError("QUERY_UNSUPPORTED", "无法识别查询中的数据表")
-    expected = str(target.get("schema") or target["database"]).lower()
+    expected = artifacts.query_schema(target, connection["engine"]).lower()
     for reference in references:
         parts = reference.split(".")
         if connection["engine"] == "oracle":
@@ -544,6 +567,8 @@ def _describe_cursor(cursor, connection: dict, target: dict, table: str) -> dict
 
 def describe(connection: dict, target: dict, table: str) -> dict:
     with readonly_session(connection) as cursor:
+        if target.get("environment") == "prod":
+            _probe_cursor(cursor, connection, target)
         return _describe_cursor(cursor, connection, target, table)
 
 
@@ -579,8 +604,9 @@ def _explain_cursor(cursor, connection, target, sql, max_rows=MAX_ROWS):
 
 def query(connection: dict, target: dict, sql: str, max_rows: int = MAX_ROWS, *, explain=False) -> dict:
     with readonly_session(connection) as cursor:
-        if explain:
+        if explain or target.get("environment") == "prod":
             _probe_cursor(cursor, connection, target)
+        if explain:
             return _explain_cursor(cursor,connection,target,sql,max_rows)
         return _query_cursor(cursor, connection, target, sql, max_rows)
 

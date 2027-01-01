@@ -123,7 +123,8 @@ function impactPanelHtml(rawData, {
   const hotspotRows = filtered.hotspots.length
     ? filtered.hotspots.map((spot) => {
       const codes = Array.isArray(spot.codes) ? spot.codes : [];
-      const firstFinding = filtered.findings.find((f) => f.path === spot.sourcePath || f.path?.endsWith(spot.sourcePath));
+      const firstFinding = filtered.findings.find((f) =>
+        (f.sourcePath ?? f.path) === spot.sourcePath && (f.jsonPointer ?? '') === (spot.jsonPointer ?? ''));
       const line = Number(spot.line) || Number(firstFinding?.line) || 1;
       const column = Number(spot.column) || Number(firstFinding?.column) || 1;
       const codeBadges = codes.map((code) => `<span class="badge${COMPLEXITY_RULE_CODES.has(code) ? ' complexity' : ''}">${e(code)}</span>`).join(' ');
@@ -142,7 +143,7 @@ function impactPanelHtml(rawData, {
     const line = Number(item.line) || 1;
     const column = Number(item.column) || 1;
     const sev = String(item.severity || 'warning').toLowerCase();
-    return `<tr class="jump-row" tabindex="0" data-jump-path="${e(item.path || '')}" data-jump-line="${e(line)}" data-jump-column="${e(column)}">
+    return `<tr class="jump-row" tabindex="0" data-jump-path="${e(item.sourcePath ?? item.path ?? '')}" data-jump-line="${e(line)}" data-jump-column="${e(column)}">
       <td class="source-path" title="${e(item.path)}">${e(item.path)}</td>
       <td class="num">${e(line)}:${e(column)}</td>
       <td><span class="badge ${e(sev)}">${e(item.code || '-')}</span></td>
@@ -306,12 +307,25 @@ async function handleImpactPanelMessage(message, { onChangeDialect, onRefresh, o
   return false;
 }
 
+// The IDE window can reconnect to a different checkout with the same project key.
+function workspaceIdentity(workspace) {
+  if (!workspace?.workspaceKey) return '';
+  return JSON.stringify([workspace.workspaceKey, workspace.sourceMode, workspace.spaceRoot, workspace.root,
+    workspace.checkoutPath, workspace.providerSourceRoot, workspace.workspaceBinding?.digest]);
+}
+
 class ImpactAssessmentPanel {
   constructor({ vscode, runBackend, log = () => {} }) {
     this.vscode = vscode;
     this.runBackend = runBackend;
     this.log = log;
     this.panels = new Map();
+  }
+
+  closeStale(isCurrent) {
+    for (const [key, state] of this.panels) {
+      if (!isCurrent(key, state.identity)) state.close();
+    }
   }
 
   async open(workspace, options = {}) {
@@ -321,13 +335,15 @@ class ImpactAssessmentPanel {
       return undefined;
     }
     const workspaceName = workspace?.name || workspace?.displayName || workspaceKey;
-    const workspaceRoot = workspace?.root || '';
+    const workspaceRoot = workspace?.providerSourceRoot || workspace?.checkoutPath || workspace?.root || '';
+    const identity = workspaceIdentity(workspace);
     const existing = this.panels.get(workspaceKey);
-    if (existing) {
+    if (existing?.identity === identity) {
       existing.panel.reveal?.();
       await existing.reload(options.guthonVersion ?? existing.selectedDialect);
       return existing.panel;
     }
+    existing?.close();
 
     const panel = this.vscode.window.createWebviewPanel(
       'guthonImpactAssessment',
@@ -340,6 +356,13 @@ class ImpactAssessmentPanel {
       workspaceKey,
       workspaceName,
       workspaceRoot,
+      identity,
+      close: () => {
+        if (this.panels.get(workspaceKey) !== state) return;
+        this.panels.delete(workspaceKey);
+        state.generation++;
+        panel.dispose?.();
+      },
       selectedDialect: ALLOWED_DIALECT_VERSIONS.includes(options.guthonVersion) ? options.guthonVersion : '',
       selectedRule: '',
       data: null,
@@ -361,6 +384,7 @@ class ImpactAssessmentPanel {
         try {
           const result = await this.runBackend(workspaceKey, 'impact-assess', args);
           if (generation !== state.generation) return;
+          if (result?.workspaceKey && result.workspaceKey !== workspaceKey) throw new Error('影响评估返回的项目不匹配');
           state.data = normalizeImpactData(result, workspaceKey);
         } catch (error) {
           if (generation !== state.generation) return;
@@ -378,6 +402,7 @@ class ImpactAssessmentPanel {
     this.panels.set(workspaceKey, state);
 
     const msgDisposable = panel.webview.onDidReceiveMessage((message) => {
+      if (this.panels.get(workspaceKey) !== state) return;
       void handleImpactPanelMessage(message, {
         onChangeDialect: async (version) => {
           state.selectedRule = '';
@@ -392,13 +417,17 @@ class ImpactAssessmentPanel {
         },
         onJump: async ({ sourcePath, line, column }) => {
           try {
+            if (!path.isAbsolute(state.workspaceRoot)) return;
+            const generation = state.generation;
             const target = resolveJumpTarget(sourcePath, state.workspaceRoot);
             if (!target) return;
             const document = await this.vscode.workspace.openTextDocument(this.vscode.Uri.file(target));
+            if (generation !== state.generation) return;
             const position = new this.vscode.Position(Math.max(0, line - 1), Math.max(0, column - 1));
             const selection = new this.vscode.Range(position, position);
             await this.vscode.window.showTextDocument(document, { selection, preview: true });
           } catch (error) {
+            if (this.panels.get(workspaceKey) !== state) return;
             this.vscode.window.showErrorMessage?.(`无法跳转到源码：${error.message}`);
           }
         },
@@ -406,6 +435,7 @@ class ImpactAssessmentPanel {
     });
 
     panel.onDidDispose?.(() => {
+      state.generation++;
       msgDisposable?.dispose?.();
       if (this.panels.get(workspaceKey) === state) this.panels.delete(workspaceKey);
     });
@@ -415,10 +445,7 @@ class ImpactAssessmentPanel {
   }
 
   dispose() {
-    for (const state of this.panels.values()) {
-      state.panel.dispose?.();
-    }
-    this.panels.clear();
+    for (const state of this.panels.values()) state.close();
   }
 }
 
@@ -426,6 +453,7 @@ module.exports = {
   ALLOWED_DIALECT_VERSIONS,
   COMPLEXITY_RULE_CODES,
   ImpactAssessmentPanel,
+  workspaceIdentity,
   escapeHtml,
   filterImpactData,
   handleImpactPanelMessage,

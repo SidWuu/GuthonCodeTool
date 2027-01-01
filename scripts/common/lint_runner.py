@@ -323,26 +323,28 @@ def _load_linter_module(script_path: Path):
         raise RuntimeError(f"已安装的 Linter 脚本不得为符号链接：{script_path}")
     resolved = script_path.resolve()
     try:
-        st = resolved.stat()
+        source = resolved.read_bytes()
     except OSError as error:
-        raise RuntimeError(f"无法读取已安装的 Linter 脚本信息：{error}") from error
-    key = f"{resolved}:{st.st_mtime_ns}:{st.st_size}"
-    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
-    module_name = f"_guthon_installed_lint_{digest}"
+        raise RuntimeError(f"无法读取已安装的 Linter 脚本：{error}") from error
+    # One slot per installation. A same-size update inside a timestamp tick
+    # must not load stale bytecode from either sys.modules or __pycache__.
+    module_name = "_guthon_installed_lint_" + hashlib.sha256(str(resolved).encode()).hexdigest()
+    digest = hashlib.sha256(source).digest()
     cached = sys.modules.get(module_name)
-    if cached is not None:
+    if cached is not None and getattr(cached, "__guthon_digest__", None) == digest:
         return cached
     spec = importlib.util.spec_from_file_location(module_name, resolved)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"无法加载已安装的 Linter 模块：{script_path}")
     module = importlib.util.module_from_spec(spec)
-    # Register briefly so dataclass/annotation introspection resolves module globals cleanly.
+    # Dataclass annotations require a registered module during execution.
     sys.modules[module_name] = module
     try:
-        spec.loader.exec_module(module)
-    except Exception:
+        exec(compile(source, str(resolved), "exec", dont_inherit=True), module.__dict__)
+        module.__guthon_digest__ = digest
+    except (Exception, SystemExit) as error:
         sys.modules.pop(module_name, None)
-        raise
+        raise RuntimeError(f"无法加载已安装的 Linter：{error}") from error
     return module
 
 
@@ -482,8 +484,8 @@ def _git_diff_text(space_root: Path, scope_dir: Path, targets: Sequence[Path] | 
 def _resolve_workspace_for_lint(home_path: Path, workspace_key: str | None) -> tuple[Path, dict | None, str | None]:
     try:
         space_root = workspace_root(home_path)
-    except (ValueError, SystemExit, OSError):
-        space_root = (home_path / "var").resolve()
+    except (ValueError, SystemExit, OSError) as error:
+        return home_path, None, f"无法解析开发目录：{error}"
 
     if workspace_key is None or workspace_key == "":
         return space_root, None, None
@@ -1109,6 +1111,7 @@ def assess_rule_impact(
                 for row in conn.execute("PRAGMA table_info(gusen_source_record)")
             }
             path_expr = "s.source_path" if "source_path" in record_cols else "coalesce(s.local_path, '')"
+            local_expr = "s.local_path" if "local_path" in record_cols else "NULL"
             scope_candidates = list(
                 dict.fromkeys(
                     value for value in (workspace.get("workspaceKey"), workspace.get("scopeId")) if value
@@ -1126,7 +1129,8 @@ def assess_rule_impact(
             sql = (
                 f"SELECT f.fragment_id, f.source_record_id, f.fragment_type, f.json_pointer, "
                 f"f.label, f.language, f.line_count, b.content, "
-                f"s.source_id, s.source_name, s.source_table, s.fun_id, {path_expr} AS display_path "
+                f"s.source_id, s.source_name, s.source_table, s.fun_id, {path_expr} AS display_path, "
+                f"{local_expr} AS local_path, s.record_id "
                 f"FROM gusen_source_fragment f "
                 f"JOIN gusen_source_record s ON s.record_id = f.source_record_id "
                 f"JOIN source_body_content b ON b.source_record_id = f.source_record_id "
@@ -1159,6 +1163,12 @@ def assess_rule_impact(
     for row in rows:
         content = str(row.get("content") or "")
         source_path = str(row.get("display_path") or "")
+        if workspace["sourceMode"] == "database" and row["source_table"] in {"page", "procedure"}:
+            from common.legacy_source_read import database_workcopy_identity
+
+            with runtime_home_context(home_path):
+                identity = database_workcopy_identity(workspace, row)
+            source_path = identity.get("sourcePath", source_path)
         source_id = str(row.get("source_id") or "")
         source_name = str(row.get("source_name") or source_id)
         fragment_type = str(row.get("fragment_type") or "")

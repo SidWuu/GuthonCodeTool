@@ -272,6 +272,15 @@ def _redact_bundle_message(text):
     return cleaned[:400]
 
 
+def _bundle_check_message(check):
+    # Do not try to redact arbitrary lines echoed by a YAML or JSON parser.
+    if check.get("code") in {"CONFIG_INVALID", "DATABASE_CONFIG_INVALID"}:
+        return "配置检查失败，请在本机查看环境检查结果"
+    if check.get("name") == "team-governance" and check["status"] != "PASS":
+        return "请在本机核对团队规范安装和检查结果"
+    return _redact_bundle_message(check.get("message", ""))
+
+
 def _collect_redacted_operation_summaries(workspaces):
     """Collect bounded, redacted operation metadata without source bodies, SQL, or credentials."""
     summaries = []
@@ -330,8 +339,9 @@ def diagnostic_bundle(checks, directory, *, workspace_key=""):
             if workspace_key
             else gusen_hub.list_workspaces(config, errors=errors)
         )
-    except (OSError, ValueError, SystemExit) as error:
-        config_load_error = _redact_bundle_message(error)
+    except (OSError, ValueError, SystemExit):
+        # Parser exceptions may embed raw input. Keep details in the local check only.
+        config_load_error = "配置加载失败，请在本机查看环境检查结果"
         errors.append({"workspaceKey": workspace_key or "", "code": "CONFIG_LOAD_FAILED"})
 
     if len(workspaces) > 50:
@@ -359,7 +369,7 @@ def diagnostic_bundle(checks, directory, *, workspace_key=""):
                 "name": check["name"],
                 "status": check["status"],
                 "code": check.get("code", ""),
-                "message": _redact_bundle_message(check.get("message", "")),
+                "message": _bundle_check_message(check),
             }
             for check in checks
         ],

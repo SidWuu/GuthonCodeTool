@@ -89,12 +89,16 @@ def _document_recovery_actions(workspace, record):
     return actions
 
 
-def _enrich_document_receipt(workspace, record, *, mutation=None):
+def _enrich_document_receipt(workspace, record):
+    # Document phase owns these derived fields. Older journals can still carry
+    # the initial PENDING values even after a verified save. Never edit on read.
+    record = record.copy()
+    for field in ("localWrite", "receiptStatus", "readbackStatus", "mutation"):
+        record.pop(field, None)
     return normalize_write_receipt(
         record,
         source_mode="api",
         workspace_key=workspace["workspaceKey"],
-        default_mutation=mutation or "PREPARED",
         recovery_actions=_document_recovery_actions(workspace, record),
     )
 
@@ -385,7 +389,6 @@ def write(workspace, lease_id, preview_id, idempotency_key, *, editor_token=None
                     "phase": "PENDING",
                     "createdAt": time.time(),
                 },
-                mutation="PREPARED",
             )
             op_path = directory / "operations" / (op_id + ".json")
             _save(op_path, record)
@@ -415,7 +418,7 @@ def write(workspace, lease_id, preview_id, idempotency_key, *, editor_token=None
                 if rejected:
                     mutation["state"] = "REJECTED"
                     record["errorCode"] = error.code
-                record = _enrich_document_receipt(workspace, record, mutation=mutation["state"])
+                record = _enrich_document_receipt(workspace, record)
                 _save(op_path, record)
                 raise
             if written["sourceHash"] != draft["candidateHash"]:
@@ -424,13 +427,13 @@ def write(workspace, lease_id, preview_id, idempotency_key, *, editor_token=None
                     actualHash=written["sourceHash"],
                     updatedAt=time.time(),
                 )
-                record = _enrich_document_receipt(workspace, record, mutation="WRITE_STARTED")
+                record = _enrich_document_receipt(workspace, record)
                 _save(op_path, record)
                 raise ApiError(
                     "API_DOCUMENT_VERIFY_FAILED", "写后回读哈希不匹配，请核查操作记录"
                 )
             record.update(phase="LOCAL_WRITTEN", updatedAt=time.time())
-            record = _enrich_document_receipt(workspace, record, mutation="WRITE_STARTED")
+            record = _enrich_document_receipt(workspace, record)
             _save(op_path, record)
             lease.update(sourceHash=written["sourceHash"], closed=True)
             _save(directory / "leases" / (lease_id + ".json"), lease)
@@ -447,7 +450,7 @@ def write(workspace, lease_id, preview_id, idempotency_key, *, editor_token=None
             except Exception as error:
                 record.update(phase="INDEX_FAILED", indexError=str(error))
             record["updatedAt"] = time.time()
-            record = _enrich_document_receipt(workspace, record, mutation="WRITE_STARTED")
+            record = _enrich_document_receipt(workspace, record)
             _save(op_path, record)
             return record
 
@@ -510,23 +513,27 @@ def resume_operation(workspace, operation_id):
     with (file_lock(workspace["contextDir"] / "api/sync.lock"),
           file_lock(directory / "documents.lock"), file_lock(workspace["contextDir"] / "api/source.lock")):
         checked = verify(workspace, operation_id)
+        if checked["phase"] == "REJECTED":
+            return {**checked, "mutationRetried": False}
         if not checked["matchesAfter"]:
             return _enrich_document_receipt(
                 workspace,
                 {**checked, "phase": "RECOVERY_REQUIRED", "mutationRetried": False},
-                mutation="WRITE_STARTED",
             )
         record = operation(workspace, operation_id)
         result = index.update(workspace, [record["path"]])
+        record.pop("indexError", None)
+        record.pop("actualHash", None)
         record.update(phase="VERIFIED" if result.get("complete") else "INDEX_PARTIAL",
-                      indexGeneration=result.get("indexGeneration"), verifiedAt=time.time(), mutationRetried=False)
+                      indexGeneration=result.get("indexGeneration"), indexDiagnosticCount=result.get("diagnosticCount", 0),
+                      verifiedAt=time.time(), mutationRetried=False)
         lease_path = directory / "leases" / (record["leaseId"] + ".json")
         lease = _load(lease_path)
         if lease.get("leaseId") != record["leaseId"] or lease.get("workspaceKey") != workspace["workspaceKey"]:
             raise ApiError("API_DOCUMENT_RECORD_INVALID", "恢复租约身份不匹配")
         lease.update(closed=True, closedAt=time.time())
         _save(lease_path, lease)
-        record = _enrich_document_receipt(workspace, record, mutation="WRITE_STARTED")
+        record = _enrich_document_receipt(workspace, record)
         _save(directory / "operations" / (operation_id + ".json"), record)
         return record
 

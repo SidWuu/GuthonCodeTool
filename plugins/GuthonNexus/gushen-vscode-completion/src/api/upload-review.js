@@ -1,6 +1,6 @@
-function selectUploadFiles(vscode, entries, openDiff, {selectAll = true} = {}) {
+function selectUploadFiles(vscode, entries, openDiff, {selectAll = true, scopeLabel} = {}) {
   const picker = vscode.window.createQuickPick();
-  picker.title = '审阅并选择要上传的源码';
+  picker.title = ['审阅并选择要上传的源码',scopeLabel].filter(Boolean).join(' · ');
   picker.placeholder = '勾选本次文件；点击右侧差异按钮核对内容，回车后确认上传';
   picker.canSelectMany = true;
   picker.matchOnDescription = true;

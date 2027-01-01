@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 import argparse
-from contextlib import closing, nullcontext
+from contextlib import nullcontext
 import json
+import sqlite3
 import sys
 from .client import ApiError, source_pull_timeout
 from .workspace import (
@@ -11,7 +12,6 @@ from .workspace import (
     settings,
     configure,
     pending_scope,
-    save_scope,
     client_for,
     save_project,
     project_metadata,
@@ -20,8 +20,7 @@ from .workspace import (
     last_login,
     active_scope,
 )
-from .download import fetch_system_menu, records
-from .store import ApiStore
+from .store import ApiStore, digest
 
 _SOURCE_PULL_ACTIONS = {"pull", "scope-apply", "refresh"}
 
@@ -136,7 +135,8 @@ def _execute(workspace, action, payload):
                     ) from error
             return result
     if action == "scope-save":
-        return save_scope(workspace, payload)
+        from .scope_selection import save
+        return save(workspace, payload)
     if action == "logout":
         if payload:
             raise ApiError("API_INPUT_INVALID", "退出登录输入含未知字段")
@@ -145,6 +145,7 @@ def _execute(workspace, action, payload):
     store = ApiStore(workspace)
     if action == "status":
         from common.workspace_registry import workspace_index_state
+        from .upload_history import pending_uploads
 
         changes_only = payload.get("changesOnly", False)
         if type(changes_only) is not bool:
@@ -154,15 +155,15 @@ def _execute(workspace, action, payload):
             raise ApiError("API_INPUT_INVALID", "summaryOnly 必须是布尔值")
         files = [] if summary_only else store.status(use_cache=True)
         active = [item for item in files if item["inScope"]]
-        index_state = workspace_index_state(workspace)
-        if index_state["ready"]:
-            from .index import _connection
-
-            with closing(_connection(workspace)) as connection:
-                index_state["indexGeneration"] = connection.execute(
-                    "SELECT state_value FROM gusen_sync_state WHERE state_key='generation'"
-                ).fetchone()[0]
+        index_state = workspace_index_state(workspace, include_generation=True)
         configured = settings(workspace)
+        pending = pending_uploads(store, summaries=True)
+        pending_paths = {path for record in pending for path in record.get("paths", [])}
+        blocks_all = any(not record.get("paths") for record in pending)
+        if pending:
+            for item in active:
+                if blocks_all or item["path"] in pending_paths:
+                    item["uploadPending"] = True
         return {
             "settings": configured,
             "pendingScope": pending_scope(workspace, configured),
@@ -174,16 +175,16 @@ def _execute(workspace, action, payload):
             "summary": {
                 "sourceCount": store.registered_count() if summary_only else len(active),
                 "changedCount": None if summary_only else sum(item["state"] != "CLEAN" for item in active),
-                "uploadableCount": None if summary_only else sum(
-                    item["state"] == "MODIFIED" and not item["readonly"]
+                "uploadableCount": None if summary_only else 0 if blocks_all else sum(
+                    item["state"] == "MODIFIED" and not item["readonly"] and item["path"] not in pending_paths
                     for item in active
                 ),
             },
-            "unverifiedUploadCount": sum(operation.get("kind") in {"upload","module-upload"} and
-                (operation.get("stage") in {"UNKNOWN","REMOTE_REQUEST_STARTED","REMOTE_ACKNOWLEDGED","SAVE_REQUEST_STARTED","CHECKOUT_REQUEST_STARTED"} or
-                 any(item.get("stage") in {"UNKNOWN","REMOTE_REQUEST_STARTED","REMOTE_ACKNOWLEDGED","SAVE_REQUEST_STARTED","CHECKOUT_REQUEST_STARTED"} for item in operation.get("results",[])) or operation.get("kind")=="module-upload" and
-                 (operation.get("stage")=="PREPARED" or any(item.get("stage")=="PREPARED" for item in operation.get("results",[]))))
-                for operation in (store.history(50) if not summary_only else [])),
+            "unverifiedUploadCount": len(pending),
+            # Two windows can resolve and start different items in the same
+            # batch without changing the count. Do not send paths in summaries.
+            **({"unverifiedUploadRevision": digest(json.dumps([blocks_all, sorted(pending_paths)]))}
+               if pending else {}),
             "changesOnly": changes_only,
             "summaryComplete": not summary_only,
             "statusKind": "metadata-only" if summary_only else "scanned",
@@ -253,7 +254,7 @@ def _execute(workspace, action, payload):
     if action in {"read", "diff", "write", "revert"}:
         path = payload.get("path")
         if action == "read":
-            item = store.read(path)
+            item = store.read(path, for_upload=payload.get("forUpload") is True)
             kind = item["metadata"].get("sourceType")
             if kind == "page":
                 from .native_page import is_metadata_only
@@ -303,11 +304,14 @@ def _execute(workspace, action, payload):
         return result
     if action == "conflict":
         path = payload.get("path")
+        if payload.get("view") == "merge":
+            from .conflict_review import merge_page
+            return merge_page(store, path, payload.get("offset", 0), payload.get("maxChars", 50000))
         if "view" in payload:
             from .source_diff import read_diff
             return read_diff(workspace, path, view=payload["view"], offset=payload.get("offset", 0),
                              max_chars=payload.get("maxChars", 50000), conflict=True)
-        record = store.conflict(path)
+        record = store.conflict(path, include_candidate=payload.get("summaryOnly") is not True)
         if payload.get("summaryOnly") is True:
             return {key: value for key, value in record.items() if key not in {"base", "local", "remote"}}
         return record
@@ -318,11 +322,19 @@ def _execute(workspace, action, payload):
             payload.get("expectedHash"),
             payload.get("content"),
             expected_remote_hash=payload.get("expectedRemoteHash"),
+            expected_review_hash=payload.get("expectedReviewHash"),
+            expected_candidate_hash=payload.get("expectedCandidateHash"),
+            expected_draft_hash=payload.get("expectedDraftHash"),
             editor_token=payload.get("editorToken"),
         )
+        if result.get("stage") == "DRAFT_SAVED":
+            return result
         from .index import update
 
-        result["index"] = update(workspace, [payload["path"]])
+        try:
+            result["index"] = update(workspace, [payload["path"]])
+        except (ApiError, OSError, sqlite3.Error, RuntimeError) as error:
+            result["index"] = {"complete": False, "code": getattr(error, "code", "API_INDEX_UPDATE_FAILED")}
         return result
     if action in {"export-changes", "import-changes"}:
         from .change_bundle import export_changes, import_changes
@@ -331,7 +343,13 @@ def _execute(workspace, action, payload):
             workspace, payload
         )
     if action == "history":
-        return {"operations": store.history(payload.get("limit", 20))}
+        from .upload_history import pending_uploads
+        if any(type(payload.get(name, False)) is not bool for name in ("pendingOnly", "includePending")):
+            raise ApiError("API_INPUT_INVALID", "未决历史选项必须为布尔值")
+        result = {} if payload.get("pendingOnly") else {"operations": store.history(payload.get("limit", 20))}
+        if payload.get("pendingOnly") or payload.get("includePending"):
+            result["pendingUploads"] = pending_uploads(store, summaries=True)
+        return result
     if action == "operation":
         from . import sync
 
@@ -510,12 +528,16 @@ def _execute(workspace, action, payload):
     if action == "designer-context":
         return client.designer_context()
     if action == "system-menu":
+        from .download import fetch_system_menu
+
         system_ids = settings(workspace)["systemIds"]
         systems = project_metadata(workspace).get("systems", [])
         response, menu = fetch_system_menu(client, system_ids=system_ids or None, systems=systems)
         save_project(workspace, menu_tree=menu)
         return {"menu": response}
     if action in {"systems", "data-sources"}:
+        from .download import records
+
         systems = action == "systems"
         key = "systems" if systems else "dataSources"
         endpoint = (
@@ -532,9 +554,19 @@ def _execute(workspace, action, payload):
             {k: str(row[k]) for k in fields if row.get(k) is not None}
             for row in records(client.request(endpoint))
         ]
-        save_project(
-            workspace, **({"systems": rows} if systems else {"data_sources": rows})
-        )
+        if systems and payload.get("forScope") is True:
+            from .scope_selection import describe
+            details = describe(workspace)
+            if details["settings"]["serverUrl"] != client.root_url:
+                raise ApiError("API_SCOPE_STALE", "平台连接已变化，请重新打开范围")
+            return {key: rows, **details}
+        # The system-to-source mapping determines checkout membership. Only
+        # a checked publication may replace it on an established baseline.
+        with configuration_lock(workspace):
+            if settings(workspace)["serverUrl"] != client.root_url:
+                raise ApiError("API_SCOPE_STALE", "平台连接已变化，请重新读取目录")
+            if not systems or not store.path.is_file():
+                save_project(workspace, **({"systems": rows} if systems else {"data_sources": rows}))
         return {key: rows}
     from . import sync
 
@@ -550,7 +582,7 @@ def _execute(workspace, action, payload):
                 "scope": scope, "sourcePublished": False, "checkOnly": True,
             }
 
-        return sync.pull(workspace, client)
+        return sync.pull(workspace, client, expected_revision=payload.get("expectedRevision"))
     if action == "refresh":
         return sync.refresh(workspace, client, payload)
     if action == "prepare-page-edit":
@@ -584,17 +616,19 @@ def run(workspace, args):
         parsed.action == "pull" and isinstance(payload, dict) and payload.get("checkOnly") is True
     )
     try:
-        from .progress import operation, emit
+        from .progress import operation, receipt
 
-        with operation(workspace["workspaceKey"], parsed.action):
+        response = {}
+        with operation(workspace["workspaceKey"], parsed.action, response=response):
+            if parsed.action in {"upload-reviewed", "verify-upload"} and isinstance(payload, dict):
+                receipt(payload)
             result = handler(workspace, parsed.action, payload)
             if parsed.action == "session":
                 result["sessionScope"] = "nexus" if parsed.nexus_session else "process"
                 if not parsed.nexus_session and not result["authenticated"]:
                     result["hint"] = "此结果仅属于当前后端进程。核验项目的 Nexus 登录请使用 api session --nexus-session。"
-            if parsed.action != "status":
-                state = "部分完成，请核对结果" if result.get("complete") is False else "已返回处理结果"
-                emit(state)
+            if isinstance(result, dict):
+                receipt(result)
     except Exception as error:
         if publishes_source:
             from common import gusen_hub
@@ -647,6 +681,7 @@ def run(workspace, args):
                 "ok": True,
                 "workspaceKey": workspace["workspaceKey"],
                 "sourceMode": "api",
+                **response,
                 **result,
             },
             ensure_ascii=False,

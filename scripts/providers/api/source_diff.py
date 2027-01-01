@@ -1,16 +1,16 @@
 """Bounded, source-hash-bound raw and semantic PAGE comparisons."""
 from pathlib import PurePosixPath
 
-from common.page_comparison import render_page_diff
-from . import native_page
 from .client import ApiError
 from .content import source_name
-from .index import page_format
-from .page_source import comparison_model, normalize_saved_model
 from .store import ApiStore, digest
 
 
 def _page_views(before, after, metadata):
+    from common.page_comparison import render_page_diff
+    from . import native_page
+    from .page_source import comparison_model, normalize_saved_model
+
     models = [normalize_saved_model(comparison_model(value, metadata["pageId"])) for value in (before, after)]
     return render_page_diff(
         *models, equal=native_page._same,
@@ -23,7 +23,7 @@ def read_diff(workspace, path, *, view='auto', offset=0, max_chars=50000, confli
         raise ApiError('API_INPUT_INVALID', '差异视图或分页参数无效')
     store = ApiStore(workspace)
     if conflict:
-        record = store.conflict(path)
+        record = store.conflict(path, include_candidate=False)
         before, after = record['local'], record['remote']
         if digest(after) != record['remoteHash']:
             raise ApiError('API_SOURCE_CHANGED', '冲突的平台原文与版本记录不一致，请重新同步')
@@ -38,6 +38,8 @@ def read_diff(workspace, path, *, view='auto', offset=0, max_chars=50000, confli
         versions = {'sourceHash': item['sourceHash'], 'baseHash': item['baseHash']}
     readable, message, total_changes = False, '', None
     if view != 'raw' and item['metadata'].get('sourceType') == 'page':
+        from .index import page_format
+
         try:
             page_kind = page_format(item)
             if page_kind in {'json', 'native-xml'}:

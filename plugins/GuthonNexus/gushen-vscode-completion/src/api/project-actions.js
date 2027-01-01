@@ -1,3 +1,5 @@
+const {requireUpload}=require('../workspace-source-upload');
+
 async function showProjectActions({vscode,getWorkspaces,bridge}) {
   let workspaces, projectsUnavailable=false;
   try {workspaces=await getWorkspaces();}
@@ -14,6 +16,8 @@ async function showProjectActions({vscode,getWorkspaces,bridge}) {
       item('检查运行环境','runDoctor',{project:true}),
       item('执行源码排查','runDiagnosis',{project:true}),
       item('查看排查记录','showDiagnosisHistory',{project:true}),
+      item('数据库查询与验证','configureDatabaseDiagnosis',{project:true,description:'配置只读连接'}),
+      item('使用 DBX MCP 查询','queryDatabaseDbx',{project:true,description:'选择已有连接，无需重填密码'}),
     ],
     '项目管理':[
       item('查看工作区源码','openApiCheckout',{project:true}),
@@ -26,7 +30,7 @@ async function showProjectActions({vscode,getWorkspaces,bridge}) {
       item('退出登录','logoutApiSource',{project:true}),
     ],
     '检查更新':[
-      item('检查工具组件更新','checkToolUpdate'),item('检查官方补全更新','checkOfficialUpdate'),
+      item('检查工具组件更新','checkToolUpdate'),item('检查与重连源码 MCP','checkSourceHelper'),item('检查官方补全更新','checkOfficialUpdate'),
       item('选择更新来源','selectUpdateSource'),
       item('回退官方补全','rollbackOfficialUpdate'),item('回退后端版本','rollbackToolUpdate'),
     ],
@@ -72,6 +76,7 @@ function projectSourceHandler({vscode,selectWorkspace,onLegacyAction,legacyActio
       if(fromOverview && (value?.kind!=='project' || !key)) throw new Error('请从项目总览的项目行执行操作');
       const workspace=await selectWorkspace(key);
       if(!workspace)return;
+      if(legacyAction==='upload')requireUpload(workspace);
       if(!workspace.sourceMode || workspace.sourceMode==='api') {
         if(apiCommand)return await vscode.commands.executeCommand('gushenCompletion.'+apiCommand,workspace.workspaceKey);
         return;

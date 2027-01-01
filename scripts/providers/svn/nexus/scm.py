@@ -17,7 +17,7 @@ from typing import Callable
 from urllib.parse import quote
 
 from common.page_projection import extract_page_scripts, pointer_parts, pointer_value
-from common.workspace_source_upload import require_enabled
+from common.workspace_source_upload import require_enabled, require_live_upload
 from providers.svn.checkout import (
     atomic_json,
     file_hash,
@@ -1029,6 +1029,7 @@ def platform_save(
                     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
                         handle.write(commit_message)
                         handle.write("\n")
+                    require_live_upload(workspace)
                     attempted = True
                     result = run_remote_svn(
                         ["commit", "--file", message_path, *map(str, targets)],

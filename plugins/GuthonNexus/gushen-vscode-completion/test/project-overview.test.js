@@ -7,7 +7,7 @@ class EventEmitter {constructor(){this.event=()=>({dispose(){}});}fire(){}dispos
 class TreeItem {constructor(label){this.label=label;}}
 const vscode={EventEmitter,TreeItem,TreeItemCollapsibleState:{None:0},ThemeIcon:class {constructor(id){this.id=id;}}};
 const snapshot=()=>({workspaces:[
-  {workspaceKey:'ws_api',name:'API 产品',aliases:['api-alias'],sourceMode:'api',root:'/home/var/api',workspaceBinding:{digest:'a'}},
+  {workspaceKey:'ws_api',name:'API 产品',aliases:['api-alias'],sourceMode:'api',root:'/home/var/api',workspaceBinding:{digest:'a'},sourceUpload:{enabled:true}},
   {workspaceKey:'projects.s',name:'旧项目',sourceMode:'svn',executionReady:false,root:'/home/var/s'},
   {workspaceKey:'products.d',name:'旧产品',sourceMode:'database',executionReady:false,root:'/home/var/d'}],
   configErrors:[{workspaceKey:'bad',code:'CONFIG_INVALID',message:'源码路径冲突'}]});
@@ -102,9 +102,12 @@ test('diagnostic selection clears the actionable and persisted key without retar
 });
 
 
-test('project right-click offers update, upload and deletion in all three unified providers',()=>{
+test('project right-click offers update, upload and deletion in enabled unified providers',()=>{
   const {workspaceKeyFrom}=require('../src/api/project-actions');
-  const view=new ProjectOverview({vscode});view.setSnapshot(snapshot(),'ws_api');
+  const data=snapshot();
+  for(const w of data.workspaces)Object.assign(w,{executionReady:true,sourceUpload:{enabled:true,origin:'https://example.test'},
+    checkoutLayout:'manifest-working-copies',capabilities:{'svn.platform_save':true}});
+  const view=new ProjectOverview({vscode});view.setSnapshot(data,'ws_api');
   const contexts=view.getChildren().filter(row=>row.kind==='project').map(row=>view.getTreeItem(row).contextValue);
   assert.deepEqual(contexts,['guthonProject.project.api','guthonProject.project.svn','guthonProject.project.database']);
   assert.equal(workspaceKeyFrom(view.getChildren()[1]),'projects.s');

@@ -80,7 +80,27 @@ async function configureSourceConnection({vscode, workspace, load, save, refresh
     : 'SVN 地址和用户名已保存。');
 }
 
-async function configureSourceScope({vscode, workspace, request, refreshProjects}) {
+function svnScopeChoices(options, existing) {
+  const choices=[], represented=new Set();
+  for(const option of options) {
+    const paths=option.paths;
+    const selected=paths.filter(path=>existing.has(path));
+    for(const path of selected) represented.add(path);
+    if(selected.length && selected.length!==paths.length) {
+      const extra=paths.filter(path=>!existing.has(path));
+      choices.push({...option,paths:selected,picked:true,description:`已选 ${selected.length}/${paths.length} · 保留原目录`,detail:selected.join('、')});
+      choices.push({label:`补全 ${option.label}`,paths,description:`新增 ${extra.length} 个目录`,detail:extra.join('、')});
+    } else {
+      choices.push({...option,picked:existing.has('.') || !!selected.length,detail:paths.join('、')});
+    }
+  }
+  for(const path of existing) {
+    if(path!=='.' && !represented.has(path)) choices.push({label:path,paths:[path],picked:true,description:'保留原目录'});
+  }
+  return choices;
+}
+
+async function configureSourceScope({vscode, workspace, request, refreshProjects, update}) {
   const window=vscode.window, current=await request({action:'scope-list'});
   if(current.workspaceKey!==workspace.workspaceKey || current.sourceMode!==workspace.sourceMode
       || !Array.isArray(current.options)) throw new Error('同步范围与当前项目不一致');
@@ -89,20 +109,37 @@ async function configureSourceScope({vscode, workspace, request, refreshProjects
   const existing=new Set(database?current.systemAliases:current.scopePaths);
   if(!database && current.scopeConfigured===false)existing.delete('.');
   const grouped=!database && current.options.every(option=>Array.isArray(option.paths));
-  const scopes=[...existing];
-  const choices=current.options.map(option=>({...option,picked:grouped
-    ? scopes.includes('.') || option.paths.some(path=>scopes.some(previous=>path===previous || path.startsWith(previous+'/')))
-    : existing.has(option.id)}));
-  const selected=await window.showQuickPick(choices,{
+  const choices=grouped ? svnScopeChoices(current.options,existing)
+    : current.options.map(option=>({...option,picked:existing.has(option.id)}));
+  const choice=await require('./scope-picker').pickScope(vscode,choices,{
     title:workspace.displayName+' · '+(database?'选择同步子系统':'选择 SVN 同步范围'),
-    canPickMany:true, matchOnDescription:true,matchOnDetail:true,
-  });
-  if(!selected)return;
+    matchOnDescription:true,matchOnDetail:true,
+  }, !!update);
+  if(!choice)return;
+  const {selected}=choice;
   if(!selected.length)throw new Error('请至少选择一项同步范围');
+  if(selected.some(option=>!choices.includes(option))) throw new Error('所选同步范围已失效，请重新选择');
   const whole=grouped && (selected.some(option=>option.id==='.') || (existing.has('.') && selected.length===choices.length));
-  await request({action:'scope-save',sourceMode:current.sourceMode,revision:current.revision,
-    selected:whole?['.']:selected.map(option=>option.id),...(grouped && !whole?{grouped:true}:{})});
-  await refreshProjects();
+  const paths=whole ? ['.'] : [...new Set(selected.flatMap(option=>grouped ? option.paths : [option.id]))];
+  const added=paths.filter(path=>!existing.has(path));
+  const removed=[...existing].filter(path=>!paths.includes(path));
+  if(!added.length && !removed.length) return choice.update ? update(current) : {changed:false};
+  if(grouped) {
+    if(!current.optionsRevision) throw new Error('无法核对 SVN 目录版本，请检查配套后端');
+    if(existing.size) {
+      const detail=[workspace.displayName, ...added.map(path=>'新增　'+path), ...removed.map(path=>'移出　'+path)].join('\n');
+      if(await window.showWarningMessage('确认更改 SVN 同步目录？',{modal:true,detail},'确认范围')!=='确认范围') return;
+    }
+  }
+  if(database && removed.length) {
+    const detail=[workspace.displayName,...removed.map(id=>'移出　'+id)].join('\n');
+    if(await window.showWarningMessage('确认移出 DATABASE 子系统？',{modal:true,detail},'确认范围')!=='确认范围') return;
+  }
+  const saved=await request({action:'scope-save',sourceMode:current.sourceMode,revision:current.revision,
+    selected:paths,...(grouped?{optionsRevision:current.optionsRevision}:{})});
+  if(saved.changed!==false)await refreshProjects();
+  if(choice.update)return update(saved);
+  if(saved.changed===false)return saved;
   return window.showInformationMessage('同步范围已保存。可点击“更新源码”拉取。');
 }
 

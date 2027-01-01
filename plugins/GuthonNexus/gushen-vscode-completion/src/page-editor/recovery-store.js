@@ -13,6 +13,7 @@ const MAX_RETAINED_RECORDS = 60;
 class PageRecoveryStore {
   constructor(context, { maxRetained = MAX_RETAINED_RECORDS } = {}) {
     this.root = context?.storageUri?.fsPath || context?.globalStorageUri?.fsPath;
+    this.workspaceState = context?.workspaceState;
     this.maxRetained = Number.isInteger(maxRetained) && maxRetained > 0 ? maxRetained : MAX_RETAINED_RECORDS;
   }
   directory(key) {
@@ -24,6 +25,23 @@ class PageRecoveryStore {
     let entries;
     try { entries = await fs.readdir(directory); }
     catch (error) { if (error.code === 'ENOENT') return 0; throw error; }
+    if (entries.length <= this.maxRetained) return 0;
+    // save() runs before the controller commits its new workspaceState reference.
+    // Both histories must remain readable, even when longer than the retention limit.
+    const pending = [this.workspaceState?.get(key)?.recovery];
+    const visited = new Set();
+    for (const id of keepIds) pending.push({kind: 'page-recovery-v1', id});
+    while (pending.length) {
+      let record = pending.pop();
+      if (!record || visited.has(record)) continue;
+      if (reference(record)) {
+        if (visited.has(record.id)) continue;
+        visited.add(record.id);
+        keepIds.add(record.id);
+        record = await this.head(key, record);
+      } else visited.add(record);
+      pending.push(record.previous, record.recovery);
+    }
     const candidates = [];
     for (const name of entries) {
       if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;

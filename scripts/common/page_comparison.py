@@ -1,4 +1,5 @@
 """Read-only semantic PAGE differences, with native identities across array moves."""
+from decimal import Decimal
 import json
 import re
 
@@ -55,10 +56,13 @@ def same_json_value(before, after):
             and json.dumps(before, sort_keys=True) == json.dumps(after, sort_keys=True))
 
 
+_JSON_NUMBERS = (int, float, Decimal)
+
+
 def same_database_page_value(before, after):
     """Compare JSON numbers by value, preserving other types and integer precision."""
     if type(before) is not type(after):
-        return type(before) in (int, float) and type(after) in (int, float) and before == after
+        return type(before) in _JSON_NUMBERS and type(after) in _JSON_NUMBERS and before == after
     if isinstance(before, dict):
         return before.keys() == after.keys() and all(
             same_database_page_value(value, after[key]) for key, value in before.items()

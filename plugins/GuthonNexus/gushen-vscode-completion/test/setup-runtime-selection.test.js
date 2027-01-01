@@ -163,7 +163,8 @@ test('setup timeouts read back the exact data directory without replaying setup'
 function fixture(t, {cancel = false, confirmed = false, readError = false, setupMode = 'setup',
   workspaceDirectory, namedRootSupported = true, direct = false, localExecutable = false, badExecutable = false,
   preferredMode = 'packaged', workbenchTargetsNewHome = false, invalidFallback = false, cancelTeam = false,
-  unified = true, trusted = true, authAction, selectedMode = 'packaged', reconnectFolder, reconnectError} = {}) {
+  unified = true, trusted = true, authAction, selectedMode = 'packaged', reconnectFolder, reconnectError,
+  localOnly=false, terminalResult, teamRequired=false, askEntry} = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-runtime-selection-'));
   t.after(() => fs.rmSync(directory, {recursive:true, force:true}));
   const oldHome = path.join(directory, 'old-svn'), newHome = path.join(directory, 'new-api');
@@ -206,9 +207,12 @@ function fixture(t, {cancel = false, confirmed = false, readError = false, setup
       showErrorMessage:(message,...actions)=>{
         messages.push(message);
         return actions.includes(authAction) ? authAction : undefined;
-      },showInformationMessage:async()=> '稍后'}};
-  const context = {module:{exports:{}},process:{ ...process, env:{ ...process.env, GUTHON_TEAM_MARKETPLACE_URL:undefined }},
-    path,fs,vscode,...runtime,workspaceRoot,windowToolHome,workspaceSetupCard,hasWorkspaceConfigFiles,
+      },showInformationMessage:async(message,...actions)=>{
+        if (actions.includes('核对并继续') && terminalResult && !requests.some(item=>item.command==='governance-status'))return '核对并继续';
+        return '稍后';
+      }}};
+  const context = {module:{exports:{}},process:{ ...process, env:{ ...process.env, GUTHON_TEAM_MARKETPLACE_URL:teamRequired?teamSource:undefined }},
+    path,fs,vscode,...runtime,...require('../src/onboarding-team'),workspaceRoot,windowToolHome,workspaceSetupCard,hasWorkspaceConfigFiles,
     withOperationProgress:async(_vscode,_options,operation)=>operation(),
     toolOutput:()=>({appendLine:line=>logs.push(line)}),
     context:{globalStorageUri:{fsPath:directory},globalState:{get:key=>savedSources.get(key),update:async(key,value)=>savedSources.set(key,value)}},
@@ -217,13 +221,14 @@ function fixture(t, {cancel = false, confirmed = false, readError = false, setup
     prepareScriptRuntime: async file => ({ runtime: { mode: 'script', toolPath: apiTool, toolEntry: file } }),
     verifyExecutable:async file=>{probes.push(file);assert.ok(fs.existsSync(file));if(badExecutable)throw Error('fixture rejected');return '0.5.0';},
     prepareWorkspaceSetup:direct || reconnectFolder ? prepareWorkspaceSetup : async()=>({mode:setupMode,toolHome:newHome,workspaceDirectory}),
-    workspaceTeamSource:async(_window,configured,edit)=>{
+    workspaceTeamSource:async(_window,configured,edit,options)=>{
       teamSourceSelections.push(configured);
+      if (localOnly) return options?.allowLocal ? {local:true} : undefined;
       return cancelTeam ? undefined : edit ? teamSource : configured || (authAction ? 'http://example.test/team.git' : teamSource);
     },
     openTeamSyncTerminal:(_window,tool,args)=>terminals.push({tool,args}),
     selection:{clear(){},select:async(key)=>reselected.push(key)},workspaceRegistry:{invalidate(){}},
-    refreshGeneration:0,projectCard:{invalidate(){}},apiServices:{reset:async()=>{},sourceTree:{refresh(){}},
+    refreshGeneration:0,projectCard:{invalidate(){},askEntry},apiServices:{reset:async()=>{},sourceTree:{refresh(){}},
       hasDifferentBackend:version=>version && context.processClient.backendVersion && context.processClient.backendVersion!==version,
       async restartToolHosts(extra){
         const clients=[context.processClient,...extra];
@@ -234,6 +239,8 @@ function fixture(t, {cancel = false, confirmed = false, readError = false, setup
     processClient:{stop:async()=>logs.push('main-stop'),request:async(tool,command,args,key,input)=>{
       requests.push({tool,command,args,key,input});
       if(readError)throw new Error('fixture unreadable');
+      if(command==='governance-status')return {ok:true,installed:true,workspaceRoot:path.join(newHome,'var'),
+        status:'ready',gitHook:{isGitRepo:true,ready:terminalResult==='ready'},linter:{valid:true}};
       if(reconnectFolder && command==='workspaces') {
         const root=path.join(newHome,'dev/workspace/yh');
         return {ok:true,workspaces:[{workspaceKey:'ws_yh',sourceMode:'api',checkoutPath:path.join(root,'checkout'),contextDir:path.join(root,'context')}]};
@@ -273,6 +280,31 @@ function fixture(t, {cancel = false, confirmed = false, readError = false, setup
     invocations,probes,messages,sibling,fallback,opened,terminals,scriptPath,requests,reselected,logs,editorCommands,
     pickerCalls:()=>pickerCalls,assertOldDescriptor:()=>assert.deepEqual(fs.readFileSync(oldDescriptor),descriptorBefore)};
 }
+
+test('first connection confirms the directory, runtime and team once, then opens creation directly',async t=>{
+  const forms=[];
+  const f=fixture(t,{direct:true,confirmed:true,localExecutable:true,askEntry:async fields=>{
+    forms.push(fields);
+    return {source:teamSource,proceed:true};
+  }});
+  await f.handler('current');
+  assert.equal(forms.length,1);
+  assert.equal(forms[0].home,f.newHome);
+  assert.equal(forms[0].root,f.opened);
+  assert.equal(forms[0].runtime,f.sibling);
+  assert.equal(f.invocations.length,1);
+  assert.deepEqual(Array.from(f.invocations[0][1]),['--team-source',teamSource]);
+  assert.equal(f.invocations[0][2],false);
+  assert.deepEqual(f.teamSourceSelections,[]);
+  assert.deepEqual(f.editorCommands,[['gushenCompletion.addWorkspace']]);
+});
+
+test('cancelled combined setup never initializes, persists settings or enters creation',async t=>{
+  const f=fixture(t,{direct:true,confirmed:true,localExecutable:true,askEntry:async()=>undefined});
+  await f.handler('current');
+  assert.deepEqual([f.invocations,f.editorCommands,f.writes],[[],[],[]]);
+  f.assertOldDescriptor();
+});
 
 test('setup guides an opened data directory with an existing var to the development folder', async t => {
   const f = fixture(t, { confirmed: true });
@@ -334,6 +366,33 @@ test('cancelling team source selection leaves the workspace association untouche
   assert.equal(f.invocations.length,0);
   assert.equal(f.writes.length,0);
   f.assertOldDescriptor();
+});
+
+test('only a permitted local choice runs layout setup and connects the original root',async t=>{
+  for(const required of [true,false]) {
+    const f=fixture(t,{confirmed:true,localOnly:true,teamRequired:required});
+    await f.handler();
+    if(required) {
+      assert.equal(f.invocations.length,0);
+      assert.equal(f.writes.length,0);
+    } else {
+      assert.deepEqual(f.invocations.map(item=>Array.from(item[1])),[['--no-team-sync']]);
+      assert.equal(f.local.toolHome ?? f.values.toolHome,f.newHome);
+    }
+  }
+});
+
+test('initial team authentication continues only from verified terminal results, never repeats setup',async t=>{
+  for(const terminalResult of ['ready','failed',undefined]) {
+    const f=fixture(t,{confirmed:true,authAction:'在终端认证并同步',terminalResult});
+    await f.handler();
+    assert.equal(f.invocations.length,1);
+    assert.equal(f.terminals.length,1);
+    assert.equal(f.local.toolHome ?? f.values.toolHome,terminalResult==='ready' ? f.newHome:f.oldHome);
+    assert.deepEqual(f.requests.map(item=>item.command),terminalResult?['configuration-info','governance-status']:[]);
+    assert.ok(f.requests.every(item=>item.tool.toolHome===f.newHome));
+    f.assertOldDescriptor();
+  }
 });
 
 test('manual team sync reuses the initialized workspace source and never requests a project',async t=>{

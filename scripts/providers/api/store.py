@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 import difflib
 import hashlib
+import heapq
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -13,17 +14,24 @@ import sys
 import uuid
 from common.persistence import atomic_bytes, atomic_text, file_lock
 from common.source_merge import merge_text as merge
-from . import baseline, page_source, publication
+from . import baseline, publication
 from .client import ApiError
-from .content import source_name
+from .content import BATCH_EXPORT, has_editable_baseline, source_name
 from .workspace import in_scope, settings, active_scope
 from .editor_state import assert_writable
-from .page_source import BATCH_EXPORT, ORIGIN
-from .progress import emit as emit_progress
+from .progress import changed_bytes, emit as emit_progress, show_local_progress
 
 
 def digest(content):
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def merge_incoming(path, base, local, remote, previous, metadata):
+    if has_editable_baseline(previous) and has_editable_baseline(metadata):
+        from .page_source import merge_checkout
+
+        return merge_checkout(base, local, remote, path, metadata)
+    return merge(base, local, remote)
 
 
 class ApiStore:
@@ -181,16 +189,10 @@ class ApiStore:
             rows = conn.execute("""SELECT path, CASE
                 WHEN substr(path,1,8)='systems/' OR substr(path,1,12)='datasources/'
                 THEN NULL ELSE metadata END FROM source""")
-            count = 0
-            for path, raw in rows:
-                kind, separator, tail = path.partition("/")
-                if separator and kind == "systems":
-                    count += tail.partition("/")[0] in scope["systemIds"]
-                elif separator and kind == "datasources":
-                    count += tail.partition("/")[0] in scope["dataSourceIds"]
-                elif scope["includeProjectFiles"]:
-                    count += json.loads(raw).get("sourceType") in {"skill", "public", "config"}
-            return count
+            # Module parameter directories are selected by system, independently
+            # of project files. Use the checkout scan's scope rules for both.
+            return sum(in_scope(self.workspace, path, json.loads(raw) if raw is not None else {}, scope=scope)
+                       for path, raw in rows)
 
     def related(self, kind, metadata, identity_keys):
         """Resolve an inherited companion from metadata without scanning source bodies."""
@@ -227,10 +229,10 @@ class ApiStore:
                 result.append({**current, "baseContent": item["baseContent"]})
         return result
 
-    def read(self, path):
+    def read(self, path, *, include_base=False, for_upload=False):
         item = self._record(path)
-        content, source_hash = self._read_source(path)
-        return {
+        content, source_hash, _ = self._read_source(path)
+        result = {
             "path": path,
             "sourcePath": path,
             "name": source_name(item["metadata"]),
@@ -239,7 +241,12 @@ class ApiStore:
             "metadata": item["metadata"],
             "readonly": item["readonly"],
             "baseHash": digest(item["baseContent"]),
+            **({"baseContent": item["baseContent"]} if include_base else {}),
         }
+        if for_upload:
+            from .upload_review import fingerprint
+            result["reviewHash"] = fingerprint(self.workspace, result)
+        return result
 
     def _read_source(self, path):
         target = self._path(path)
@@ -250,19 +257,42 @@ class ApiStore:
             content = raw.decode("utf-8")
         except UnicodeDecodeError as error:
             raise ApiError("API_SOURCE_ENCODING", "API源码必须保留UTF-8编码") from error
-        return content, hashlib.sha256(raw).hexdigest()
+        return content, hashlib.sha256(raw).hexdigest(), len(raw)
 
-    def index_inputs(self):
-        """Read the active source metadata once, closing SQLite before reading files."""
+    def index_inputs(self, scope, *, paths=None, check_baseline=True):
+        """Stream one locked generation, without reopening the baseline per file.
+
+        A registered but missing file keeps its identity and diagnostic only.
+        Deleted and unauthorized records are absent from this iterator.
+        """
         self._verify_binding()
-        scope = active_scope(self.workspace)
+        if not self.path.is_file():
+            return
         with closing(sqlite3.connect(self.path)) as conn:
-            rows = conn.execute("SELECT path,metadata,readonly FROM source ORDER BY path").fetchall()
-        for path, raw_meta, readonly in rows:
-            meta = json.loads(raw_meta)
-            if not meta.get("remoteDeleted") and in_scope(self.workspace, path, meta, scope=scope):
-                _content, source_hash = self._read_source(path)
-                yield path, json.dumps(meta, ensure_ascii=False), bool(readonly), source_hash
+            # A single pass over the baseline runs alongside the index writer.
+            # Keep only a small read window instead of a second full page cache.
+            conn.execute("PRAGMA cache_size=-256")
+            column = "content" if check_baseline else "NULL"
+            query = f"SELECT path,metadata,readonly,{column} FROM source"
+            if paths is None:
+                rows = conn.execute(query + " ORDER BY path")
+            else:
+                rows = (row for path in paths for row in conn.execute(query + " WHERE path=?", (path,)))
+            for path, raw_meta, readonly, stored in rows:
+                meta = json.loads(raw_meta)
+                if meta.get("remoteDeleted") or not in_scope(self.workspace, path, meta, scope=scope):
+                    continue
+                if check_baseline:
+                    baseline.decode(stored)
+                try:
+                    content, source_hash, size = self._read_source(path)
+                except ApiError as error:
+                    if error.code != "API_SOURCE_MISSING":
+                        raise
+                    content, source_hash, size = None, "", 0
+                yield {"path": path, "metadata": meta, "readonly": bool(readonly),
+                       "content": content, "sourceHash": source_hash, "sourceBytes": size}
+                del content
 
     def status(self, *, use_cache=False):
         self._verify_binding()
@@ -359,7 +389,7 @@ class ApiStore:
                                 closed = fingerprint(os.fstat(handle.fileno()))
                             observed = fingerprint(os.lstat(target))
                         except (FileNotFoundError, NotADirectoryError) as error:
-                            emit_progress(f"状态扫描文件信息不一致 · {self.workspace['workspaceKey']} · {json.dumps(path, ensure_ascii=False)} · 路径已消失")
+                            emit_progress("状态扫描文件信息不一致 · 路径已消失")
                             raise ApiError("API_SOURCE_STALE", "状态扫描期间源码已变化，请重试") from error
                         # Windows path stats can report creation time as ctime while fstat reports change time.
                         # Compare ctime only within the same API, while still detecting path replacement.
@@ -369,8 +399,7 @@ class ApiStore:
                             changed = [field for i, field in enumerate(fields)
                                        if any(i < len(before) and before[i] != after[i] for before, after in checks)]
                             emit_progress(
-                                f"状态扫描文件信息不一致 · {self.workspace['workspaceKey']} · "
-                                f"{json.dumps(path, ensure_ascii=False)} · 字段 {', '.join(changed)} · "
+                                f"状态扫描文件信息不一致 · 字段 {', '.join(changed)} · "
                                 f"Python {sys.version.split()[0]}"
                             )
                             raise ApiError("API_SOURCE_STALE", "状态扫描期间源码已变化，请重试")
@@ -383,15 +412,17 @@ class ApiStore:
                          "REMOTE_DELETED" if meta.get("remoteDeleted") else
                          "MISSING" if current_hash is None else
                          "CLEAN" if current_hash == base_hash else "MODIFIED")
-                if state == "MODIFIED" and active and not readonly and page_source.has_editable_baseline(meta):
+                if state == "MODIFIED" and active and not readonly and has_editable_baseline(meta):
+                    from .page_source import checkout_matches
+
                     if body is None:
-                        body, observed_hash = self._read_source(path)
+                        body, observed_hash, _ = self._read_source(path)
                         if current_hash != observed_hash:
                             raise ApiError("API_SOURCE_STALE", "状态扫描期间源码已变化，请重试")
                     original = self.baseline(path)
                     if digest(original) != base_hash:
                         raise ApiError("API_SOURCE_STALE", "状态扫描期间源码基线已变化，请重试")
-                    if page_source.checkout_matches(original, body, meta["pageId"]):
+                    if checkout_matches(original, body, meta["pageId"]):
                         state = "CLEAN"
                 result.append({"path": path, "metadata": meta, "readonly": bool(readonly),
                                "sourceType": meta["sourceType"], "state": state, "status": state,
@@ -410,90 +441,43 @@ class ApiStore:
     def _conflict_path(self, path):
         return self.directory / "conflicts" / (digest(path) + ".json")
 
-    def conflict(self, path):
-        item = self.read(path)
-        try:
-            record = json.loads(self._conflict_path(path).read_text(encoding="utf-8"))
-        except FileNotFoundError as error:
-            raise ApiError(
-                "API_CONFLICT_NOT_FOUND", "此源码没有待解决的API冲突"
-            ) from error
-        return {**record, "local": item["content"], "sourceHash": item["sourceHash"]}
+    def record_conflict(self, item, ancestor, metadata, *, review=None):
+        record = {
+            "path": item.path, "base": ancestor, "remote": item.content,
+            "metadata": metadata, "remoteHash": digest(item.content), "readonly": item.readonly,
+        }
+        if review is not None:
+            record["uploadReview"] = review
+        atomic_text(self._conflict_path(item.path), json.dumps(record, ensure_ascii=False) + "\n")
 
-    def resolve_conflict(
-        self, path, choice, expected_hash, content=None, *, expected_remote_hash=None, editor_token=None
-    ):
-        with file_lock(self.directory / "source.lock"):
-            self.recover_publication()
-            record = self.conflict(path)
-            current = self.read(path)
-            assert_writable(self.workspace, [path], editor_token)
-            if record["metadata"].get("pageSource") == BATCH_EXPORT:
-                raise ApiError("API_PAGE_NATIVE_BASE_REQUIRED", "请先更新这个 PAGE，取得原生模型后再处理冲突")
-            if (current["readonly"] or record.get("readonly")) and choice != "remote":
-                raise ApiError("API_SOURCE_READONLY", "继承内容只能明确恢复远端原文")
-            if current["sourceHash"] != expected_hash:
-                raise ApiError("API_SOURCE_STALE", "冲突选择后本地源码变化")
-            if expected_remote_hash is not None and record["remoteHash"] != expected_remote_hash:
-                raise ApiError("API_SOURCE_STALE", "冲突选择后平台源码变化，请重新比较")
-            if choice == "local":
-                candidate = current["content"]
-            elif choice == "remote":
-                candidate = record["remote"]
-            elif choice == "manual" and isinstance(content, str):
-                candidate = content
-            else:
-                raise ApiError("API_INPUT_INVALID", "冲突选择必须是local/remote/manual")
-            from .content import validate_candidate
+    def conflict(self, path, *, include_candidate=True):
+        from .conflict_review import inspect
 
-            if choice == "remote" or (current["metadata"].get("pageSource") == BATCH_EXPORT and record["metadata"].get("pageSource") == ORIGIN):
-                validate_candidate(path, record["metadata"], record["remote"], candidate)
-            else:
-                validate_candidate(path, current["metadata"], self.baseline(path), candidate)
-            readonly = record.get("readonly", current["readonly"])
-            operation = {
-                "operationId": uuid.uuid4().hex,
-                "kind": "resolve-conflict",
-                "path": path,
-                "stage": "PREPARED",
-                "beforeHash": expected_hash,
-                "afterHash": digest(candidate),
-            }
-            atomic_text(
-                self.directory / "operations" / operation["operationId"] / "before.txt",
-                current["content"],
-            )
-            self._receipt(operation)
-            if current["readonly"]:
-                self._path(path).chmod(0o600)
-            atomic_bytes(self._path(path), candidate.encode())
-            if readonly:
-                self._path(path).chmod(0o400)
-            with closing(sqlite3.connect(self.path)) as conn:
-                conn.execute(
-                    "UPDATE source SET content=?,metadata=?,readonly=? WHERE path=?",
-                    (
-                        record["remote"] if baseline.version(conn) == baseline.LEGACY else baseline.encode(record["remote"]),
-                        json.dumps(record["metadata"], ensure_ascii=False),
-                        int(readonly),
-                        path,
-                    ),
-                )
-                conn.commit()
-            self._conflict_path(path).unlink()
-            operation["stage"] = "LOCAL_WRITE_VERIFIED"
-            self._receipt(operation)
-            return {
-                **self.read(path),
-                "operationId": operation["operationId"],
-                "uploadState": "NOT_PERFORMED",
-            }
+        return inspect(self, path, include_candidate=include_candidate)
+
+    def resolve_conflict(self, path, choice, expected_hash, content=None, *, expected_remote_hash=None,
+                         editor_token=None, expected_review_hash=None, expected_candidate_hash=None,
+                         expected_draft_hash=None):
+        from .conflict_review import resolve
+
+        return resolve(self, path, choice, expected_hash, content, expected_remote_hash=expected_remote_hash,
+                       editor_token=editor_token, expected_review_hash=expected_review_hash,
+                       expected_candidate_hash=expected_candidate_hash, expected_draft_hash=expected_draft_hash)
 
     def _receipt(self, record):
-        atomic_text(
-            self.directory / "operations" / record["operationId"] / "record.json",
-            json.dumps(record, ensure_ascii=False, indent=2) + "\n",
-        )
+        from .upload_history import interrupted_summary
+
+        # In-flight batches retain the exact recovery target. Keep the same
+        # atomic JSON contract without re-indenting every preceding result.
+        upload = record.get("kind") in {"upload", "module-upload"}
+        if upload and record.get("stage") == "PREPARED":
+            if record["kind"] == "upload":
+                record = interrupted_summary(record)
+            body = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+        else:
+            # Keep final receipts readable without repeating spaces at each depth.
+            body = json.dumps(record, ensure_ascii=False, indent="\t" if upload else 2)
+        atomic_text(self.directory / "operations" / record["operationId"] / "record.json", body + "\n")
 
         from .progress import receipt
 
@@ -565,24 +549,49 @@ class ApiStore:
         }
 
     def history(self, limit=20):
+        from .sync import operation_summary
+        from .upload_history import pending_paths, receipts, unreadable
+
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ApiError("API_INPUT_INVALID", "历史条数必须在1至100之间")
-        root = self.directory / "operations"
-        if not root.is_dir():
-            return []
-        files = sorted(
-            root.glob("*/record.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True
-        )
-        return [self._read_operation(path) for path in files[:limit]]
+        recent = heapq.nsmallest(limit, receipts(self.directory / "operations"),
+                                 key=lambda row: (-row[2].st_mtime_ns, row[0]))
+        result = []
+        for identifier, filename, _ in recent:
+            if filename is None:
+                result.append(unreadable(identifier))
+                continue
+            try:
+                record = self._read_operation(Path(filename))
+                pending_paths(record, identifier, self.workspace["workspaceKey"], directory=self.directory)
+                result.append(operation_summary(self.workspace, record))
+            except (ApiError, OSError, ValueError, KeyError, AttributeError, TypeError):
+                result.append(unreadable(identifier))
+        return result
 
     def operation(self, identifier):
-        if not isinstance(identifier, str) or not identifier.isalnum():
+        if not isinstance(identifier, str) or not identifier.replace("-", "").replace("_", "").isalnum():
             raise ApiError("API_INPUT_INVALID", "操作编号无效")
-        return self._read_operation(self.directory / "operations" / identifier / "record.json")
+        path = self.directory / "operations" / identifier / "record.json"
+        try:
+            record = self._read_operation(path)
+        except FileNotFoundError as error:
+            from .upload_history import has_submission
+            if not has_submission(path.parent):
+                raise
+            raise ApiError("API_OPERATION_INVALID", "原上传回执缺失，已保留提交快照，请人工核对，切勿重发") from error
+        except (ValueError, AttributeError, TypeError) as error:
+            raise ApiError("API_OPERATION_INVALID", "操作回执不完整，请人工核对，切勿重发") from error
+        if record.get("operationId") != identifier:
+            raise ApiError("API_OPERATION_INVALID", "操作编号与回执不一致，请人工核对，切勿重发")
+        return record
 
-    @staticmethod
-    def _read_operation(path):
+    def _read_operation(self, path):
         record = json.loads(path.read_text(encoding="utf-8"))
+        if record.get("kind") == "scope-apply" and record.get("stage") == "CLEANUP":
+            from .scope_selection import interrupted_cleanup
+
+            return interrupted_cleanup(self, path.parent, record)
         if record.get("kind") != "refresh" or record.get("stage") != "PREPARED":
             return record
         try:
@@ -605,7 +614,7 @@ class ApiStore:
         return record
 
     def publish(self, files, *, scope=None, authoritative=False, uploaded_content=None,
-                authoritative_source_types=None, skip_unchanged=False):
+                authoritative_source_types=None, skip_unchanged=False, locked_scope=None):
         self._verify_binding(create=True)
         self.directory.mkdir(parents=True, exist_ok=True)
         paths = [x.path for x in files]
@@ -626,6 +635,7 @@ class ApiStore:
         deleted = []
         journal_path = self.directory / "operations" / operation["operationId"] / "publication.jsonl"
         file_count = len(files)
+        report_progress = show_local_progress()
         progress_interval = max(100, (file_count + 99) // 100)
         with file_lock(self.directory / "source.lock"):
             with closing(sqlite3.connect(self.path)) as conn, journal_path.open("ab") as journal:
@@ -639,7 +649,7 @@ class ApiStore:
                         os.fsync(journal.fileno())
 
                 for processed, item in enumerate(files):
-                    if processed % progress_interval == 0:
+                    if report_progress and processed % progress_interval == 0:
                         emit_progress(f"本地源码更新 · 已处理 {processed}/{file_count} 个文件")
                     target = self._path(item.path)
                     meta = {
@@ -647,7 +657,7 @@ class ApiStore:
                         "sourceType": item.kind,
                         "remoteHash": digest(item.content),
                     }
-                    if not in_scope(self.workspace, item.path, meta):
+                    if not in_scope(self.workspace, item.path, meta, scope=locked_scope):
                         raise ApiError(
                             "API_SOURCE_OUT_OF_SCOPE", "远程响应含超出当前范围的对象"
                         )
@@ -676,11 +686,10 @@ class ApiStore:
                         candidate = item.content
                     elif not row:
                         candidate = None
-                    elif (not item.readonly and page_source.has_editable_baseline(previous_meta)
-                          and page_source.has_editable_baseline(meta)):
-                        candidate = page_source.merge_checkout(ancestor, local, item.content, item.path, meta)
-                    else:
+                    elif item.readonly:
                         candidate = merge(ancestor, local, item.content)
+                    else:
+                        candidate = merge_incoming(item.path, ancestor, local, item.content, previous_meta, meta)
                     unknown_ancestor = previous_meta.get("untrackedConflict")
                     if (
                         candidate is None
@@ -690,21 +699,7 @@ class ApiStore:
                         and row
                         and local not in (None, row[0], item.content)
                     ):
-                        atomic_text(
-                            self._conflict_path(item.path),
-                            json.dumps(
-                                {
-                                    "path": item.path,
-                                    "base": ancestor,
-                                    "remote": item.content,
-                                    "metadata": meta,
-                                    "remoteHash": digest(item.content),
-                                    "readonly": item.readonly,
-                                },
-                                ensure_ascii=False,
-                            )
-                            + "\n",
-                        )
+                        self.record_conflict(item, ancestor, meta)
                         if row is None:
                             conn.execute(
                                 "INSERT INTO source VALUES(?,?,?,?)",
@@ -776,7 +771,10 @@ class ApiStore:
                         if candidate != local:
                             if target.exists() and (item.readonly or row and row[2]):
                                 target.chmod(0o600)
-                            atomic_bytes(target, candidate.encode())
+                            content = candidate.encode()
+                            atomic_bytes(target, content)
+                            changed_bytes(len(content))
+                            del content
                             if item.readonly:
                                 target.chmod(0o400)
                             updated.append(item.path)
@@ -792,7 +790,7 @@ class ApiStore:
                     operation["applied"].append(item.path)
                     operation["current"] = None
                     append_event({"applied": item.path})
-                if files:
+                if report_progress and files:
                     emit_progress(f"本地源码更新 · 已处理 {file_count}/{file_count} 个文件")
                 if authoritative:
                     incoming = set(paths)
@@ -805,7 +803,7 @@ class ApiStore:
                         meta = json.loads(rawmeta)
                         if authoritative_source_types is not None and meta.get("sourceType") not in authoritative_source_types:
                             continue
-                        if path in incoming or not in_scope(self.workspace, path, meta):
+                        if path in incoming or not in_scope(self.workspace, path, meta, scope=locked_scope):
                             continue
                         target = self._path(path)
                         local = (

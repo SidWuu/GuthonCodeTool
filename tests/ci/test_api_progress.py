@@ -19,7 +19,7 @@ from test_provider_regressions import WorkspaceCase
 
 
 class ApiProgressTest(unittest.TestCase):
-    def test_sync_request_logs_include_wire_method_and_only_supported_parameters(self):
+    def test_sync_request_metrics_include_method_and_endpoint_without_any_parameters(self):
         client = ApiClient("https://fixture.invalid/guthon")
         lines = []
         modules = "/develop/vscode/source/download/getModulePages.htm"
@@ -38,14 +38,59 @@ class ApiProgressTest(unittest.TestCase):
         wire = [call.args[0] for call in send.call_args_list]
         self.assertEqual([request.get_method() for request in wire], ["GET", "GET", "POST", "POST", "POST"])
         self.assertEqual(wire[2].data, b"systemId=S1&tempId=&flName=")
-        sent = [line for line in lines if "发起平台请求" in line]
-        self.assertEqual(sent, [
-            f'[谷神 API] 发起平台请求 · GET {modules} · {{"systemId":"S1"}}',
-            f"[谷神 API] 发起平台请求 · GET {menu} · {{}}",
-            f'[谷神 API] 发起平台请求 · POST {configs} · {{"systemId":"S1","tempId":"","flName":""}}',
-            f"[谷神 API] 发起平台请求 · {save}",
-        ])
-        self.assertNotIn("private", "\n".join(lines))
+        self.assertEqual(len(lines), 2)
+        for endpoint in ("GET/getModulePages", "GET/getModuleTree", "POST/getConfigs", "POST/savePageModuleXml"):
+            self.assertRegex(lines[-1], endpoint + r"=1/\d+/\d+")
+        self.assertNotRegex("\n".join(lines), r"projects\.test|private|systemId|S1|P1|doLogin")
+
+    def test_parallel_request_counts_and_wall_clock_use_distinct_units_of_work(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextvars import copy_context
+
+        def request():
+            with progress.request("/develop/vscode/source/download/getNextPage.htm", params={"guid":"private"}):
+                pass
+
+        lines = []
+        with progress.output_to(lines.append), progress.operation("private", "pull"):
+            with progress.phase("下载"), ThreadPoolExecutor(4) as workers:
+                for job in [workers.submit(copy_context().run, request) for _ in range(100)]:
+                    job.result()
+        self.assertRegex(lines[-1], r"总\d+μs .*下载\d+.*GET/getNextPage=100/\d+/\d+")
+        self.assertEqual(len(lines), 2)
+        self.assertNotIn("private", "".join(lines))
+
+    def test_stage_intervals_cover_failure_and_close_without_leaking_to_next_command(self):
+        lines = []
+        with progress.output_to(lines.append), patch.object(progress.time, "monotonic_ns", side_effect=[0,1000,4000,6000]):
+            with self.assertRaises(ApiError), progress.operation("private", "upload-reviewed"):
+                progress.receipt({"operationId":"1"*32,"paths":["private"]})
+                progress.stage("预检")
+                progress.stage("保存")
+                raise ApiError("OPERATION_CANCELLED","private")
+            progress.emit("private")
+        self.assertIn("OPERATION_CANCELLED", "".join(lines))
+        self.assertIn("1"*32 + " 总6μs 准备1 预检3 保存2", lines[-1])
+        self.assertNotIn("private", "".join(lines))
+
+    def test_quiet_command_failure_and_cancellation_keep_only_safe_timing_fields(self):
+        from common.operation_control import OperationCancelled
+
+        for action, error in (("upload-reviewed", ApiError("API_SOURCE_STALE","private",details={"existing":1})),
+                              ("index", OperationCancelled())):
+            response, lines = {}, []
+            with progress.output_to(lines.append), self.assertRaises(type(error)):
+                with progress.operation("private", action, response=response):
+                    with progress.request("/develop/vscode/source/upload/private.htm"):
+                        pass
+                    progress.stage("预检")
+                    raise error
+            self.assertEqual([],lines)
+            self.assertEqual({},response)
+            self.assertRegex(error.details["timing"],r"总\d+μs .*预检\d+")
+            self.assertNotIn("private",error.details["timing"])
+            if action=="upload-reviewed":
+                self.assertEqual(1,error.details["existing"])
 
     def test_platform_failure_reports_safe_connection_details_and_duration(self):
         lines = []
@@ -119,7 +164,9 @@ with patch('providers.api.store.os.fstat', side_effect=windows_fstat):
         self.assertTrue(summary["ok"])
         self.assertEqual(summary["id"], "summary")
         self.assertEqual((mismatch["type"], mismatch["id"]), ("progress", "scan"))
-        self.assertIn(f'{key} · "{source_path}" · 字段 st_ctime_ns · Python ', mismatch["message"])
+        self.assertIn('字段 st_ctime_ns · Python ', mismatch["message"])
+        self.assertNotIn(source_path, mismatch["message"])
+        self.assertNotIn(key, mismatch["message"])
         self.assertEqual(failed["error"]["code"], "API_SOURCE_STALE")
         self.assertEqual(failed["id"], "scan")
         _, summary, status = request("stable")

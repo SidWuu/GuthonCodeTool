@@ -100,6 +100,7 @@ DATABASE_COMMANDS = {
     "database-target-remove",
     "database-dbx-import",
     "database-dbx-handoff",
+    "database-dbx-readonly",
     "database-history-list",
     "database-history-show",
     "diagnosis-list",
@@ -225,7 +226,7 @@ def build_workspace_resolve_parser() -> argparse.ArgumentParser:
 def build_database_parser(command: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=f"guthon_tool.py {command}")
     parser.add_argument("--path", default=str(Path.cwd()))
-    parser.add_argument("--environment", choices=["dev", "test"], default="")
+    parser.add_argument("--environment", choices=["dev", "test", "prod"], default="")
     parser.add_argument("--target-id", default="")
     parser.add_argument("--profile", default="")
     if command in {"database-describe", "database-diagnose", "database-dbx-handoff"}:
@@ -261,6 +262,18 @@ def build_database_parser(command: str) -> argparse.ArgumentParser:
     if command == "database-describe":
         parser.add_argument("--refresh", action="store_true")
         parser.add_argument("--cache-ttl", type=int, default=300)
+    if command == "database-diagnose":
+        parser.add_argument("--expected-revision", help="与本次项目目标清单的 revision 精确匹配")
+    if command == "database-dbx-readonly":
+        parser.allow_abbrev = False
+        action = parser.add_mutually_exclusive_group(required=True)
+        for name, description in (
+            ("list", "列出本机 DBX MCP 可见的 SQL 连接，不返回备注或凭据"),
+            ("probe", "核验指定数据库身份"),
+            ("query", "核验身份后执行 stdin JSON 中的单条 SELECT"),
+            ("save", "核验并登记 DBX 只读目标或关联匹配的内置连接，不运行用户 SQL"),
+        ):
+            action.add_argument("--" + name, dest="dbx_action", action="store_const", const=name, help=description)
     if command == "database-dbx-import":
         parser.add_argument("--metadata", required=True)
         parser.add_argument("--source-ref", required=True)
@@ -369,10 +382,24 @@ def build_source_map_parser():
     return parser
 
 
-from providers.api.cli import parser as build_api_parser
 from common.configuration_upgrade import parser as build_configuration_upgrade_parser
 from common.svn_api_migration import parser as build_svn_api_migration_parser
 from common.legacy_source_cli import build_svn_parser
+
+
+# Workspace resolution runs in each Guard subprocess. Do not load the API
+# transport, PAGE readers and export stack just to register help builders.
+def build_api_parser():
+    from providers.api.cli import parser
+
+    return parser()
+
+
+def build_export_parser(kind):
+    from providers.api.exports import parser
+
+    return parser(kind)
+
 
 def build_setup_parser():
     parser = argparse.ArgumentParser(prog="guthon_tool.py setup")
@@ -416,7 +443,7 @@ def build_impact_assess_parser():
 
 
 def build_workspace_dialect_parser():
-    parser = argparse.ArgumentParser(prog="guthon_tool.py workspace-dialect")
+    parser = argparse.ArgumentParser(prog="guthon_tool.py workspace-dialect", allow_abbrev=False)
     parser.add_argument("action", nargs="?", choices=("get", "set"), default="get", help="读取或设置工作区方言版本")
     parser.add_argument("value", nargs="?", default=None, help="set 动作的目标版本（1.5、2.0、3.0.0）")
     parser.add_argument("--version", dest="version", default=None, help="目标谷神版本（1.5、2.0、3.0.0）")
@@ -450,7 +477,6 @@ COMMAND_PARSER_BUILDERS = {
     "search": lambda: build_search_parser("search"),
     "context-pack": lambda: build_search_parser("context-pack"),
 }
-from providers.api.exports import parser as build_export_parser
 
 COMMAND_PARSER_BUILDERS.update(
     {
@@ -580,18 +606,12 @@ def run(
     if command == "lint":
         legacy_flags = {
             "--changed", "--staged", "--write-target", "--quiet",
-            "--repo", "--scope-from", "--api-index",
+            "--repo", "--scope-from", "--api-index", "--workspace-key", "--json",
         }
         structured_flags = {"--mode", "--patch", "--target", "--format"}
-        has_legacy = any(
-            token in legacy_flags or any(token.startswith(flag + "=") for flag in legacy_flags)
-            for token in extra_args
-        )
-        has_structured = any(
-            token in structured_flags or any(token.startswith(flag + "=") for flag in structured_flags)
-            for token in extra_args
-        )
-        if (has_legacy or (not has_structured and not selected_workspace)) and not has_structured:
+        flags = {token.partition("=")[0] for token in extra_args if token.startswith("--")}
+        # Both interfaces accept --format. An explicit Guard option still selects passthrough.
+        if flags & legacy_flags or (not selected_workspace and not flags & structured_flags):
             import runpy
 
             from common.runtime_paths import workspace_root
@@ -688,14 +708,21 @@ def run(
             created = setup_config(home, workspace_name=options.workspace_directory, team_source=team_source)
         result = {"ok": True, "created": [str(x) for x in created]}
         if team_source:
-            result["governance"] = "ready"
+            result["governance"] = "unverified"
             try:
                 from common.team_governance import inspect_team_governance
 
                 local_source = team_source if Path(team_source).expanduser().is_dir() else None
-                result["governanceDetail"] = inspect_team_governance(home, team_source=local_source)
+                detail = inspect_team_governance(home, team_source=local_source)
+                result["governanceDetail"] = detail
+                hook = detail.get("gitHook") or {}
+                if (detail.get("ok") is True and detail.get("installed") is True
+                        and detail.get("status") in {"ready", "warning"}
+                        and (detail.get("linter") or {}).get("valid") is True
+                        and hook.get("isGitRepo") is True and hook.get("ready") is True):
+                    result["governance"] = "ready"
             except (OSError, ValueError):
-                pass
+                result["governanceDetail"] = {"ok": False, "status": "unverified"}
         print(json.dumps(result, ensure_ascii=False))
         return 0
     if command == "governance-status":
@@ -809,6 +836,17 @@ def run(
 
 
 def _run_workspace_command(command, extra_args, gusen_hub, config, workspace):
+    if (command in {"sync-all", "svn"} and extra_args
+            and extra_args[-1].startswith("--expected-source-revision=")):
+        from common.workspace_source_settings import require_revision
+
+        mode = workspace["sourceMode"] if workspace else None
+        if not ((command == "sync-all" and mode == "database" and len(extra_args) == 1) or
+                (command == "svn" and mode == "svn" and len(extra_args) == 2
+                 and extra_args[0] in {"init", "refresh", "sync-from-config"})):
+            raise SystemExit("同步方式或命令已变化，请重新选择同步范围")
+        require_revision(workspace, extra_args[-1].partition("=")[2])
+        extra_args = extra_args[:-1]
     if command == "source-relations":
         from common.source_relation_index import query
 
@@ -911,6 +949,9 @@ def _run_workspace_command(command, extra_args, gusen_hub, config, workspace):
                 )
             selectors.update(supplied)
         result = select_workspace(config, **selectors)
+        if result.get("ok") and result.get("workspaceKey"):
+            # Advertise the transport only. Each managed MCP save still needs its own grant.
+            result["codeBuddyGuardInput"] = True
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result["ok"] or result.get("action") == "list" else 1
     if command in DATABASE_COMMANDS:
@@ -1113,6 +1154,12 @@ def _toolhost_request_kind(command: str, args: list[str]) -> str:
     return spec.get("kind", "write")
 
 
+def _database_display_integer(text: str) -> int | str:
+    """Keep 64-bit identifiers exact when a database result reaches JS through ToolHost."""
+    number = int(text)
+    return number if abs(number) < 2 ** 53 else text
+
+
 def serve_stdio(home: Path) -> int:
     protocol_input = sys.stdin
     # Keep an independent descriptor: native command stdout is redirected to a
@@ -1128,7 +1175,7 @@ def serve_stdio(home: Path) -> int:
 
     def reply(frame):
         with protocol_lock:
-            protocol_output.write(json.dumps(frame, ensure_ascii=False) + "\n")
+            protocol_output.write(json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n")
             protocol_output.flush()
 
     os.environ["GUTHON_HOME"] = str(home)
@@ -1140,7 +1187,7 @@ def serve_stdio(home: Path) -> int:
             "version": application_version(),
             "buildId": build_info.get("buildId", ""),
             "pid": os.getpid(),
-            "capabilities": ["cancel-index-v1", "lint-structured-v1", "operation-error-v1"],
+            "capabilities": ["cancel-index-v1", "lint-structured-v1", "operation-error-v1", "api-source-review-v1"],
         }
     )
     requests = ToolHostRequests(protocol_input, reply, COMMAND_METADATA)
@@ -1227,7 +1274,10 @@ def serve_stdio(home: Path) -> int:
             output = capture.getvalue()
             parsed_output = None
             try:
-                parsed_output = json.loads(output)
+                if command in {"database-diagnose", "database-dbx-readonly", "database-query-readonly"}:
+                    parsed_output = json.loads(output, parse_int=_database_display_integer)
+                else:
+                    parsed_output = json.loads(output)
             except json.JSONDecodeError:
                 parsed_output = None
             if (
@@ -1241,6 +1291,18 @@ def serve_stdio(home: Path) -> int:
                 if code not in (None, 0):
                     raise RuntimeError(f"Command failed with exit code {code}")
                 result = parsed_output if parsed_output is not None else {"stdout": output}
+            # Older Nexus clients report any successful scope-save as persisted.
+            # A revision or an explicit preview opts into the confirmation response.
+            if (command == "api" and args[:1] == ["scope-save"]
+                    and isinstance(result, dict) and result.get("requiresConfirmation")
+                    and isinstance(payload, dict) and "expectedRevision" not in payload
+                    and not payload.get("previewOnly")):
+                from providers.api.client import ApiError
+
+                raise ApiError(
+                    "API_SCOPE_CONFIRMATION_REQUIRED",
+                    "本次同步范围未保存，原有待更新范围已保留。请先更新 Nexus 并重新加载窗口，重新选择并确认范围后再更新源码。",
+                )
             response = {
                 "id": request_id,
                 "type": "result",
@@ -1364,8 +1426,6 @@ def main(argv=None) -> int:
         access.add_argument("--enable-page-write", action="store_true")
         access.add_argument("--enable-platform-tools", action="store_true",
                             help="enable the existing platform workflows for the auto provider")
-        mcp_parser.add_argument("--tool-profile", choices=["full", "slim"], default="full",
-                                help="MCP tool list profile for auto provider (full keeps all provider tools; slim exposes unified core tools while retaining legacy call routing)")
         options = mcp_parser.parse_args(extra_args)
         if args.workspace:
             parser.error("MCP tools require an explicit workspaceKey per request")
@@ -1380,8 +1440,7 @@ def main(argv=None) -> int:
         if provider == "auto":
             from providers.source_helper import serve_stdio as serve_mcp_stdio
             return serve_mcp_stdio(home, application_version(), enable_writes=not options.read_only,
-                                   enable_platform_tools=options.enable_platform_tools,
-                                   tool_profile=options.tool_profile)
+                                   enable_platform_tools=options.enable_platform_tools)
         if options.enable_platform_tools:
             mcp_parser.error("--enable-platform-tools requires --provider auto")
         if provider == "svn":

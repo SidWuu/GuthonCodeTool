@@ -51,7 +51,7 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
         ...(readOnly ? {} : {procedureId:native.procedureId}), sourceId};
     }
     const route = await authorizeTarget(workspaceKey, target, identity.workspaceBinding);
-    const databaseCheckout = route?.workspace?.databaseCheckout === true;
+    const databaseCheckout = route?.workspace?.databaseCheckout === true || candidate.requiresOverwriteCheck === true;
     const allowEmptyPageVersion = isPage && databaseCheckout && candidate.compareMirror
       && (candidate.databaseBaseVersion === '' || candidate.databaseBaseVersion === null);
     return {approval, candidate, identity, context, target, databaseCheckout, allowEmptyPageVersion, procedureInheritance};
@@ -78,8 +78,13 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
     }
   }
 
-  async function mergeReview(approval, candidate, target, actual) {
-    const {merge} = await confirmCandidate(candidate.workspaceKey, {...approval, mergeSource:actual.content});
+  async function mergeReview(approval, candidate, target, actual, checkout, manual = false) {
+    const {merge, overwriteChecked} = await confirmCandidate(candidate.workspaceKey, {
+      ...approval, mergeSource:actual.content, ...(manual ? {manualReview:true} : {}),
+    });
+    if (checkout && (!overwriteChecked || !['READY','CONFLICT'].includes(merge?.state))) {
+      throw new Error('无法核对防覆盖信息，请检查后端和 Nexus 版本及同步基线');
+    }
     const actualHash = sourceHash(target, actual.content);
     const mirrorMatches = actualHash === sourceHash(target, candidate.baseContent);
     if (merge?.state !== 'READY') {
@@ -87,16 +92,18 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
     }
     const mergedHash = sourceHash(target, merge.content);
     if (mergedHash === actualHash) return {state:'ALREADY_CURRENT', baseVersion:merge.baseVersion};
-    if (mirrorMatches && mergedHash === sourceHash(target, candidate.content)) return undefined;
+    if (manual && (!mirrorMatches || !merge.overwrite?.manual)) throw new Error('手动合并前请同步并核对当前平台源码');
+    if (!merge.overwrite && mirrorMatches && mergedHash === sourceHash(target, candidate.content)) return undefined;
     const reviewId = createHash('sha256').update(JSON.stringify([
       approval.reviewId, merge.baseHash, actualHash, mergedHash,
+      ...(merge.overwrite ? [actual.version, merge.overwrite] : []),
     ])).digest('hex');
     return {...merge, reviewId};
   }
 
   return {
     async inspectSource(input) {
-      const {approval, candidate, context, target, allowEmptyPageVersion, procedureInheritance} = await reviewedTarget(input, true);
+      const {approval, candidate, context, target, databaseCheckout, allowEmptyPageVersion, procedureInheritance} = await reviewedTarget(input, true);
       const evidence = procedureInheritance ? {procedureInheritance}
           : candidate.emptyBaseVersion ? {emptyBaseVersion:candidate.emptyBaseVersion} : undefined;
       const actual = await browserRequest(context, 'read', target, evidence);
@@ -110,11 +117,13 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
           if (sourceHash(target, actual.content) !== sourceHash(target, candidate.baseContent)) {
               throw new Error('谷神项目层源码已变化，请同步该过程包后重新审阅');
           }
-          return {...native, procedureInheritance:procedureInheritance.mode};
+          native.procedureInheritance = procedureInheritance.mode;
       }
-      const merge = input.threeWay === true && candidate.compareMirror
-        ? await mergeReview(approval, candidate, native, actual) : undefined;
       const mirrorMatches = sourceHash(target, actual.content) === sourceHash(target, candidate.baseContent);
+      const manual = databaseCheckout && input.threeWay === false && mirrorMatches;
+      const merge = (databaseCheckout || input.threeWay === true) && candidate.compareMirror
+        ? await mergeReview(approval, candidate, native, actual, databaseCheckout, manual) : undefined;
+      if (databaseCheckout && candidate.compareMirror) native.overwriteChecked = true;
       if (merge || mirrorMatches) {
         return {...native, ...(merge ? {merge} : {}), ...(!mirrorMatches ? {latestContent:actual.content} : {})};
       }
@@ -128,7 +137,8 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
           throw new Error('DATABASE 上传需要有效的确认标识');
       }
       const {approval, candidate, identity, context, target, databaseCheckout, allowEmptyPageVersion, procedureInheritance} = await reviewedTarget(input);
-      if (procedureInheritance && (native.procedureInheritance !== procedureInheritance.mode || mergeReviewId !== undefined)) {
+      if (databaseCheckout && !candidate.compareMirror) throw new Error('上传必须核对同步基线和平台版本');
+      if (procedureInheritance && native.procedureInheritance !== procedureInheritance.mode) {
           throw new Error('请重新审阅继承过程函数的项目保存方式');
       }
       if (native.version === '' && !allowEmptyPageVersion) {
@@ -136,42 +146,66 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
       }
       const operationId = createHash('sha256').update(JSON.stringify(
         [workspaceKey, reviewId, target, native.version, ...(confirmationId ? [confirmationId] : []),
-          ...(mergeReviewId === undefined ? [] : [mergeReviewId])])).digest('hex');
+          ...(mergeReviewId === undefined ? [] : [mergeReviewId]),
+          ...(input.overwriteChoice === undefined ? [] : [input.overwriteChoice])])).digest('hex');
       const journal = journalFor(context, async () => {
-        await resolveContext(workspaceKey, contextId, identity.workspaceBinding);
         await confirmCandidate(workspaceKey, approval);
         await authorizeTarget(workspaceKey, target, identity.workspaceBinding);
+        await resolveContext(workspaceKey, contextId, identity.workspaceBinding);
       });
       // Another window may have saved this object since the review was opened.
       const pending = journal.list(workspaceKey, true).find(item => item.operationId !== operationId
         && item.target.sourceId === target.sourceId && (target.pageId
           ? item.target.pageId === target.pageId
           : item.target.funId === target.funId && item.target.dataSourceId === target.dataSourceId));
-      if (pending && !journal.find(workspaceKey, operationId)) {
+      const recorded = journal.find(workspaceKey, operationId);
+      if (recorded && (databaseCheckout || mergeReviewId !== undefined)) return recorded;
+      if (pending && !recorded) {
         return normalizePublicationReceipt({workspaceKey, target, operationId, state:'NOT_WRITTEN', reason:'VERSION_RESERVED',
-          originalOperationId:pending.operationId}, { dispatched: false, accepted: false });
+          originalOperationId:pending.operationId, originalState:pending.state}, { dispatched: false, accepted: false });
       }
       let {baseContent, content} = candidate;
+      let overwriteReview;
+      if (mergeReviewId === undefined && databaseCheckout) {
+        // An omitted merge token must not bypass conflict or rollback review.
+        // The journal independently compares this mirror with the live source before saving.
+        const checked = await mergeReview(approval, candidate, target,
+          {content:baseContent, version:native.version}, true);
+        if (checked || input.overwriteChoice !== undefined || input.manualReview) {
+          throw new Error('缺少合并或防覆盖确认，请重新审阅');
+        }
+      }
       if (mergeReviewId !== undefined) {
         if (!candidate.compareMirror || typeof mergeReviewId !== 'string' || !/^[a-f0-9]{64}$/.test(mergeReviewId)) {
           throw new Error('DATABASE 上传需要有效的三方合并审阅标识');
         }
-        const recorded = journal.find(workspaceKey, operationId);
-        if (recorded) return recorded;
-        const evidence = candidate.emptyBaseVersion ? {emptyBaseVersion:candidate.emptyBaseVersion} : undefined;
+        const evidence = procedureInheritance ? {procedureInheritance}
+          : candidate.emptyBaseVersion ? {emptyBaseVersion:candidate.emptyBaseVersion} : undefined;
         const actual = await browserRequest(context, 'read', target, evidence);
         checkReadback(target, actual, allowEmptyPageVersion);
-        const merge = await mergeReview(approval, candidate, target, actual);
-        if (merge?.state !== 'READY' || merge.reviewId !== mergeReviewId) {
+        if (procedureInheritance && procedureProductHash(actual.productContent) !== procedureInheritance.productHash) {
+          throw new Error('谷神产品层源码已变化，请重新审阅');
+        }
+        const merge = await mergeReview(approval, candidate, target, actual, databaseCheckout, input.manualReview === true);
+        if (merge?.state !== 'READY' || merge.reviewId !== mergeReviewId
+            || (merge.overwrite && actual.version !== native.version)) {
           throw new Error('谷神源码或合并结果已变化，请重新审阅三方合并');
         }
         baseContent = actual.content;
         content = merge.content;
+        if (merge.overwrite) {
+          if (input.overwriteChoice === 'protect' && merge.overwrite.protectedContent !== undefined) {
+            content = merge.overwrite.protectedContent;
+          } else if (input.overwriteChoice !== 'replace') {
+            throw new Error('检测到可能覆盖近期改动，请单独核对差异并确认');
+          }
+          overwriteReview = {choice:input.overwriteChoice, reviewId:mergeReviewId, manual:!!merge.overwrite.manual};
+        } else if (input.overwriteChoice !== undefined) throw new Error('防覆盖审阅已变化，请重新核对');
       }
       return journal.publish({workspaceKey, operationId, target, databaseIdentity:identity,
         databaseBaseVersion:candidate.databaseBaseVersion, expectedVersion:native.version,
         expectedContent:baseContent, content, emptyBaseVersion:candidate.emptyBaseVersion, mergedWorkcopy:mergeReviewId !== undefined,
-        procedureInheritance,
+        procedureInheritance, overwriteReview,
         ...(databaseCheckout ? {reviewedContent:candidate.content,
           sourceIdentity:{recordId:input.recordId, sourceId:input.sourceId, sourcePath:input.sourcePath}} : {}),
         reviewedWorkcopyHash:candidate.compareMirror ? candidate.sourceHash : undefined});
@@ -187,20 +221,20 @@ function createDatabasePublication(directory, { resolveContext, assertDatabaseWo
         record.state === 'MIRROR_PENDING' ? operationId : undefined);
       return journal.differences(workspaceKey, operationId, includeBefore);
     },
-    async verify(workspaceKey, contextId, operationId, closeUnchanged = false) {
+    async verify(workspaceKey, contextId, operationId, closeUnchanged = false, archiveProof) {
       const journal = journalFor();
       const record = journal.status(workspaceKey, operationId);
       if (record.state !== 'PLATFORM_UNKNOWN') {
         await assertDatabaseWorkspace(workspaceKey, undefined, record.databaseIdentity.workspaceBinding,
           record.state === 'MIRROR_PENDING' ? operationId : undefined);
-        return journal.verify(workspaceKey, operationId, closeUnchanged);
+        return journal.verify(workspaceKey, operationId, closeUnchanged, archiveProof);
       }
       const context = await resolveContext(workspaceKey, contextId, record.databaseIdentity.workspaceBinding, true);
       if (context.pageOrigin !== record.target.origin) {
         throw new Error('核验页签与原发布操作不一致');
       }
       await authorizeTarget(workspaceKey, record.target, record.databaseIdentity.workspaceBinding);
-      return journalFor(context).verify(workspaceKey, operationId, closeUnchanged);
+      return journalFor(context).verify(workspaceKey, operationId, closeUnchanged, archiveProof);
     },
   };
 }
@@ -213,9 +247,13 @@ function publicationStatus(record) {
     target, workcopyState, platformDiffers, pageDifferences,
     sourceMode, localWrite, receiptStatus, dispatchStatus, platformResult, readbackStatus, recoveryActions} = normalized;
   return {workspaceKey, operationId, state, reason, originalOperationId, platformVersion, platformCode, workcopyState, platformDiffers,
+    ...(normalized.originalState ? {originalState:normalized.originalState} : {}),
     sourceMode, localWrite, receiptStatus, dispatchStatus, platformResult, readbackStatus, recoveryActions,
     ...(normalized.sourceIdentity?.sourcePath ? {sourcePath:normalized.sourceIdentity.sourcePath} : {}),
     ...(normalized.mirrorMessage ? {mirrorMessage:normalized.mirrorMessage} : {}),
+    ...(normalized.observedVersion !== undefined ? {baseVersion:normalized.baseVersion, observedVersion:normalized.observedVersion,
+      matchesCandidate:normalized.matchesCandidate} : {}),
+    ...(normalized.archiveProof ? {archiveProof:normalized.archiveProof} : {}),
     ...(platformMessage ? {platformMessage} : {}),
     ...(normalized.reviewedVersion ? {saveBaseVersion:normalized.expectedVersion} : {}),
     ...(pageDifferences ? {pageDifferences} : {}),

@@ -40,6 +40,39 @@ test('P1-06: PageRecoveryStore prunes old unreferenced archives to stay bounded'
   assert.ok(files.length <= 3, `expected <= 3 retained files, got ${files.length}`);
 });
 
+test('PAGE retention preserves a v1 chain across the 61st archive', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'page-recovery-'));
+  t.after(() => fs.promises.rm(root, {recursive: true, force: true}));
+  const context = {storageUri: {fsPath: root}}, key = 'guthon.pageDraft.' + 'a'.repeat(64);
+  const oldStore = new PageRecoveryStore(context);
+  let legacy = null;
+  for (let i = 1; i <= 60; i++) legacy = {sourceHash: String(i), operations: [{value: i}], previous: legacy};
+  const oldHead = await oldStore.save(key, legacy);
+  assert.deepEqual(await oldStore.expand(key, oldHead), legacy);
+  const store = new PageRecoveryStore(context);
+  const next = {sourceHash: '61', operations: [{value: 61}], previous: oldHead};
+  const saved = await store.save(key, next);
+  assert.deepEqual(await new PageRecoveryStore(context).expand(key, saved), {...next, previous: legacy});
+  assert.deepEqual(await oldStore.expand(key, oldHead), legacy);
+});
+
+test('PAGE retention protects the published recovery until the new workspace state commits', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'page-recovery-'));
+  t.after(() => fs.promises.rm(root, {recursive: true, force: true}));
+  const key = 'guthon.pageDraft.' + 'b'.repeat(64);
+  let published;
+  const context = {storageUri: {fsPath: root}, workspaceState: {get: k => k === key ? published : undefined}};
+  const store = new PageRecoveryStore(context, {maxRetained: 2});
+  const original = {sourceHash: 'B', previous: {sourceHash: 'A', previous: null}};
+  published = {recovery: await store.save(key, original)};
+  const replacement = await store.save(key, {sourceHash: 'C'});
+  assert.deepEqual(await store.expand(key, published.recovery), original);
+  published = {recovery: replacement};
+  const latest = await store.save(key, {sourceHash: 'D', previous: replacement});
+  assert.deepEqual(await store.expand(key, latest), {sourceHash: 'D', previous: {sourceHash: 'C', previous: null}});
+  assert.deepEqual((await fs.promises.readdir(store.directory(key))).sort(), [replacement.id+'.json', latest.id+'.json'].sort());
+});
+
 test('P1-06: mergePageDraft allows unrelated external region changes on large PAGEs', () => {
   const makePage = (extraFieldInSecond) => {
     const raw = {
@@ -164,4 +197,83 @@ test('P2-07: formatAiContextSummary includes token/char estimate and call counts
   assert.match(md, /# DATABASE 源码上下文/);
   assert.match(md, /tokens/);
   assert.match(md, /下游调用 1 · 上游引用 2 · 事实 1/);
+});
+
+test('workspace mute survives JSON persistence and restores inherited settings on a second launch', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'guthon-mute-restart-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  fs.mkdirSync(path.join(home, 'config'));
+  fs.mkdirSync(path.join(home, 'var'));
+  fs.writeFileSync(path.join(home, 'config/guthon.json'), '{"schemaVersion":3}');
+  const progress = 'accessibility.signals.progress', bell = 'terminal.integrated.enableBell';
+  for (const volume of ['accessibility.signalOptions.volume', 'audioCues.volume']) {
+    const inherited = {[volume]:63, [progress]:{sound:'on',announcement:'off'}, [bell]:true};
+    const initial = {[progress]:{sound:'auto', announcement:'auto'}, 'editor.tabSize':3};
+    const overrides = structuredClone(initial);
+    const state = {};
+    const restart = () => ({workspaceState:{
+      get: key => state[key] && JSON.parse(state[key]),
+      update: async (key,value) => { if(value === undefined)delete state[key];else state[key] = JSON.stringify(value); },
+    }});
+    const settings = {
+      inspect: key => key in inherited ? {defaultValue:inherited[key],workspaceValue:overrides[key]} : undefined,
+      get: key => overrides[key] ?? inherited[key],
+      update: async (key, value, target) => {
+        assert.equal(target,2);
+        assert.ok(Object.hasOwn(inherited,key), key);
+        if (value === undefined) delete overrides[key];else overrides[key] = value;
+      },
+    };
+    const vscode = {ConfigurationTarget:{Workspace:2},workspace:{getConfiguration:section => section
+      ? {get:key => key === 'toolHome' ? home : true} : settings}};
+    for (let launch = 0; launch < 2; launch++) {
+      await muteWorkspaceSounds(vscode, [path.join(home,'var')], restart());
+      assert.equal(overrides[volume],0);
+      assert.equal(overrides[bell],false);
+      assert.equal(overrides[progress].sound,'off');
+    }
+    await restoreWorkspaceSounds(vscode, restart());
+    assert.deepEqual(overrides,initial);
+    assert.equal(settings.get(volume),63);
+    assert.equal(settings.get(bell),true);
+    assert.deepEqual(state,{});
+    // Old workspaceState omitted keys whose pre-mute workspace value was undefined.
+    state['guthon.preMuteSoundSettings'] = JSON.stringify({[progress]:initial[progress]});
+    Object.assign(overrides, {[volume]:0,[bell]:false,[progress]:{sound:'off'}});
+    await restoreWorkspaceSounds(vscode, restart());
+    assert.deepEqual(overrides,initial);
+    assert.deepEqual(state,{});
+  }
+});
+
+test('modern terminal signals retain announcements and visual bell without writing legacy settings', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'guthon-terminal-signals-'));
+  t.after(() => fs.rmSync(home, {recursive:true,force:true}));
+  fs.mkdirSync(path.join(home,'config'));
+  fs.mkdirSync(path.join(home,'var'));
+  fs.writeFileSync(path.join(home,'config/guthon.json'), '{"schemaVersion":3}');
+  const key = 'accessibility.signals.terminalBell';
+  const initial = {sound:'on',announcement:'auto'};
+  const values = {[key]:initial,'terminal.integrated.enableVisualBell':true};
+  const writes = [];
+  let state;
+  const context = {workspaceState:{get:()=>state, update: async (_,v) => {state = v && JSON.parse(JSON.stringify(v));}}};
+  const settings = {
+    inspect: k => ({workspaceValue:values[k]}),
+    get: k => values[k],
+    update: async (k,v,scope) => {
+      assert.equal(scope,2);
+      writes.push(k);
+      values[k]=v;
+    },
+  };
+  const vscode = {ConfigurationTarget:{Workspace:2},workspace:{getConfiguration:section => section
+    ? {get:k => k === 'toolHome' ? home : true} : settings}};
+  await muteWorkspaceSounds(vscode,[path.join(home,'var')],context);
+  assert.deepEqual(values[key],{sound:'off',announcement:'auto'});
+  await restoreWorkspaceSounds(vscode,context);
+  assert.deepEqual(values[key],initial);
+  assert.equal(values['terminal.integrated.enableVisualBell'],true);
+  await restoreWorkspaceSounds(vscode,context);
+  assert.deepEqual(writes,[key,key]);
 });

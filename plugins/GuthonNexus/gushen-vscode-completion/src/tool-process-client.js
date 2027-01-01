@@ -24,7 +24,7 @@ function requestKind(command, args = []) {
 }
 
 function runtimeKey(tool) {
-  return JSON.stringify([tool.toolPath, tool.toolEntry || '', tool.toolHome, tool.env || {}, tool.developmentVersion || '']);
+  return JSON.stringify([tool.mode, tool.toolPath, tool.toolEntry || '', tool.toolHome, tool.env || {}, tool.developmentVersion || '']);
 }
 
 function toolHostError(message, { code, dispatched, outcomeKnown, details } = {}) {
@@ -36,6 +36,18 @@ function toolHostError(message, { code, dispatched, outcomeKnown, details } = {}
   return error;
 }
 
+function stoppedBeforeDispatch() {
+  return toolHostError('ToolHost 已停止，本请求尚未发送。', {
+    code: 'TOOLHOST_STOPPED_BEFORE_DISPATCH', dispatched: false, outcomeKnown: true,
+  });
+}
+
+function missingCapability() {
+  return toolHostError('当前工具后端不支持此操作，请更新配套后端并重新加载窗口。请求尚未发送。', {
+    code: 'TOOLHOST_CAPABILITY_REQUIRED', dispatched: false, outcomeKnown: true,
+  });
+}
+
 function defaultRejectionMessage(code) {
   if (code === 'ID_CONFLICT') return 'ToolHost 请求编号冲突，请求未执行';
   if (code === 'QUEUE_FULL') return 'ToolHost 队列已满，请等待当前操作完成';
@@ -45,17 +57,17 @@ function defaultRejectionMessage(code) {
 class ToolProcessClient {
   constructor({ spawnProcess = spawn, env = process.env, onError = () => {}, onProgress = () => {}, allowReadLane = true } = {}) {
     this.allowReadLane = allowReadLane;
-    this.capabilities = new Set();
+    this._clearBackend();
     this.readClient = null;
     this.readClientOptions = {spawnProcess,env,onError,onProgress,allowReadLane:false};
     this.spawnProcess = spawnProcess;
     this.env = env;
     this.onError = onError;
     this.onProgress = onProgress;
-    this.backendVersion = undefined;
-    this.backendBuildId = undefined;
     this.child = null;
     this.key = '';
+    this.preparing = 0;
+    this.stopGeneration = 0;
     this.starting = null;
     this.startTimer = null;
     this.startReject = null;
@@ -66,7 +78,36 @@ class ToolProcessClient {
   }
 
   get hasPendingRequests() {
-    return Boolean(this.starting || this.active || this.jobs.length || this.readClient?.hasPendingRequests);
+    return Boolean(this.preparing || this.starting || this.active || this.jobs.length || this.readClient?.hasPendingRequests);
+  }
+
+  _clearBackend() {
+    this.backendVersion = undefined;
+    this.backendBuildId = undefined;
+    this.capabilities = new Set();
+  }
+
+  runtimeMetadata(tool) {
+    if (!tool || !this.child || this.starting || this.key !== runtimeKey(tool)) return {};
+    return {
+      toolVersion: this.backendVersion,
+      buildId: this.backendBuildId,
+      capabilities: this.capabilities.size ? [...this.capabilities] : undefined,
+    };
+  }
+
+  async confirmRuntime(tool) {
+    const current = this.runtimeMetadata(tool);
+    // Older ToolHosts return the build ID only on the read-only version request.
+    if (!current.toolVersion || current.buildId || this.active?.kind === 'write') return current;
+    const child = this.child;
+    const details = await this.request(tool, 'version');
+    if (this.child !== child || this.key !== runtimeKey(tool)) return {};
+    if (details?.version !== current.toolVersion) throw new Error('ToolHost 握手版本与版本查询不一致');
+    if (typeof details.buildId === 'string' && /^sha256:[a-f0-9]{64}$/.test(details.buildId)) {
+      this.backendBuildId = details.buildId;
+    }
+    return this.runtimeMetadata(tool);
   }
 
   _takeJobById(id) {
@@ -85,9 +126,9 @@ class ToolProcessClient {
 
   async _start(tool) {
     const key = runtimeKey(tool);
-    if (this.child && this.key === key && !this.starting) return;
+    if (this.child && this.key === key && !this.starting) return this.child;
     if (this.starting && this.key === key) return this.starting;
-    if (this.child && this.key !== key && (this.starting || this.active?.kind === 'write' || this.jobs.some(job => job.kind === 'write'))) {
+    if (this.child && this.key !== key && (this.preparing || this.starting || this.active?.kind === 'write' || this.jobs.some(job => job.kind === 'write'))) {
       throw toolHostError('旧运行环境仍有请求正在启动或写入；请等待完成后重试切换，原写入未被中断。', {
         code: 'TOOLHOST_BUSY',
         dispatched: false,
@@ -95,16 +136,17 @@ class ToolProcessClient {
       });
     }
     if (this.child) {
-      await this.stop();
+      const stopping = this.stop();
+      const generation = this.stopGeneration;
+      await stopping;
+      if (this.disposed || generation !== this.stopGeneration) throw stoppedBeforeDispatch();
       return this._start(tool);
     }
     if (tool.mode === 'script') {
       require('./script-runtime').verifyScriptChecksum(tool.toolEntry);
     }
     this.key = key;
-    this.backendVersion = undefined;
-    this.backendBuildId = undefined;
-    this.capabilities = new Set();
+    this._clearBackend();
     const args = [
       ...(tool.toolEntry ? [tool.toolEntry] : []),
       'serve', '--stdio', '--home', tool.toolHome,
@@ -177,7 +219,7 @@ class ToolProcessClient {
           clearTimeout(this.startTimer);
           this.startTimer = null;
           this.startReject = null;
-          readyResolve();
+          readyResolve(child);
           this.starting = null;
           this._next();
         }
@@ -277,6 +319,7 @@ class ToolProcessClient {
       if (child.protocolFailure) error = child.protocolFailure;
       this.child = null;
       this.key = '';
+      this._clearBackend();
       clearTimeout(this.startTimer);
       this.startTimer = null;
       if (this.starting) {
@@ -392,7 +435,14 @@ class ToolProcessClient {
     }
     for (let attempt = 0; attempt <= (kind === 'read' ? 1 : 0); attempt += 1) {
       try {
-        await this._start(tool);
+        // Even a ready host yields at await. Reserve it until the job is in its queue.
+        const ready = this._start(tool);
+        this.preparing++;
+        let child;
+        try { child = await ready; } finally { this.preparing--; }
+        if (!child || this.child !== child || this.disposed) throw stoppedBeforeDispatch();
+        // Only the handshake of the process that will receive the request counts.
+        if (options.requiredCapability && !this.capabilities.has(options.requiredCapability)) throw missingCapability();
         const id = `req-${++this.sequence}`;
         return await new Promise((resolve, reject) => {
           const job = {
@@ -454,11 +504,13 @@ class ToolProcessClient {
   }
 
   async stop() {
+    this.stopGeneration++;
     const readClient = this.readClient;
     this.readClient = null;
     let readStopError;
     const readStop = readClient ? readClient.stop().catch((error) => { readStopError=error; }) : Promise.resolve();
     const child = this.child;
+    this._clearBackend();
     if (!child) { await readStop; if(readStopError)throw readStopError; return; }
     this.child = null;
     this.key = '';
@@ -530,4 +582,4 @@ class ToolProcessClient {
   }
 }
 
-module.exports = { ToolProcessClient, requestKind, requestTimeoutMs, runtimeKey, ...require('./workspace-scheduler') };
+module.exports = { ToolProcessClient, requestKind, requestTimeoutMs, runtimeKey, missingCapability, ...require('./workspace-scheduler') };

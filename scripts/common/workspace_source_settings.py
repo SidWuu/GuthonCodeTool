@@ -60,7 +60,7 @@ def _summary(document, workspace):
     elif mode == "svn":
         svn = workspace["svn"]
         repository = svn["repositoryUrl"] if svn["checkoutLayout"] == "legacy-sparse" else svn["scopeRootUrl"]
-        configured_scope = bool(svn.get("scopeEntries") or
+        configured_scope = bool(svn.get("managedScopeSelection") or svn.get("scopeEntries") or
                                 svn.get("scopeConfigExplicit") and svn["scopeConfigPath"].is_file() or
                                 svn["scopeManifestPath"] and svn["scopeManifestPath"].is_file())
         result = {"repositoryUrl": repository, "username": svn["username"], "scopeConfigured": configured_scope,
@@ -68,8 +68,18 @@ def _summary(document, workspace):
         binding = [result, svn.get("scopeDigest"), svn["checkoutLayout"], svn.get("credentialRef")]
     else:
         raise ValueError("请选择 SVN 或 DATABASE 项目")
-    revision = hashlib.sha256(json.dumps([key, mode, binding], sort_keys=True).encode()).hexdigest()
+    revision = hashlib.sha256(json.dumps([key, mode, workspace.get("workspaceBinding"), binding], sort_keys=True).encode()).hexdigest()
     return {"ok": True, "workspaceKey": key, "sourceMode": mode, "revision": revision, **result}
+
+
+def require_revision(workspace, expected):
+    """Bind a combined save-and-update to the settings returned by scope-save."""
+    from common.workspace_registry import require_workspace_binding
+
+    current = require_workspace_binding(workspace, workspace["workspaceBinding"])
+    document = config_store.read(current["configDir"].parent)
+    if _summary(document, current)["revision"] != expected:
+        raise CommandError("SOURCE_SETTINGS_STALE", "项目连接或同步范围已变化，请在原项目重新核对")
 
 
 def run(home, key, payload, hub):
@@ -99,7 +109,7 @@ def run(home, key, payload, hub):
         workspace = hub.resolve_workspace(config_store.resolve_document(home, document), key)
         result = _summary(document, workspace)
         if payload["action"] == "scope-list":
-            result["options"] = workspace_source_scope.options(workspace)
+            result.update(workspace_source_scope.options(workspace))
         return result
 
     with file_lock(home / "config/.configuration.lock"):
@@ -113,15 +123,17 @@ def run(home, key, payload, hub):
         registration = document["workspaces"][key]
         item = registration.get("legacyConfig", registration)
         if payload["action"] == "scope-save":
-            if not workspace_source_scope.save(workspace, item, payload.get("selected"),grouped=payload.get("grouped") is True):
-                return current
+            if not workspace_source_scope.save(workspace, item, payload.get("selected"),
+                                               grouped=payload.get("grouped") is True,
+                                               options_revision=payload.get("optionsRevision")):
+                return {**current, "changed": False}
             resolved = hub.resolve_workspace(config_store.resolve_document(home, document), key)
             if current["sourceMode"] == "svn":
                 from providers.svn.nexus.bootstrap import preview
 
                 preview(resolved)
             config_store.write(home, document)
-            return _summary(document, resolved)
+            return {**_summary(document, resolved), "changed": True}
         settings = payload.get("connection")
         if not isinstance(settings, dict):
             raise ValueError("需要连接设置对象")

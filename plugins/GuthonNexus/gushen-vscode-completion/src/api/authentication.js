@@ -41,6 +41,8 @@ class ApiAuthentication {
       // The backend's TLS diagnostic identifies the failing service without including credentials.
       const failure = error?.code === 'API_TLS_CERTIFICATE_ERROR'
         ? { code: error.code, message: error.message }
+        : error?.code==='API_CAPTCHA_REQUIRED' || /验证码|captcha|randCode/i.test(error?.message)
+        ? { code: 'API_CAPTCHA_REQUIRED', message: '平台要求验证码，请在当前项目手动登录' }
         : { code: 'API_LOGIN_RESTORE_FAILED', message: '本地登录信息不可用或自动登录未完成，请手动重新登录并保存密码' };
       this.restoreFailures.set(id,failure);
       await this.notifyAuthChange(key,false);

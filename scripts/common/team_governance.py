@@ -35,23 +35,6 @@ _CRITICAL_BUNDLE_FILES = {
     ".guthon/bin/guthon_lint.py",
     ".guthon/api-index.json",
 }
-_API_UPLOAD_TERMINAL_STAGES = {
-    "REMOTE_READBACK_VERIFIED",
-    "UNCHANGED",
-    "ALREADY_REMOTE",
-    "REJECTED_BEFORE_WRITE",
-    "FAILED",
-    "REMOTE_REJECTED",
-}
-_API_RESULT_PENDING_STAGES = {
-    "UNKNOWN",
-    "REMOTE_REQUEST_STARTED",
-    "REMOTE_ACKNOWLEDGED",
-    "REMOTE_REQUEST_PREPARED",
-    "REMOTE_VERIFIED_LOCAL_CONFLICT",
-}
-
-
 GIT_AUTH_FAILURE = re.compile(
     r"could not read (?:username|password)|authentication failed|http basic: access denied"
     r"|permission denied \(publickey|host key verification failed|returned error: (?:401|403)\b",
@@ -780,62 +763,30 @@ def _collect_pending_operations(workspace: dict) -> dict:
     context_dir = Path(workspace["contextDir"])
     workspace_key = workspace["workspaceKey"]
 
-    # 1. API unverified uploads / operations
-    api_ops_dir = context_dir / "api" / "operations"
-    if api_ops_dir.is_dir():
-        for record_path in sorted(api_ops_dir.glob("*/record.json")):
-            try:
-                record = json.loads(record_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(record, dict):
-                continue
-            kind = str(record.get("kind") or "")
-            if kind not in {"upload", "create-function", "database-structure", "module-parameter-upload", "platform-request"}:
-                continue
-            stage = str(record.get("stage") or "")
-            results = record.get("results") if isinstance(record.get("results"), list) else []
-            has_pending_result = any(
-                isinstance(entry, dict) and str(entry.get("stage") or "") in _API_RESULT_PENDING_STAGES
-                for entry in results
-            )
-            stage_pending = stage not in _API_UPLOAD_TERMINAL_STAGES and (
-                stage != "PARTIAL" or has_pending_result
-            )
-            if has_pending_result or stage_pending:
-                pending_paths = [
-                    entry.get("path", "")
-                    for entry in results
-                    if isinstance(entry, dict) and str(entry.get("stage") or "") in _API_RESULT_PENDING_STAGES
-                ] or (record.get("paths") if isinstance(record.get("paths"), list) else [])
-                effective_stage = stage or "UNKNOWN"
-                items.append({
-                    "kind": "api-upload",
-                    "operationId": str(record.get("operationId") or record_path.parent.name),
-                    "operationKind": kind,
-                    "stage": effective_stage,
-                    "state": effective_stage,
-                    "paths": pending_paths,
-                    "summary": f"{kind} ({effective_stage})" + (f" · {len(pending_paths)} 项" if pending_paths else ""),
-                })
+    # 1. API uploads and other unfinished platform operations
+    from providers.api.upload_history import orphan_markers, pending_receipts
+
+    for _, identifier, record, paths in pending_receipts(context_dir / "api", workspace_key, health=True):
+        kind = record["kind"]
+        if kind == "unreadable":
+            items.append({**record, "kind": "api-upload", "operationKind": kind})
+            continue
+        stage = str(record.get("stage") or "UNKNOWN")
+        items.append({
+            "kind": "api-upload",
+            "operationId": str(record.get("operationId") or identifier),
+            "operationKind": kind,
+            "stage": stage,
+            "state": stage,
+            "paths": paths,
+            "summary": f"{kind} ({stage})" + (f" · {len(paths)} 项" if paths else ""),
+        })
+    items.sort(key=lambda item: item["operationId"])
 
     # 2. API module parameter upload latches
-    latch_dir = context_dir / "api" / "module-upload-pending"
-    if latch_dir.is_dir():
-        for latch_path in sorted(latch_dir.glob("*.json")):
-            try:
-                record = json.loads(latch_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(record, dict):
-                continue
-            if record.get("workspaceKey") and record.get("workspaceKey") != workspace_key:
-                continue
-            items.append({
-                "kind": "api-module-parameter-latch",
-                "operationId": str(record.get("operationId") or latch_path.stem),
-                "latchFile": latch_path.name,
-            })
+    known = {item["operationId"] for item in items}
+    for marker in orphan_markers(context_dir / "api", workspace_key, known):
+        items.append({**marker, "kind": "api-module-parameter-latch"})
 
     # 3. DATABASE PLATFORM_UNKNOWN publications
     pub_dir = Path(workspace["spaceRoot"]) / "nexus" / "bridge" / "database-publication"

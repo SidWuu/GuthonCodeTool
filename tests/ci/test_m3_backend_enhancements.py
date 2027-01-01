@@ -1,4 +1,4 @@
-"""M3 backend refactoring, search pagination, MCP capabilities/slim toolset, relations, and stats tests."""
+"""M3 backend refactoring, search pagination, MCP capabilities, relations, and stats tests."""
 from __future__ import annotations
 
 import json
@@ -25,44 +25,21 @@ class M3BackendEnhancementsTest(WorkspaceCase):
         self.assertIs(legacy_source.single_source_sql, legacy_sql.single_source_sql)
         self.assertIs(legacy_source._write_table, legacy_exports._write_table)
 
-    def test_p1_11_and_p2_01_mcp_capabilities_and_slim_toolset_with_legacy_compat(self):
+    def test_p1_11_and_p2_01_mcp_capabilities(self):
         ws = self.register("api")
-        slim = SourceHelperMcpServer(self.home, "0.5.0", enable_writes=True, tool_profile="slim")
-        full = SourceHelperMcpServer(self.home, "0.5.0", enable_writes=True, tool_profile="full")
-
-        # Initialize both servers.
-        for srv in (slim, full):
-            srv.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})
-            srv.handle({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
-
-        slim_list = slim.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})["result"]["tools"]
-        full_list = full.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})["result"]["tools"]
-        self.assertLess(len(slim_list), 20)
-        self.assertGreater(len(full_list), 80)
-        self.assertTrue(any(t["name"] == "source_search" for t in slim_list))
-
-        caps_resp = slim.handle({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
+        server = SourceHelperMcpServer(self.home, "fixture")
+        server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})
+        server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        caps = server.handle({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
             "params": {"name": "get_workspace_source_capabilities", "arguments": {"workspaceKey": ws["workspaceKey"]}},
-        })
-        caps = caps_resp["result"]["structuredContent"]["data"]
-        self.assertEqual(caps["toolProfile"], "slim")
+        })["result"]["structuredContent"]["data"]
         self.assertTrue(caps["capabilities"]["canRead"])
         self.assertTrue(caps["capabilities"]["canWriteLocal"])
         self.assertFalse(caps["capabilities"]["canUploadPlatform"])
-        self.assertTrue(isinstance(caps["accessReasons"], list))
-        self.assertTrue("source_list" in caps["slimTools"])
-
-        # Legacy prefixed tool call still works even in slim profile!
-        legacy_resp = slim.handle({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {"name": "api_get_api_status", "arguments": {"workspaceKey": ws["workspaceKey"]}},
-        })
-        self.assertIn("result", legacy_resp)
+        self.assertIsInstance(caps["accessReasons"], list)
+        self.assertIn("source_search", caps["tools"])
+        self.assertIn("list_sources", caps["actions"]["source_search"])
 
     def test_p1_05_p2_03_p2_07_database_search_pagination_relations_and_stats(self):
         ws = self.register("database")

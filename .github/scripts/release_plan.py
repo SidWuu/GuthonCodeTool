@@ -15,10 +15,10 @@ def classify(paths):
         # Tests and this scope selector are not shipped in component archives.
         if name.endswith('.test.js') or name == '.github/scripts/release_plan.py':
             continue
-        if name.startswith('plugins/GuthonBridge/'):
+        if name.startswith('plugins/GuthonBridge/bridge/'):
+            selected.add('nexus')  # The local server ships only inside the Nexus VSIX.
+        elif name.startswith('plugins/GuthonBridge/'):
             selected.add('bridge')
-            if name.startswith('plugins/GuthonBridge/bridge/'):
-                selected.add('nexus')  # Nexus ships the local Bridge server.
         elif name.startswith('plugins/GuthonNexus/'):
             selected.add('nexus')
         elif name.startswith('skills/guthon-database-query-verify/'):
@@ -35,6 +35,8 @@ def run(*args):
 
 
 def main():
+    if os.environ.get('GITHUB_REF') != 'refs/heads/main':
+        raise SystemExit('Releases must run from the main branch')
     version = Path('VERSION').read_text().strip()
     if not re.fullmatch(r'\d+\.\d+\.\d+', version):
         raise SystemExit('Invalid VERSION')

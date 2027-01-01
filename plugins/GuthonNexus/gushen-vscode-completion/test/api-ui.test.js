@@ -39,6 +39,59 @@ test('API command rejects a missing project before running any backend request',
   const f=fixture(t);await f.handlers.get('gushenCompletion.loginApiSource')();
   assert.deepEqual(f.calls,[]);assert.match(f.errors[0],/具体 API 项目/);
 });
+test('failed index publication refreshes SCM and identifies applied source without repeating a pull',async t=>{
+  const handlers={},messages=[],calls=[];
+  const id='b'.repeat(32);
+  let failure={code:'COMMAND_FAILED',message:'disk full'};
+  mockStateClient(t,undefined,async()=>{
+    calls.push('status');return {ok:true,checkoutPath:'/checkout',files:[]};
+  },async(_tool,_cmd,args)=>{
+    calls.push(args[0]);
+    throw Object.assign(new Error(failure.message),{code:failure.code,details:{
+      indexPending:true,publicationOperationId:id,conflicts:1,
+    }});
+  });
+  const vscode={StatusBarAlignment:{Left:1},workspace:{textDocuments:[]},
+    commands:{registerCommand:(name,f)=>{handlers[name]=f;return {dispose(){}};}},
+    window:{createStatusBarItem:()=>({show(){},dispose(){}}),showErrorMessage:m=>messages.push(m)}};
+  const api=activateApi({vscode,context:{subscriptions:[]},getTool:async()=>({toolPath:'/fake',toolHome:'/tmp/fixture'}),processClient:{}});
+  t.after(()=>api.dispose());
+  await handlers['gushenCompletion.pullApiSource']('fixture');
+  assert.match(messages[0],/本地源码已处理.*冲突 1 项.*索引尚未完成.*b{32}.*重建索引/);
+  assert.match(messages[0],/disk full/);
+  assert.deepEqual(calls,['status','pull','status']);
+  assert.equal(api.sourceTree.indexDiagnostics.get('fixture').code,'COMMAND_FAILED');
+  for (failure of [{code:'API_INDEX_BUSY',message:'busy'}, {code:'API_INDEX_IDENTITY_MISMATCH',message:'wrong project'}]) {
+    calls.length=0;
+    await handlers['gushenCompletion.pullApiSource']('fixture');
+    const message=messages.at(-1);
+    assert.match(message,/本地源码已处理.*b{32}/);
+    if(failure.code==='API_INDEX_BUSY')assert.match(message,/等待.*占用.*重建索引/);
+    else {
+      assert.match(message,/项目.*目录/);
+      assert.doesNotMatch(message,/重建索引/);
+    }
+    assert.equal(calls.filter(a=>a==='pull').length,1);
+    assert.equal(calls.at(-1),'status');
+  }
+});
+test('upload and verification failures expose an unpublished index separately from parser diagnostics',async t=>{
+  const key='projects.demo',calls=[];
+  mockStateClient(t,undefined,undefined,async(_tool,_cmd,args)=>{
+    calls.push(args[0]);
+    return {ok:true,complete:false,index:{complete:false,code:'API_INDEX_UPDATE_FAILED'}};
+  });
+  const vscode={workspace:{textDocuments:[]},window:{},commands:{registerCommand:()=>({dispose(){}})}};
+  const api=activateApi({vscode,context:{subscriptions:[]},getTool:async()=>({toolPath:'/fake',toolHome:'/data'}),processClient:{}});
+  t.after(()=>api.dispose());
+  api.sourceTree.syncWorkspaces([{workspaceKey:key,checkoutPath:'/checkout'}]);
+  for(const action of ['upload','upload-reviewed','verify-upload']){
+    api.sourceTree.indexDiagnostics.clear();
+    await api.run(key,action,{});
+    assert.equal(api.sourceTree.indexDiagnostics.get(key)?.code,'API_INDEX_UPDATE_FAILED');
+  }
+  assert.deepEqual(calls,['upload','upload-reviewed','verify-upload']);
+});
 test('Nexus session upload reaches its authenticated ToolHost only after checking the saved candidate', async t => {
     const { descriptorName } = require('../src/api/mcp-session-host');
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'guthon-nexus-reviewed-upload-'));
@@ -73,7 +126,7 @@ test('Nexus session upload reaches its authenticated ToolHost only after checkin
     const api = activateApi({ vscode, context: { subscriptions: [] }, processClient,
         getTool: async () => ({ toolPath: '/fake', toolHome: home }) });
     t.after(async () => { await api.dispose(); fs.rmSync(home, { recursive: true, force: true }); });
-    await api.syncWorkspaces([{ workspaceKey: key, sourceMode: 'api', checkoutPath }], '');
+    await api.syncWorkspaces([{ workspaceKey: key, sourceMode: 'api', checkoutPath, sourceUpload:{enabled:true} }], '');
     const descriptor = JSON.parse(fs.readFileSync(path.join(home, 'var', 'nexus', 'mcp', descriptorName(key)), 'utf8'));
     async function requestUpload() {
         const reply = await fetch(descriptor.url, {
@@ -112,6 +165,155 @@ test('SCM stage, restore and upload forward the entire file selection within one
   assert.equal(f.errors.length,3);
   for(const error of f.errors) assert.match(error,/同一项目/);
 });
+async function scmUploadFixture(t) {
+  const f=fixture(t),ui=f.api.sourceTree,key='projects.demo',checkoutPath='/checkout/project';
+  t.after(()=>f.api.dispose());
+  const files=['a','b','c','d','e'].map(path=>({path,state:'MODIFIED',sourceType:'procedure',sourceHash:path+'1'}));
+  const state={files,sent:[],prompts:[],warnings:[],answer:'上传',summaries:[]};
+  f.vscode.Uri={from:uri=>uri};
+  f.vscode.scm={createSourceControl:(id,label)=>({id,label,inputBox:{value:''},dispose(){},
+    createResourceGroup:id=>({id,resourceStates:[]})})};
+  f.vscode.window.showWarningMessage=async(message,options)=>{
+    if(!options?.modal){state.warnings.push(message);return;}
+    state.prompts.push({message,detail:options.detail});
+    await state.beforeAnswer?.();
+    return state.answer;
+  };
+  ui.run=async(workspace,action,input)=>{
+    assert.equal(workspace,key);
+    if(action==='status') {
+      if(state.scanFailure)throw new Error('scan unavailable');
+      return {checkoutPath,files:structuredClone(files)};
+    }
+    if(action==='read') {
+      const file=files.find(x=>x.path===input.path);
+      return {...file,reviewHash:'review-'+file.sourceHash,metadata:{sourceType:file.sourceType}};
+    }
+    assert.equal(action,'upload-reviewed');
+    state.sent.push(input);
+    if(state.onSend)return state.onSend(input);
+    for(const file of files)if(input.paths.includes(file.path))file.state='CLEAN';
+    return {complete:true,remark:input.remark,results:input.paths.map(path=>({path,stage:'REMOTE_READBACK_VERIFIED'}))};
+  };
+  ui.reviewUpload=async()=>assert.fail('SCM rows must not reopen the full file picker');
+  ui.onStagingChanged=k=>state.summaries.push(ui.stagingSummary(k,checkoutPath));
+  ui.syncWorkspaces([{workspaceKey:key,checkoutPath,sourceUpload:{enabled:true}}]);
+  ui.setSelectedWorkspace(key);
+  await ui.applyScmChangeAction(key,'stage',['a','b','c']);
+  const record=ui.controls.get(key);
+  const call=(name,...args)=>f.handlers.get('gushenCompletion.'+name)(...args);
+  const rows=()=>[...record.stagedGroup.resourceStates,...record.group.resourceStates];
+  const row=p=>rows().find(r=>new URLSearchParams(r.resourceUri.query).get('path')===p);
+  record.control.inputBox.value='下一批备注';
+  return {...f,ui,key,record,state,call,selected:(...paths)=>call('uploadApiSource',...paths.map(row)),
+    staged:()=>[...ui.stagedFiles(key,checkoutPath).keys()]};
+}
+
+test('SCM uploads only the explicit staged subset, ordinary rows or mixed rows and leaves the remark alone',async t=>{
+  const f=await scmUploadFixture(t);
+  for(const paths of [['b','a'],['d','e'],['b','d']]) {
+    f.state.answer='取消';
+    await f.selected(...paths);
+    assert.equal(f.state.prompts.at(-1).detail,paths.join('\n'));
+    assert.match(f.state.prompts.at(-1).message,/指定的 2 个文件/);
+    assert.deepEqual(f.staged(),['a','b','c']);assert.equal(f.state.sent.length,0);
+  }
+  f.state.answer='上传';
+  f.state.beforeAnswer=()=>f.ui.applyScmChangeAction(f.key,'unstage',['c']);
+  await f.selected('b','a');
+  assert.deepEqual(f.state.sent[0].paths,['b','a']);
+  assert.deepEqual(f.state.sent[0].expectedHashes,{a:'a1',b:'b1'});
+  assert.equal(f.state.sent[0].remark,undefined);
+  assert.deepEqual(f.staged(),[]);
+  f.state.beforeAnswer=undefined;
+  await f.ui.applyScmChangeAction(f.key,'stage',['c']);
+  await f.selected('c','d');
+  assert.match(f.state.prompts.at(-1).message,/已暂存 1，未暂存 1/);
+  assert.deepEqual(f.state.sent[1].paths,['c','d']);
+  assert.equal(f.record.control.inputBox.value,'下一批备注');assert.deepEqual(f.errors,[]);
+});
+
+test('SCM rejects stale staged rows and changed membership while manual review may omit a stale row',async t=>{
+  const f=await scmUploadFixture(t);
+  f.state.files[1].sourceHash='b2';
+  await f.call('refreshApiScm',f.key);
+  assert.equal(f.state.summaries.at(-1).staleStagedCount,1);
+  await f.selected('a','b');await f.selected('b');await f.selected('b','d');
+  assert.equal(f.errors.length,3);for(const error of f.errors)assert.match(error,/重新暂存：b/);
+  assert.equal(f.state.prompts.length,0);
+  f.state.beforeAnswer=()=>f.ui.applyScmChangeAction(f.key,'unstage',['a']);
+  await f.selected('a','c');assert.match(f.errors.at(-1),/暂存区已变化/);
+  assert.equal(f.state.sent.length,0);assert.deepEqual(f.staged(),['b','c']);
+  f.state.beforeAnswer=undefined;
+  f.ui.reviewUpload=async(_v,entries)=>{
+    assert.equal(entries.length,5);assert.equal(entries[1].state,'需重新暂存');
+    return ['c','e'];
+  };
+  await f.call('uploadApiSource',f.key);
+  assert.deepEqual(f.state.sent.map(x=>x.paths),[['c','e']]);
+  assert.deepEqual(f.staged(),['b']);assert.equal(f.record.control.inputBox.value,'下一批备注');
+});
+
+test('an edit during confirmation refreshes the stale row and card without sending or consuming the remark',async t=>{
+  const f=await scmUploadFixture(t);
+  f.state.beforeAnswer=()=>{f.state.files[1].sourceHash='later';};
+  await f.selected('a','b');
+  assert.match(f.errors[0],/确认后源码已变化/);
+  assert.equal(f.state.sent.length,0);assert.deepEqual(f.staged(),['a','b','c']);
+  assert.equal(f.state.summaries.at(-1).staleStagedCount,1);
+  assert.equal(f.record.control.inputBox.value,'下一批备注');
+});
+
+test('successful selected versions leave the queue even if edited again, failed and unselected versions remain',async t=>{
+  const f=await scmUploadFixture(t);
+  f.state.onSend=async()=>{
+    f.state.files[0].sourceHash='a2';
+    return {complete:false,results:[{path:'a',stage:'REMOTE_READBACK_VERIFIED'},{path:'b',stage:'FAILED'}]};
+  };
+  await f.selected('a','b');
+  assert.deepEqual(f.staged(),['b','c']);assert.equal(f.record.staging.staleStagedCount,0);
+  assert.deepEqual(f.record.group.resourceStates.map(row=>new URLSearchParams(row.resourceUri.query).get('path')),['a','d','e']);
+  assert.equal(f.record.control.inputBox.value,'下一批备注');assert.deepEqual(f.errors,[]);
+});
+
+test('a recorded upload stays successful after an SCM scan failure and a later refresh never resends',async t=>{
+  const f=await scmUploadFixture(t);
+  f.state.onSend=async input=>{
+    f.state.scanFailure=true;
+    for(const file of f.state.files)if(input.paths.includes(file.path))file.state='CLEAN';
+    return {operationId:input.operationId,complete:true,remark:input.remark,
+      results:input.paths.map(path=>({path,stage:'REMOTE_READBACK_VERIFIED'}))};
+  };
+  const result=await f.call('uploadStagedApiSources',f.record.control);
+  assert.equal(result.complete,true);assert.deepEqual(f.errors,[]);
+  assert.match(f.state.warnings[0],/上传已完成.*刷新失败.*勿重复上传/);
+  assert.ok(f.state.warnings[0].includes(result.operationId));
+  assert.deepEqual(f.staged(),[]);assert.equal(f.record.stagedGroup.resourceStates.length,0);
+  assert.equal(f.state.summaries.at(-1).summaryComplete,false);
+  assert.equal(f.record.control.inputBox.value,'');
+  f.state.scanFailure=false;await f.call('refreshApiScm',f.key);
+  assert.deepEqual(f.state.sent.map(x=>x.paths),[['a','b','c']]);
+  assert.equal(f.state.summaries.at(-1).otherUploadable,2);
+});
+
+test('a failed refresh cannot consume a newer remark or a remark missing from the receipt',async t=>{
+  const f=await scmUploadFixture(t);
+  f.state.onSend=async input=>{
+    f.record.control.inputBox.value='编辑中的下一批';
+    f.state.scanFailure=true;
+    return {complete:true,remark:input.remark,results:input.paths.map(path=>({path,stage:'REMOTE_READBACK_VERIFIED'}))};
+  };
+  await f.call('uploadStagedApiSources',f.record.control);
+  assert.equal(f.state.sent[0].remark,'下一批备注');
+  assert.equal(f.record.control.inputBox.value,'编辑中的下一批');
+  f.state.scanFailure=false;
+  await f.call('refreshApiScm',f.key);
+  f.state.onSend=async input=>({complete:true,results:input.paths.map(path=>({path,stage:'ALREADY_REMOTE'}))});
+  await f.call('uploadStagedApiSources',f.record.control);
+  assert.equal(f.state.sent[1].remark,'编辑中的下一批');
+  assert.equal(f.record.control.inputBox.value,'编辑中的下一批');assert.deepEqual(f.errors,[]);
+});
+
 test('the project source and SCM conflict commands resolve the same workspace file',async t=>{
   const f=fixture(t),key='projects.demo',path='systems/S/pages/PG/PG.xml';
   t.after(()=>f.api.dispose());
@@ -171,16 +373,44 @@ test('login shows captcha and keeps remember in Nexus without sending it to the 
   assert.equal(saved.length,1);assert.equal(saved[0].scope.workspaceKey,'projects.demo');assert.equal(saved[0].value.password,'password');
   assert.equal(secrets.size,0);
 });
-test('subsystem selection reads lightweight project settings',async t=>{
+test('API review checks travel with the request even when the controller changes lanes',async t=>{
+  const sent = [];
+  const request = async (_tool,_cmd,args,_key,_input,options)=>{
+    sent.push([args[0],options.requiredCapability]);
+    return {ok:true,complete:true};
+  };
+  mockStateClient(t,undefined,undefined,request);
+  const vscode={workspace:{textDocuments:[]},commands:{registerCommand:()=>({dispose(){}})},window:{}};
+  const api=activateApi({vscode,context:{subscriptions:[]},getTool:async()=>({toolPath:'/fake',toolHome:'/data'}),
+    processClient:{request}});
+  const review='api-source-review-v1';
+  try {
+    for (const [action,input] of [
+      ['systems',{forScope:true}],['scope-save',{expectedRevision:'rev'}],['pull',{expectedRevision:'rev'}],
+      ['upload-reviewed',{reviewHashes:{p:'hash'}}],['resolve-conflict',{expectedReviewHash:'r'}],
+    ]) {
+      await api.run('projects.demo',action,input);
+      assert.deepEqual(sent.at(-1), [action,review]);
+    }
+    await api.run('projects.demo','systems');
+    assert.deepEqual(sent.at(-1),['systems',undefined]);
+  } finally {await api.dispose();}
+});
+
+test('subsystem picker loads revision and scope in one read without publishing the catalog',async t=>{
   const summaries=[],calls=[],handlers=new Map();
   mockStateClient(t,undefined,async(_tool,_command,args,_key,input)=>{assert.equal(args[0],'status');summaries.push(input);return {ok:true,checkoutPath:'/checkout',settings:{allSystems:false,systemIds:['A'],dataSourceIds:[]}};},
-    async(_tool,_command,args)=>args[0]==='systems'?{ok:true,systems:[{systemId:'A',systemName:'系统',dataSourceId:'D'}]}:args[0]==='data-sources'?{ok:true,dataSources:[]}:{ok:true,complete:true,downloadComplete:true,index:{complete:true,indexGeneration:'new'}});
+    async(_tool,_command,args,_key,input)=>{
+      assert.equal(args[0],'systems');assert.deepEqual(input,{forScope:true});
+      return {ok:true,systems:[{systemId:'A',systemName:'系统',dataSourceId:'D'}],scopeRevision:'r',
+        settings:{allSystems:false,systemIds:['A'],dataSourceIds:[]}};
+    });
   const vscode={workspace:{textDocuments:[],openTextDocument:async value=>value},commands:{registerCommand:(name,handler)=>(handlers.set(name,handler),{dispose(){}})},
     window:{showQuickPick:async()=>undefined,showErrorMessage:async message=>assert.fail(message)}};
   const primary={request:async(_tool,_command,args,_key,input)=>(calls.push({action:args[0],input}),{ok:true})};
   const api=activateApi({vscode,context:{subscriptions:[]},getTool:async()=>({toolPath:'/fake',toolHome:'/data'}),processClient:primary});
   await handlers.get('gushenCompletion.selectApiSystems')('projects.A');
-  assert.deepEqual(summaries[0],{summaryOnly:true,changesOnly:true});assert.deepEqual(calls,[]);await api.dispose();
+  assert.deepEqual(summaries,[]);assert.deepEqual(calls,[]);await api.dispose();
 });
 test('new and initialized projects save scope without pulling or indexing',async t=>{
   const calls=[],messages=[],handlers=new Map();
@@ -190,13 +420,14 @@ test('new and initialized projects save scope without pulling or indexing',async
       settings:{allSystems:false,systemIds:[],dataSourceIds:[]}}),
     async(_tool,_command,args)=>{
       assert.equal(args[0],'systems');
-      return {ok:true,systems:[{systemId:'A',systemName:'系统',dataSourceId:'D'}]};
+      return {ok:true,systems:[{systemId:'A',systemName:'系统',dataSourceId:'D'}],scopeRevision:'r',
+        settings:{allSystems:false,systemIds:[],dataSourceIds:[]},hasSourceBaseline:indexed};
     });
   const vscode={workspace:{textDocuments:[]},commands:{registerCommand:(name,handler)=>(handlers.set(name,handler),{dispose(){}})},
     window:{showQuickPick:async items=>items.filter(x=>x.systemId==='A'),
       showInformationMessage:async message=>messages.push(message),showErrorMessage:async message=>assert.fail(message)}};
   const processClient={request:async(_tool,_command,args,_key,input)=>{
-    calls.push({action:args[0],input});return {ok:true,settings:input};
+    calls.push({action:args[0],input});return {ok:true,changed:true,pendingScope:input};
   }};
   const api=activateApi({vscode,context:{subscriptions:[]},getTool:async()=>({toolPath:'/fake',toolHome:'/data'}),processClient});
   try {
@@ -204,7 +435,7 @@ test('new and initialized projects save scope without pulling or indexing',async
     await select('projects.A');
     indexed=true;
     await select('projects.A');
-    const expected={action:'scope-save',input:{allSystems:false,systemIds:['A'],dataSourceIds:[]}};
+    const expected={action:'scope-save',input:{allSystems:false,systemIds:['A'],dataSourceIds:[],associations:{A:'D'},expectedRevision:'r'}};
     assert.deepEqual(calls,[expected,expected]);
     assert.equal(messages.length,2);
     assert.ok(messages.every(message=>/同步范围已保存.*更新源码/.test(message)));
@@ -219,7 +450,7 @@ function scopeFixture(t,{cancelAt,scopeFailure,scopeResult,statusFailure=false,p
     return {ok:true,checkoutPath:'/checkout',settings,pendingScope:scopeResult?.kind==='refresh'?undefined:pendingScope,files:[],index:noIndex?{ready:false}:{ready:true,indexGeneration:'current'}};
   },async(_tool,_command,args,_key,input)=>{
     events.push({action:args[0],input});
-    if(args[0]==='systems')return {ok:true,systems:[{systemId:'NEW',systemName:'新系统',dataSourceId:'D'}]};
+    if(args[0]==='systems')return {ok:true,systems:[{systemId:'NEW',systemName:'新系统',dataSourceId:'D'}],settings,pendingScope,scopeRevision:'r'};
     if(args[0]==='data-sources')return {ok:true,dataSources:[{dataSourceId:'EXTRA'}]};
     if(args[0]==='pull') {
       const response=scopeFailure?{ok:false,error:{code:scopeFailure.code,message:scopeFailure.message}}:scopeResult || {ok:true,operationId:'scope-op',stage:partial?'PARTIAL':'COMPLETE',settingsSaved:true,complete:!partial,remoteDownloadComplete:true,downloadComplete:!partial,
@@ -373,6 +604,7 @@ test('a partial receipt after publication reports the actual applied changes and
   const f=scopeFixture(t,{scopeResult:{ok:true,operationId:'scope-456',stage:'PARTIAL',failedStage:'INDEXING',settingsSaved:true,complete:false,remoteDownloadComplete:true,downloadComplete:true,
     publicationState:'COMPLETE',publication:{operationId:'publish-1',updated:['a','b'],preserved:['c'],conflicts:[]},error:{code:'INDEX_FAILED',message:'索引不可用'}}});
   await f.handlers.get('gushenCompletion.pullApiSource')('projects.A');assert.match(f.reports[0],/发布操作编号：publish-1/);
+  assert.equal(f.api.sourceTree.requiresIndexRebuild('projects.A'),true);
   assert.match(f.reports[0],/更新 2 个，保留 1 个，冲突 0 个/);assert.match(f.reports[0],/INDEX_FAILED.*索引不可用/);assert.match(f.reports[0],/总体结果：未完成/);await f.api.dispose();
 });
 
@@ -389,13 +621,13 @@ test('partial pull output identifies the failed stage and bounds index diagnosti
   }});
   await f.handlers.get('gushenCompletion.pullApiSource')('projects.A');
   const log = f.logs.join('\n');
-  assert.match(log, /projects\.A.*操作编号 scope-456/);
+  assert.match(log, /操作编号 scope-456.*首反馈[\d.]+.*状态检查[\d.]+.*排队[\d.]+.*登录[\d.]+.*SCM[\d.]+.*耗时/);
   assert.match(log, /阶段 PARTIAL.*失败阶段 CLEANUP.*API_SCOPE_LOCAL_CHANGES.*平台读取完成.*本地源码更新完成/);
   assert.match(log, /诊断 12 项/);
   assert.equal(f.logs.filter(line => line.includes(' · 索引诊断 · ')).length, 10);
-  assert.match(log, /API_PAGE_FORMAT_INVALID · "systems\/A\/page-0\.xml"/);
+  assert.match(log, /API_PAGE_FORMAT_INVALID/);
   assert.match(log, /索引诊断详情见项目源码/);
-  assert.doesNotMatch(log, /private|page-10\.xml/);
+  assert.doesNotMatch(log, /private|projects\.A|systems\/A|page-\d+\.xml/);
   await f.api.dispose();
 });
 test('scope report displays confirmed cleanup count and backup without fabricating paths',async t=>{
@@ -443,6 +675,50 @@ test('a status scan started before pull cannot leave the project card with stale
   const old=api.run('projects.A','status');await new Promise(resolve=>setImmediate(resolve));await api.run('projects.A','pull');
   const current=await api.run('projects.A','status');releaseOld({ok:true,checkoutPath:'/checkout',settings,files:[],summary:{sourceCount:1,changedCount:0,uploadableCount:0}});
   assert.equal((await old).summary.sourceCount,2);assert.equal(current.summary.sourceCount,2);assert.equal((await api.readProjectSummary('projects.A')).summary.sourceCount,2);await api.dispose();
+});
+for(const interrupted of [false,true])test('ignore late metadata after '+(interrupted?'lost upload response':'upload verification'),async t=>{
+  let release, reads=0;
+  const reply=count=>({ok:true,checkoutPath:'/checkout',settings:{},summary:{sourceCount:2},unverifiedUploadCount:count});
+  mockStateClient(t,undefined,async(_tool,_command,_args,_key,input)=>{
+    if(input.summaryOnly && ++reads===1)return new Promise(resolve=>{release=resolve;});
+    return reply(interrupted?1:0);
+  },async()=>{
+    if(interrupted)throw Object.assign(new Error('disconnected'),{code:'API_CONNECTION_FAILED'});
+    return {ok:true,complete:true,operationId:'a'.repeat(32)};
+  });
+  const vscode={workspace:{textDocuments:[]},commands:{registerCommand:()=>({dispose(){}})},window:{}};
+  const api=activateApi({vscode,context:{subscriptions:[]},getTool:async()=>({toolPath:'/fake',toolHome:'/data'}),processClient:{request:()=>assert.fail()}});
+  t.after(()=>api.dispose());
+  const old=api.readProjectSummary('projects.A');
+  await new Promise(resolve=>setImmediate(resolve));
+  if(interrupted)await assert.rejects(api.run('projects.A','upload-reviewed',{operationId:'a'.repeat(32)}),/disconnected/);
+  else await api.run('projects.A','verify-upload',{operationId:'a'.repeat(32)});
+  await api.run('projects.A','status');
+  release(reply(interrupted?0:1));
+  assert.equal((await old).unverifiedUploadCount,interrupted?1:0);
+  assert.equal(reads,2);
+});
+
+test('the card drops cached upload counts when another window changes pending targets or the index',async t=>{
+  const settings={systemIds:['A'],allSystems:false,dataSourceIds:[]};
+  let pending='first',generation='index-1';
+  mockStateClient(t,undefined,async (_tool,_command,_args,_key,input)=>({
+    ok:true,checkoutPath:'/checkout',settings,unverifiedUploadCount:1,unverifiedUploadRevision:pending,
+    index:{indexGeneration:generation},summaryComplete:!input.summaryOnly,
+    summary:{sourceCount:2,changedCount:input.summaryOnly?null:1,uploadableCount:input.summaryOnly?null:1},
+  }));
+  const vscode={workspace:{textDocuments:[]},commands:{registerCommand:()=>({dispose(){}})},window:{}};
+  const api=activateApi({vscode,context:{subscriptions:[]},getTool:async()=>({toolPath:'/fake',toolHome:'/data'}),processClient:{request:()=>assert.fail()}});
+  t.after(()=>api.dispose());
+  const count=async()=>(await api.readProjectSummary('projects.A')).summary.uploadableCount;
+  await api.run('projects.A','status');
+  assert.equal(await count(),1);
+  pending='second';
+  assert.equal(await count(),null);
+  await api.run('projects.A','status');
+  assert.equal(await count(),1);
+  generation='index-2';
+  assert.equal(await count(),null);
 });
 test('manifest exposes API source navigation, PAGE management and SCM actions',()=>{
   const manifest=require('../package.json'),views=manifest.contributes.views.guthon.map(x=>x.id);
@@ -665,9 +941,9 @@ test('one failed status scan logs safe context for all callers and successful re
   const results = await Promise.allSettled([api.run('projects.A', 'status'), api.run('projects.A', 'status')]);
   for (const result of results) assert.equal(result.reason.code, 'API_SOURCE_STALE');
   assert.equal(lines.length, 2);
-  assert.match(lines[0], /status · projects\.A · 本地源码状态扫描失败 · API_SOURCE_STALE.*packaged.*耗时/);
-  assert.match(lines[1], /"a\.gss" · 字段 st_ctime_ns/);
-  assert.doesNotMatch(lines.join('\n'), /private/);
+  assert.match(lines[0], /status · 本地源码状态扫描失败 · API_SOURCE_STALE.*packaged.*耗时/);
+  assert.match(lines[1], /字段 st_ctime_ns/);
+  assert.doesNotMatch(lines.join('\n'), /private|projects\.A|a\.gss/);
   failed = false;
   await api.run('projects.A', 'status');
   assert.equal(lines.length, 2);

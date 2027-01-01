@@ -142,6 +142,9 @@ TOOLS += [
           {"workspaceKey": STRING, "tableName": STRING, "billTypeCode": STRING, "dataSourceId": STRING,
            "operation": STRING, "limit": INTEGER, "factLimit": INTEGER, "callerDepth": INTEGER,
            "continuation": INTEGER, "includeDetails": BOOLEAN}, ["workspaceKey"]),
+    _tool("read_procedure", "Read one SVN procedure by exact datasource, package alias or source ID, and function. Includes BASE, status and indexed calls. No lease.",
+          {"workspaceKey": STRING, "dataSourceId": STRING, "procedure": STRING, "funId": STRING, "maxChars": INTEGER},
+          ["workspaceKey", "dataSourceId", "procedure", "funId"]),
     _tool("read_source_document", "Read a current exact SVN object or JSON subtree without creating an edit lease. For procedure source, set sourceType to procedure and pass sourceNamespace, sourceId, funId and the exact workingCopyId when ambiguous. Use offset and nextOffset for bounded windows.",
           {**LOCATOR, "maxChars": INTEGER}, ["workspaceKey", "sourceType", "sourceNamespace", "sourceId"]),
     _tool("read_objects_batch", "Read up to 20 exact source objects within one total character budget; inspect per-object errors and nextOffset.",
@@ -590,9 +593,14 @@ class PageMcpServer:
                                          limit=_optional_int(arguments, "limit", 1), fact_limit=_optional_int(arguments, "factLimit", 4),
                                          caller_depth=_optional_int(arguments, "callerDepth", 2), continuation=_optional_int(arguments, "continuation", 0),
                                          include_details=arguments.get("includeDetails", False))
-        if name in {"read_source_document", "read_objects_batch", "get_index_health", "list_sources"}:
+        if name in {"read_procedure", "read_source_document", "read_objects_batch", "get_index_health", "list_sources"}:
             from . import source_queries
 
+            if name == "read_procedure":
+                return source_queries.read_exact_procedure(
+                    workspace, data_source_id=_require_string(arguments, "dataSourceId"),
+                    procedure=_require_string(arguments, "procedure"), fun_id=_require_string(arguments, "funId"),
+                    max_chars=_optional_int(arguments, "maxChars", 12_000))
             if name == "read_source_document":
                 return source_queries.read_source_document(workspace, source_type=_require_string(arguments, "sourceType"),
                     source_namespace=_require_string(arguments, "sourceNamespace"), source_id=_require_string(arguments, "sourceId"),
@@ -898,7 +906,12 @@ class PageMcpServer:
             return _response(request_id, error={"code": -32602, "message": "Tool arguments must be an object"})
         try:
             schema = next(tool["inputSchema"] for tool in self.tools if tool["name"] == name)
-            _validate_schema(arguments, schema)
+            from common.mcp_write_gate import GateDenied, check_write
+            try:
+                arguments = check_write(self.home, "svn", name, arguments, params.get("_meta"),
+                                        validate=lambda values: _validate_schema(values, schema))
+            except GateDenied as error:
+                raise page_nodes.PageIndexError(error.code, str(error), next_action=str(error)) from error
             body = self._call(name, arguments)
             # Re-run only pure queries with a narrower advertised bound. Write
             # requests must never be replayed merely to fit an output envelope.

@@ -23,33 +23,47 @@ def _pending_scope_path(workspace):
     return api_paths(workspace)[0] / "pending-scope.json"
 
 
-def pending_scope(workspace, current):
+def pending_selection(workspace, current):
     try:
         value = json.loads(_pending_scope_path(workspace).read_text(encoding="utf-8"))
+        if not isinstance(value["serverUrl"], str) or not value["serverUrl"]:
+            raise ValueError("missing server URL")
+        if value["serverUrl"] != current["serverUrl"]:
+            return None
+        selected = validate_scope_selection(value["settings"], current)
+        if not selected["allSystems"] and not selected["systemIds"]:
+            raise ValueError("missing systems")
+        if "recoveryOperationId" in value:
+            identifier = value["recoveryOperationId"]
+            if (not isinstance(identifier, str) or len(identifier) != 32
+                    or any(ch not in "0123456789abcdef" for ch in identifier)):
+                raise ValueError("invalid interrupted scope operation")
+        if "associations" in value:
+            mapping = value["associations"]
+            if (not isinstance(mapping, dict)
+                    or any(not key or not isinstance(item, str) for key, item in mapping.items())
+                    or mapping and not selected["allSystems"] and set(mapping) != set(selected["systemIds"])):
+                raise ValueError("invalid associations")
     except FileNotFoundError:
         return None
-    return value["settings"] if value["serverUrl"] == current["serverUrl"] else None
+    except (ApiError, KeyError, TypeError, ValueError) as error:
+        raise ApiError("API_SCOPE_INVALID", "待应用的范围记录不完整，请检查原记录后重新选择") from error
+    return value
+
+
+def pending_scope(workspace, current):
+    pending = pending_selection(workspace, current)
+    return pending["settings"] if pending else None
+
+
+def store_pending_scope(workspace, record):
+    atomic_text(_pending_scope_path(workspace), json.dumps(record, ensure_ascii=False) + "\n")
 
 
 def validate_scope_selection(selected, current):
     if not isinstance(selected, dict) or not SCOPE_FIELDS <= selected.keys() or selected.keys() - SCOPE_FIELDS - {"includeProjectFiles"}:
         raise ApiError("API_INPUT_INVALID", "范围同步只接受子系统和数据源设置")
     return validate({"includeProjectFiles": current["includeProjectFiles"], **selected})
-
-
-def save_scope(workspace, selected):
-    with configuration_lock(workspace):
-        current = settings(workspace)
-        selected = validate_scope_selection(selected, current)
-        if not selected["allSystems"] and not selected["systemIds"]:
-            raise ApiError("API_INPUT_INVALID", "请至少选择一个子系统")
-        if not current["serverUrl"]:
-            raise ApiError("API_CONFIG_REQUIRED", "请先配置 API 项目地址")
-        atomic_text(_pending_scope_path(workspace), json.dumps({
-            "serverUrl": current["serverUrl"],
-            "settings": selected,
-        }, ensure_ascii=False) + "\n")
-        return {"pendingScope": selected}
 
 
 def clear_pending_scope(workspace):

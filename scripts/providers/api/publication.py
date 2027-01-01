@@ -14,7 +14,7 @@ from .client import ApiError
 from .progress import emit
 
 
-def _hash_file(path):
+def file_hash(path):
     try:
         mode = path.lstat().st_mode
     except FileNotFoundError:
@@ -42,10 +42,10 @@ def recover(store, conn):
     target = store._path(path)
     if committed:
         conflict = store._conflict_path(path)
-        if conflict_hash is not None and _hash_file(conflict) == conflict_hash:
+        if conflict_hash is not None and file_hash(conflict) == conflict_hash:
             conflict.unlink()
     else:
-        current = _hash_file(target)
+        current = file_hash(target)
         if current not in (before_hash, after_hash):
             raise ApiError("API_PUBLICATION_LOCAL_CHANGED", "上次同步中断后本地源码已修改，保留当前源码和恢复材料，请核对")
         if current != before_hash:
@@ -59,7 +59,7 @@ def recover(store, conn):
                 prefix = "deleted" if after_hash is None else "before"
                 name = f"{prefix}-{_text_hash(path)}.txt"
                 backup = store.directory / "operations" / operation_id / name
-                if _hash_file(backup) != before_hash:
+                if file_hash(backup) != before_hash:
                     raise ApiError("API_PUBLICATION_BACKUP_INVALID", "上次同步的源码备份缺失或摘要不一致")
                 original = backup.read_bytes()
                 if hashlib.sha256(original).hexdigest() != before_hash:
@@ -75,14 +75,16 @@ def recover(store, conn):
 
 
 @contextmanager
-def change(store, conn, operation_id, path, before, after, *, clear_conflict=False):
+def change(store, conn, operation_id, path, before, after, *, clear_conflict=False, expected_conflict_hash=None):
     """Record before/after identity before touching checkout, then commit together."""
     target = store._path(path)
     before_hash, after_hash = _text_hash(before), _text_hash(after)
-    if _hash_file(target) != before_hash:
+    if file_hash(target) != before_hash:
         raise ApiError("API_SOURCE_STALE", "发布前本地源码已变化")
     before_mode = stat.S_IMODE(target.stat().st_mode) if before_hash is not None else None
-    conflict_hash = _hash_file(store._conflict_path(path)) if clear_conflict else None
+    conflict_hash = file_hash(store._conflict_path(path)) if clear_conflict else None
+    if expected_conflict_hash is not None and expected_conflict_hash != conflict_hash:
+        raise ApiError("API_SOURCE_STALE", "合并冲突记录已变化，请重新比较")
     with conn:
         conn.execute(
             "INSERT INTO source_publication "

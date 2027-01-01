@@ -497,8 +497,44 @@ function jobHistoryEntry(job) {
   };
 }
 
+// History is a bounded view. The single on-disk receipt must still answer a
+// lost acknowledgement, including after restart or a rollback to an older Bridge.
+let nextHiddenExpiry = Infinity;
+function hideJob(job) {
+  writeJob({ ...job, historyHidden: true, summary: undefined });
+  nextHiddenExpiry = Math.min(nextHiddenExpiry, job.createdAt + JOB_RETENTION_MS);
+  historyIndex.delete(job.id);
+  jobLoadErrors.delete(job.id);
+}
+
+function expireHiddenReceipts(now) {
+  if (now <= nextHiddenExpiry) return;
+  let next = Infinity;
+  for (const name of fs.readdirSync(JOB_DIR)) {
+    if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+    const id = name.slice(0, -5);
+    if (activeJobs.has(id) || historyIndex.has(id)) continue;
+    const job = lookupJob(id);
+    if (!job?.historyHidden) continue;
+    const expiry = job.createdAt + JOB_RETENTION_MS;
+    if (now > expiry) fs.rmSync(path.join(JOB_DIR, name), { force: true });
+    else next = Math.min(next, expiry);
+  }
+  // Sweep only on activity, at most hourly, without another index or timer.
+  nextHiddenExpiry = Math.max(now + 60 * 60 * 1000, next);
+}
+
 function pruneJobHistory() {
-  const now = Date.now();
+  try {
+    trimJobHistory(Date.now());
+  } catch (error) {
+    // A cleanup failure must not lose a completed result or abort dispatch.
+    console.error("清理 Bridge 任务历史失败，保留原回执", error.code || error.message);
+  }
+}
+
+function trimJobHistory(now) {
+  expireHiddenReceipts(now);
   const expiresBefore = now - JOB_RETENTION_MS;
   const evictable = [];
   for (const [id, entry] of historyIndex) {
@@ -516,8 +552,8 @@ function pruneJobHistory() {
   for (let index = 0; index < excess; index++) {
     const victim = evictable[index];
     if (activeJobs.has(victim.jobId) || !TERMINAL_EVICTABLE_STATES.has(victim.state)) continue;
-    fs.rmSync(path.join(JOB_DIR, `${victim.jobId}.json`), { force: true });
-    historyIndex.delete(victim.jobId);
+    const job = lookupJob(victim.jobId);
+    if (job && TERMINAL_EVICTABLE_STATES.has(job.state)) hideJob(job);
   }
 }
 
@@ -637,27 +673,24 @@ function cleanupJobHistory(body = {}) {
     if (activeJobs.has(id)) continue;
     if (!CLEANABLE_JOB_STATES.has(entry.state) || !targetStates.has(entry.state)) continue;
     if (workspaceKey && entry.workspaceKey !== workspaceKey) continue;
-    fs.rmSync(path.join(JOB_DIR, `${id}.json`), { force: true });
-    historyIndex.delete(id);
+    const job = lookupJob(id);
+    if (!job || job.state !== entry.state || job.workspaceKey !== entry.workspaceKey) continue;
+    hideJob(job);
     removed += 1;
   }
 
   if (targetStates.has("INVALID") && !workspaceKey) {
-    for (const id of [...jobLoadErrors.keys()]) {
-      if (activeJobs.has(id) || historyIndex.has(id)) continue;
-      fs.rmSync(path.join(JOB_DIR, `${id}.json`), { force: true });
-      jobLoadErrors.delete(id);
-      removed += 1;
-    }
+    // Recheck disk: a transient read failure must never erase a valid result.
+    // Retain only the request identity for a corrupt receipt, not its contents.
     for (const name of fs.readdirSync(JOB_DIR)) {
       if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
       const id = name.slice(0, -5);
       if (activeJobs.has(id) || historyIndex.has(id)) continue;
       try {
         readJob(id);
-      } catch {
-        fs.rmSync(path.join(JOB_DIR, name), { force: true });
-        jobLoadErrors.delete(id);
+      } catch (error) {
+        if (!(error instanceof SyntaxError) && error.code !== "INVALID_JOB_RECORD") throw error;
+        hideJob({ id, state: "INVALID", createdAt: Date.now() });
         removed += 1;
       }
     }
@@ -676,44 +709,38 @@ function writeJob(job) {
   fs.renameSync(temporary, target);
 }
 function readJob(id) {
-    const target = path.join(JOB_DIR, id + ".json");
-    const stat = fs.lstatSync(target);
-    if (!stat.isFile() || stat.size > 2 * MAX_BODY_BYTES) throw new Error("invalid job file");
-    const job = JSON.parse(fs.readFileSync(target, "utf8"));
-    if (job.id !== id || requestJobIdentity(job) !== id || !Number.isSafeInteger(job.createdAt)
-        || !Number.isSafeInteger(job.updatedAt) || !/^[a-f0-9]{64}$/.test(job.fingerprint || "")
-        || !Object.hasOwn(JOB_OPERATIONS, job.operation)
-        || !["QUEUED", "RUNNING", "COMPLETED", "FAILED", "UNKNOWN"].includes(job.state)) {
-        throw new Error("invalid job identity/state");
+  const target = path.join(JOB_DIR, id + ".json");
+  const stat = fs.lstatSync(target);
+  if (!stat.isFile() || stat.size > 2 * MAX_BODY_BYTES) {
+    throw Object.assign(new Error("invalid job file"), { code: "INVALID_JOB_RECORD" });
+  }
+  const job = JSON.parse(fs.readFileSync(target, "utf8"));
+  if (job?.id === id && Number.isSafeInteger(job.createdAt)) {
+    if (job.historyHidden === true && job.state === "INVALID") return job;
+    if (Number.isSafeInteger(job.updatedAt) && /^[a-f0-9]{64}$/.test(job.fingerprint || "")
+        && Object.hasOwn(JOB_OPERATIONS, job.operation)
+        && ["QUEUED", "RUNNING", "COMPLETED", "FAILED", "UNKNOWN"].includes(job.state)) {
+      try {
+        if (requestJobIdentity(job) === id) return job;
+      } catch { /* A malformed identity is handled like any other invalid receipt. */ }
     }
-    return job;
+  }
+  throw Object.assign(new Error("invalid job identity/state"), { code: "INVALID_JOB_RECORD" });
 }
 
-// Keep the seven-day deduplication window without retaining all result bodies in memory.
 function lookupJob(id) {
-    if (activeJobs.has(id)) return activeJobs.get(id);
-    if (!historyIndex.has(id)) return;
-    try {
-        return readJob(id);
-    } catch {
-        historyIndex.delete(id);
-        recordJobLoadError(id, "INVALID_JOB_RECORD");
-    }
-}
-
-function isCorruptedJob(id) {
-    if (jobLoadErrors.has(id)) return true;
-    if (activeJobs.has(id) || historyIndex.has(id)) return false;
-    const target = path.join(JOB_DIR, `${id}.json`);
-    if (!fs.existsSync(target)) return false;
-    try {
-        const job = readJob(id);
-        historyIndex.set(id, jobHistoryEntry(job));
-        return false;
-    } catch {
-        recordJobLoadError(id, "INVALID_JOB_RECORD");
-        return true;
-    }
+  if (activeJobs.has(id)) return activeJobs.get(id);
+  try {
+    // Not being listed never means a request is safe to dispatch again.
+    const job = readJob(id);
+    if (jobLoadErrors.delete(id) && !job.historyHidden) historyIndex.set(id, jobHistoryEntry(job));
+    return job;
+  } catch (error) {
+    if (error.code === "ENOENT" && !historyIndex.has(id) && !jobLoadErrors.has(id)) return;
+    historyIndex.delete(id);
+    recordJobLoadError(id);
+    return { state: "INVALID" };
+  }
 }
 
 // Old queued/running jobs are unknown; they are never enqueued on startup.
@@ -737,11 +764,12 @@ for (const name of fs.readdirSync(JOB_DIR)) {
     historyIndex.set(job.id, jobHistoryEntry(job));
     continue;
   }
-  if (TERMINAL_EVICTABLE_STATES.has(job.state) && Date.now() - job.createdAt > JOB_RETENTION_MS) {
+  if ((job.historyHidden || TERMINAL_EVICTABLE_STATES.has(job.state)) && Date.now() - job.createdAt > JOB_RETENTION_MS) {
     fs.unlinkSync(target);
     continue;
   }
-  historyIndex.set(job.id, jobHistoryEntry(job));
+  if (job.historyHidden) nextHiddenExpiry = Math.min(nextHiddenExpiry, job.createdAt + JOB_RETENTION_MS);
+  else historyIndex.set(job.id, jobHistoryEntry(job));
 }
 pruneJobHistory();
 function jobId(requestId, workspaceKey, pageOrigin) {
@@ -769,7 +797,7 @@ function submitJob(body) {
   const payload = { ...(body.payload || {}), workspaceKey: body.workspaceKey, pageOrigin: body.pageOrigin };
   const fingerprint = crypto.createHash("sha256").update(JSON.stringify([body.operation, payload])).digest("hex");
   const existing = lookupJob(id);
-  if (isCorruptedJob(id)) throw new Error("任务记录损坏，禁止重用请求标识或自动重放；请核查输出");
+  if (existing?.state === "INVALID") throw new Error("任务记录损坏，禁止重用请求标识或自动重放；请核查输出");
   if (existing) {
     if (existing.fingerprint !== fingerprint) throw new Error("同一请求标识不能用于不同操作或参数");
     return publicJob(existing);
@@ -977,7 +1005,7 @@ const server = http.createServer(async (req, res) => {
         if (req.url === '/databaseProcedurePublish') assertDatabaseUploadEnabled((await assertDatabaseWorkspace(workspaceKey)).workspace);
         const record = req.url === '/databaseProcedurePublish'
           ? await databasePublication.submit(payload)
-          : await databasePublication.verify(workspaceKey, contextId, operationId, payload.closeUnchanged === true);
+          : await databasePublication.verify(workspaceKey, contextId, operationId, payload.closeUnchanged === true, payload.archiveProof);
         return publicationStatus(record);
       }, workspaceKey);
       return sendJson(res, 200, {ok:true, ...result});
@@ -1037,7 +1065,7 @@ const server = http.createServer(async (req, res) => {
       const id = requestJobIdentity(body);
       if (req.url === "/submitJob") return sendJson(res, 202, submitJob(body));
       const job = lookupJob(id);
-      if (!job && isCorruptedJob(id)) return sendJson(res,200,{ok:true,jobId:id,requestId:body.requestId,workspaceKey:body.workspaceKey,state:'UNKNOWN',message:'任务记录损坏，执行结果未知；请核查输出，禁止自动重放'});
+      if (job?.state === "INVALID") return sendJson(res,200,{ok:true,jobId:id,requestId:body.requestId,workspaceKey:body.workspaceKey,state:'UNKNOWN',message:'任务记录损坏，执行结果未知；请核查输出，禁止自动重放'});
       if (!job) return sendJson(res, 404, { ok: false, jobNotFound: true, message: "未找到任务记录，请保持请求标识并核查提交状态" });
       return sendJson(res, 200, publicJob(job));
     } catch (error) { return sendJson(res, 400, { ok: false, message: error.message }); }

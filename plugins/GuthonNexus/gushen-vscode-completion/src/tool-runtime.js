@@ -1,4 +1,5 @@
 const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 const { workspaceRoot } = require('./workspace-root');
 
@@ -161,7 +162,14 @@ function writeRuntimeDescriptor(tool, metadata = {}) {
     // 描述符不存在或不可读时按需重建。
   }
   fs.mkdirSync(runtimeDir, { recursive: true });
-  fs.writeFileSync(descriptorPath, content, 'utf8');
+  // Readers in other windows and Guard must never observe a partial JSON file.
+  const temporary = path.join(runtimeDir, 'tool-runtime.' + randomUUID() + '.tmp');
+  try {
+    fs.writeFileSync(temporary, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    fs.renameSync(temporary, descriptorPath);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
   return descriptorPath;
 }
 

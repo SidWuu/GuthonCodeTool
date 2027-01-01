@@ -1,49 +1,33 @@
-# 快速查询
+# 复用 GuthonCodeTool 项目连接
 
-## 1. 固定工作区和目标
+## 固定项目与目标
 
-读取 Nexus 生成的 `<toolHome>/var/nexus/tool-runtime.json`。沿用本会话已核验的工作区；需要解析时，通过 `workspaceResolveCommand` 使用用户明确给出的精确 key、登记名或项目路径。共享开发根无法确定项目时，使用解析结果的候选继续选择。描述文件缺失时先核对 Nexus 的数据目录。
+使用本轮已核验的精确 `workspaceKey`。从已明确的工具数据目录读取 `<toolHome>/var/nexus/tool-runtime.json`，沿用其中的 `command` 数组和 `home`。保持原参数边界，禁止拼接为 shell 文本。没有 Nexus 时也可用用户明确提供的工具命令和数据目录。不要从工具源码路径猜数据目录，或遍历多个工作区寻找配置。独立 DBX 排查见[直接使用 DBX](dbx.md)。
 
-用 `databaseTargetResolveCommand` 附带 `--workspace <workspaceKey>`。项目已由目录确认的场合也可传 `--path <项目根>`。显式指定环境时附带 `--environment dev` 或 `--environment test`，否则交由工作区默认值或唯一目标选择。后续探测、查结构和查询沿用同一 workspace，并传入解析得到的 `--target-id` 及环境。简短告知用户选中的环境和适配器。
-
-- `BINDING_MISSING` 表示缺少匹配目标。已有可用、已获准的临时 DBX 连接时，可按下节核验后排查。需要固定默认路由时，使用 Nexus 的工作区「配置资料 → 配置数据库排查」。
-- `BINDING_AMBIGUOUS` 表示目标有多个。按明确的用户选择继续。需要对比两个环境时分别取数，保留各自的时间和查询口径。
-- `CONNECTOR_UNAVAILABLE` 表示已选目标没有可用连接器。身份依据不足时标记 `ENVIRONMENT_UNVERIFIED`。返回 `ENVIRONMENT_MISMATCH` 时停止该目标的业务查询。
-
-## 2. 调用适配器
-
-### 内置连接器
-
-用户已指定适配器时按其选择；一般优先使用已绑定的内置连接。有 `connectionRef` 时，使用 descriptor 的 `databaseProbeCommand`、`databaseDescribeCommand`、`databaseQueryCommand`。查结构追加 `--table <表名>`。查询使用 JSON 标准输入，形如 `{"sql":"…","maxRows":100}`，业务值和 SQL 留在输入正文。
-
-必要的范围与结构已明确时，可使用统一 CLI 的 `database-diagnose`，在同一个只读连接内依次探测身份、按需查结构和查询。下面的 `<command…>` 表示 descriptor 的 `command` 数组，按原参数边界调用。`--stdin` 指定 JSON 查询输入。
+下例的 `<command…>` 是登记的命令数组。已知项目根时可用 `workspaceResolveCommand` 追加 `-- --path <项目根>`，已知登记名时追加 `-- --name <准确名称>`。共享开发根不代表具体项目。
 
 ```text
-<command…> database-diagnose --home <home> --workspace <workspaceKey> --target-id <targetId> --environment <dev|test> --stdin
+<command…> database-target-list --home <home> --workspace <workspaceKey>
+<command…> database-target-resolve --home <home> --workspace <workspaceKey> -- --environment test --target-id <targetId>
 ```
 
-### DBX
+已知目标时直接用 `database-target-resolve`，不需要每次都列清单。解析回执的 `target.connectionId` 代表 DBX 绑定，`target.connectionRef` 代表内置账号引用。两者可在同一目标上共存。只传用户已指定的筛选条件，无明确选择时用工作区默认或唯一非生产目标。指定生产库必须有明确授权并显式传 `--environment prod`。解析后固定工作区、目标 ID、环境、引擎、端点、库与 schema。多候选只呈现必要的区别。环境不符或身份缺失时停止。
 
-使用当前会话实际可用的 DBX。连接清单用于核对精确 `connection_id`、引擎及配置端点。用户指定的连接与目标绑定的连接不一致时，先解决目标歧义，保留原配置。对已映射的 `connectionId`，可以生成身份优先的交接。如下调用追加 `--table <表名>` 可生成查结构参数，追加 `--stdin` 并提供上述 JSON 可生成业务查询参数。
+## 执行一次排查
+
+- **已绑定 DBX**。若当前会话有只读 DBX MCP，按[直接使用 DBX](dbx.md)核对绑定并执行。可用 `database-dbx-handoff` 取得查询参数。交接返回 `executed=false`，必须实际完成身份调用、核验和业务查询。旧版交接给出可写工具名时只取已验证的 SELECT 参数，使用只读工具。
+- **无 DBX 或明确选内置连接**。有 `connectionRef` 就用 `database-diagnose`，一次只读连接依次验证身份、按需查结构和运行查询。无需安装 DBX 或源码 MCP。只核身份可用 `database-probe`。SQL 和业务值通过标准输入传递，避免出现在命令行。
+- **仅绑定 DBX、会话未提供 DBX**。用户明确使用本机 DBX 且当前后端支持 `database-dbx-readonly` 时，可使用其 `--query`。没有本机 DBX 时按下节添加内置连接。不要把源码连接或平台凭据当成数据库排查账号。
 
 ```text
-<command…> database-dbx-handoff --home <home> --workspace <workspaceKey> --target-id <targetId> --environment <dev|test>
+<command…> database-diagnose --home <home> --workspace <workspaceKey> -- --target-id <targetId> --environment <environment> --stdin
+<command…> database-dbx-readonly --home <home> --workspace <workspaceKey> -- --target-id <targetId> --environment <environment> --query
 ```
 
-执行交接里的身份调用并核对 `expectedIdentity`，身份匹配后再执行查结构或业务查询。身份查询、`dbx_describe_table` 与 `dbx_execute_query` 都传精确 `connection_id` 和同一个已核验的 `database`，连接默认库为空或指向另一库时仍显式传入目标库，以身份查询回执确认实际落点。查结构传入适用的 `schema`。Oracle 校验实际服务名和业务 schema 的对象可见性，业务 SQL 显式限定业务 schema。通过隧道访问时，配置端点和服务器自报身份按各自证据核对。
+解析回执含 `revision` 时，内置查询追加 `--expected-revision <revision>`，本机 DBX 查询在标准输入中增加 `expectedRevision`。遇到配置变化须先重新解析。不要将账号、密码、密钥或凭据文件写入 SQL、命令参数、任务计划或聊天内容。
 
-缺少映射时，仅在现有证据能唯一确定获准的项目、环境、连接及 database/schema，且项目 provider 允许的情况下，使用临时 DBX 目标执行同样的身份核验。用当前工具参数指定目标，按引擎读取实际库与 schema 身份。DBX 清单和连接名称只作定位线索。临时查询无需改写默认映射。
+标准输入示例为 `{"sql":"SELECT COUNT(*) AS total FROM DEMO_ORDER WHERE TENANT_ID = 7 AND ORDER_ID = 1001","maxRows":10}`。内置命令可追加 `--table <表名>`。只查结构时去掉 `--stdin`，不传 SQL。内置查询读取 `result.identityCheck` 与 `result.result`，DBX 直连核对 `identityVerified`、`executed` 和 `result`。错误、身份不符或截断均不能作为零行或通过证据。
 
-## 3. 解释结果
+## 首次连接
 
-优先用业务键或租户／机构条件限制范围，通过计数、聚合或少量明细回答问题。普通查询无需创建测试工件或打开有状态会话。
-
-| 回执 | 处理 |
-|---|---|
-| 查询成功且完整，返回零行 | 记录当前条件未命中和实际范围 |
-| 工具返回错误 | 记录错误及受影响的查询 |
-| 行截断 | 优先使用聚合或缩到精确业务键，按实际回执解释行数限制 |
-| 单元格截断 | 只对所需行列补查，回执能证明完整后再引用 |
-| 完整性未知 | 记录尚缺的证据，避免据此判断全量或完成集合断言 |
-
-向用户说明实际环境、适配器及查询范围。跨环境比较时采用相同业务口径，分别报告证据或尚未取得数据的一侧。
+未登记且无可用 DBX 时，提示用户在 Nexus 的「当前项目 → … → 项目设置 → 数据库查询与验证」选择环境，输入连接地址、只读用户名和密码。地址示例为 `mysql://192.0.2.10:3306/basicdata` 或 `oracle://db.invalid:1521/pdb?schema=APP`。密码只在本地掩码框输入。保存后重新解析目标，无需再填目标标识。已有可用 DBX 时也可从「使用 DBX MCP 查询」直接查或核验后登记。给同一目标补另一种连接时，核对名称、端点、库名和 schema。内置目标可在 DBX 入口选“关联已保存的…”。已有唯一匹配的 DBX 只读目标时，内置向导会在用户名和密码步骤提示保留该绑定。技能只使用已获准的连接，不自行保存或修改默认目标。

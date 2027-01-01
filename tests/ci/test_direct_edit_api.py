@@ -125,7 +125,7 @@ class ApiDirectEditTest(WorkspaceCase):
             direct_edit.inspect_file(self.workspace, path, refresh=False)
         self.assertEqual("API_MERGE_CONFLICT", error.exception.code)
         conflict.unlink()
-        with sqlite3.connect(self.store.path) as conn:
+        with closing(sqlite3.connect(self.store.path)) as conn, conn:
             meta = json.loads(conn.execute("SELECT metadata FROM source WHERE path=?", (self.script,)).fetchone()[0])
             meta["remoteDeleted"] = True
             conn.execute("UPDATE source SET metadata=? WHERE path=?", (json.dumps(meta), self.script))

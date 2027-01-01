@@ -3,15 +3,22 @@ import hashlib
 import http.client
 from importlib.resources import files
 import json
+import re
 from urllib.parse import urlsplit
 from .client import ApiError
 from .editor_state import _live as _pid_alive
+from .local_mutation import invocation_attempt
 from common.runtime_paths import tool_home, workspace_root
 from common.write_receipts import recovery_action
 
 
 SOURCE_UPLOAD_ACTIONS = ("upload-reviewed", "verify-upload")
 NEXUS_ACTIONS = ("session", "platform-request", *SOURCE_UPLOAD_ACTIONS)
+_PLATFORM_WRITES = {
+    "platform-request": "platform_request",
+    "sync-database": "sync_database_structure",
+    "create-function": "create_procedure_function",
+}
 _UPLOAD_TIMEOUTS = {
     action: metadata["timeoutMs"] / 1000
     for action, metadata in json.loads(files("common").joinpath("command_metadata.json").read_text(encoding="utf-8"))["apiActions"].items()
@@ -59,8 +66,8 @@ def _stale_owner_error(workspace_key, owner_pid, action, payload):
             recovery_action(
                 "inspect-operation",
                 "核对本地上传操作记录（未发送平台请求）",
-                "api_get_api_operation",
-                {"workspaceKey": workspace_key, "operationId": payload["operationId"]},
+                "source_status",
+                {"workspaceKey": workspace_key, "action": "get_api_operation", "args": {"operationId": payload["operationId"]}},
                 safe_to_retry=True,
             )
         )
@@ -128,7 +135,26 @@ def execute(home, workspace_key, action, payload):
                 owner_pid = descriptor.get('pid')
                 pid_hint = f'（PID {owner_pid}）' if isinstance(owner_pid, int) else ''
                 message = f'{message}；当前会话由其他或旧版 Nexus 窗口{pid_hint}登记，可能不支持 {action}，请升级该 IDE 的 Nexus 扩展或在新版 Nexus 窗口刷新项目状态'
-            raise ApiError(code, message)
+            error = ApiError(code, message)
+            if action in _PLATFORM_WRITES:
+                evidence = result["error"]
+                operation_id = evidence.get("operationId")
+                if not isinstance(operation_id, str) or not re.fullmatch(r"[0-9a-f]{32}", operation_id):
+                    operation_id = None
+                # Older hosts only forwarded code and message. A received error
+                # can still mean the platform did not return a usable response.
+                if evidence.get("dispatched") is not False and (
+                    operation_id or evidence.get("outcomeKnown") is False or code in {
+                        "API_CONNECTION_FAILED", "API_RESPONSE_INVALID", "API_HTTP_ERROR",
+                        "TOOLHOST_EXIT", "TOOLHOST_REQUEST_TIMEOUT",
+                    }
+                ):
+                    error.mutation = invocation_attempt(_PLATFORM_WRITES[action], {**payload, "workspaceKey": workspace_key})
+                    error.mutation["state"] = "WRITE_STARTED"
+                    if operation_id:
+                        error.mutation["operationId"] = operation_id
+                    error.details = {"outcomeKnown": False}
+            raise error
         if response.status != 200 or 'result' not in result:
             raise ApiError('API_MCP_SESSION_INVALID', 'MCP 在线操作未返回有效回执，请核对原操作')
         output = result['result']

@@ -307,9 +307,28 @@ test('root window requires an explicit selection, independent windows do not sha
   assert.equal((await first.select()).workspaceKey,'ws_a');
   assert.equal((await first.current()).workspaceKey,'ws_a');
   await first.select('ws_a',{switchWindow:true});
-  assert.equal(await second.current(),undefined);assert.equal(picks,1);assert.equal(changes,2);
+  assert.equal(await second.current(),undefined);assert.equal(picks,1);assert.equal(changes,1);
   const legacy=new WindowWorkspaceSelection({...options,getFolders:()=>['/home/var/A/checkout']});
   assert.equal((await legacy.current()).workspaceKey,'ws_a');
+});
+
+test('reselecting the current binding cancels a late picker without invalidating the project',async()=>{
+  let finish,changes=0;
+  const a={workspaceKey:'a',root:'/demo/a',sourceMode:'api',workspaceBinding:{digest:'v1'}};
+  const selection=new WindowWorkspaceSelection({getScope:()=>'/demo',getFolders:()=>[],
+    getWorkspaces:async()=>[structuredClone(a),{workspaceKey:'b'}],onChange:()=>changes++,
+    window:{showQuickPick:items=>new Promise(resolve=>{finish=()=>resolve(items[1]);})}});
+  await selection.select('a',{switchWindow:true});
+  const revision=selection.revision;
+  const pending=selection.select('',{switchWindow:true});await new Promise(resolve=>setImmediate(resolve));
+  await selection.select('a',{switchWindow:true});
+  finish();assert.equal(await pending,undefined);
+  assert.equal(selection.key,'a');assert.equal(selection.revision,revision);assert.equal(changes,1);
+  const old=structuredClone(a);
+  a.workspaceBinding.digest='v2';
+  await assert.rejects(selection.select('a',{switchWindow:true,created:old}),/来源或目录已变化/);
+  await selection.select('a',{switchWindow:true});
+  assert.equal(selection.revision,revision+1);assert.equal(changes,2);
 });
 
 test('late workspace picker cannot override a later switch',async()=>{

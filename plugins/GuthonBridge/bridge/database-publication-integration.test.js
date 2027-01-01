@@ -7,7 +7,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 const {once} = require('node:events');
 const {webcrypto,createHash} = require('node:crypto');
-const {spawn, spawnSync} = require('node:child_process');
+const {spawn, execFile} = require('node:child_process');
+const runFile = require('node:util').promisify(execFile);
 const {consume} = require('../extension/event-client');
 
 const root = path.resolve(__dirname, '../../..');
@@ -29,15 +30,21 @@ async function freePort() {
   return port;
 }
 
-function fixtureCommand(home, action) {
-  const result = spawnSync(python, ['-B', fixture, action, home], {encoding:'utf8', timeout:10000});
-  assert.equal(result.status, 0, result.error?.message || result.stderr);
-  return JSON.parse(result.stdout.trim().split('\n').at(-1));
+async function fixtureCommand(home, action) {
+  const {stdout} = await runFile(python, ['-B', fixture, action, home], {encoding:'utf8', timeout:10000});
+  return JSON.parse(stdout.trim().split('\n').at(-1));
 }
 
-for (const sourceType of ['procedure', 'procedure-empty', 'procedure-preserve', 'procedure-materialize', 'form', 'form-with-alias', 'service', 'form-with-differences',
-  'form-merge', 'form-merge-later-edit', 'first-form', 'first-dialog']) {
-test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired browser and precise refresh`, {timeout:45000}, async t => {
+// Every case owns its tool home, Bridge process, port and browser context.
+test.describe('DATABASE publication', {concurrency: 3}, () => {
+  for (const sourceType of ['procedure', 'procedure-archive', 'procedure-empty', 'procedure-preserve', 'procedure-materialize',
+    'form', 'form-with-alias', 'service', 'form-with-differences', 'form-merge', 'form-merge-later-edit', 'first-form', 'first-dialog']) {
+    test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired browser and precise refresh`,
+      {timeout:45000}, t => publish(t, sourceType));
+  }
+});
+
+async function publish(t, sourceType) {
   const isPage = !sourceType.startsWith('procedure');
   const emptyProcedure = sourceType === 'procedure-empty';
   const inheritedProcedure = ['procedure-preserve', 'procedure-materialize'].includes(sourceType);
@@ -64,7 +71,7 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
     await client.stop();
     fs.rmSync(home, {recursive:true, force:true});
   });
-  const workspace = fixtureCommand(home, firstPageSave || inheritedProcedure ? `setup-${sourceType}`
+  const workspace = await fixtureCommand(home, firstPageSave || inheritedProcedure ? `setup-${sourceType}`
     : emptyProcedure ? 'setup-empty-procedure' : aliasedForm ? 'setup-aliased' : 'setup');
   const {workspaceKey:key} = workspace;
   const tool = {toolPath:python, toolEntry:entry, toolHome:home, mode:'packaged', env:{PYTHONDONTWRITEBYTECODE:'1'}};
@@ -436,7 +443,8 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
   assert.equal((await bridge(capabilities)).mode, 'closed');
   await assert.rejects(bridge('/databaseProcedurePublish', {workspaceKey:key}), /当前项目已关闭源码上传/);
   assert.deepEqual((await list()).operations, []);
-  assert.equal((await setUpload(true)).sourceUpload.origin, origin);
+  workspace.sourceUpload = (await setUpload(true)).sourceUpload;
+  assert.equal(workspace.sourceUpload.origin, origin);
   assert.equal((await bridge(capabilities)).mode, 'manual', 'packaged Bridge picks up the project setting without restart');
   await stopBridge();
   if (sourceType === 'form') {
@@ -914,6 +922,24 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
   await startBridge(true);
   assert.equal((await verify(operation.operationId)).state, 'PLATFORM_UNKNOWN',
     'matching content alone cannot prove which request wrote it');
+  if (sourceType === 'procedure-archive') {
+    choice = 'verify';
+    simulateConfirm = false;
+    await openChanges();
+    assert.match(messages.at(-1), /缺少可匹配的保存回执.*native-v2.*正文与上传候选一致.*保留原记录/);
+    assert.doesNotMatch(messages.at(-1), /继续检查上传结果/);
+    assert.equal((await list()).operations[0].state, 'PLATFORM_UNKNOWN');
+    simulateConfirm = true;
+    await openChanges();
+    assert.deepEqual(errors, []);
+    assert.match(messages.at(-1), /已归档未确认记录.*同步此节点源码/);
+    assert.equal((await verify(operation.operationId)).state, 'CLOSED_UNATTRIBUTED');
+    assert.deepEqual((await bridge('/databaseProcedureOperations', {workspaceKey:key, pendingOnly:true})).operations, []);
+    assert.equal((await list()).operations.length, 1);
+    assert.equal(writes, 1);
+    assert.equal(fs.readFileSync(workcopy, 'utf8'), frozen);
+    return;
+  }
   letReadProveOperation = true;
   choice = 'verify';
   await setUpload(false);
@@ -962,5 +988,4 @@ test(`DATABASE ${sourceType} publishes reviewed checkout through Nexus, paired b
   assert.equal(nextReview.databaseBaseVersion, 'db-v2');
   assert.equal(nextReview.baseContent, storedSource);
   assert.equal(nextReview.content, later);
-});
 }

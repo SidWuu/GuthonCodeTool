@@ -507,6 +507,8 @@ async function prepareUpdate(verified, plan, root, { downloader = downloadAsset,
         storageRoot: scriptStorageRoot, pythonPath, onProgress,
       });
       if (prepared.version !== verified.catalog.components.tool.version) throw new Error('调试脚本版本不一致');
+      const buildId = verified.catalog.components.tool.buildId;
+      if (buildId && prepared.buildId !== buildId) throw new Error('调试脚本与发行清单的构建标识不一致');
       scriptRuntime = prepared.runtime;
     }
     return { verified, plan, files, chromeStage, scriptDirectory, scriptRuntime, processRunner };
@@ -539,6 +541,7 @@ async function applyUpdate(prepared, root, { mode, platform = process.platform, 
           throw new Error('未准备的更新元数据');
         };
         backend = await installRelease({ release: verified.release, storageRoot: root, alreadyLocked: true,
+          expectedBuildId: verified.catalog.components.tool.buildId, activeToolPath: previousBackend?.toolPath,
           platform, arch, bundledTrustFile, trustStorageRoot, downloader, requester, processRunner: prepared.processRunner, onProgress });
       }
       const previous = await switchBackend(backend);

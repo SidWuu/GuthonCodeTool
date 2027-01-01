@@ -35,7 +35,8 @@ def _batch_recovery_actions(workspace, record):
                 safe_to_retry=True,
             )
         )
-    if operation_id and stage == 'INDEX_PARTIAL':
+    if operation_id and (stage == 'INDEX_PARTIAL' or
+                         stage == 'ROLLBACK_INCOMPLETE' and record.get('localWrite') == 'ROLLED_BACK'):
         actions.append(
             recovery_action(
                 'recover-source-batch-index',
@@ -58,12 +59,29 @@ def _batch_recovery_actions(workspace, record):
     return actions
 
 
-def _enrich_batch_receipt(workspace, record, *, mutation=None):
+def batch_receipt(workspace, record):
+    # The batch stage owns these fields. Older journals kept the PREPARED
+    # values even after verification or rollback. Never rewrite them on read.
+    if record.get('kind') != 'source-batch' or record.get('workspaceKey') != workspace['workspaceKey']:
+        raise ApiError('API_IDENTITY_MISMATCH', '操作不是当前项目的批量写入')
+    record = record.copy()
+    for field in ('localWrite', 'receiptStatus', 'readbackStatus', 'mutation'):
+        record.pop(field, None)
+    stage = record.get('stage')
+    if not isinstance(stage, str) or not stage:
+        raise ApiError('API_OPERATION_INVALID', '批量回执缺少写入阶段，请核对原操作')
+    record['sourceWritesComplete'] = stage in {'VERIFIED', 'INDEX_PARTIAL'}
+    record['complete'] = stage == 'VERIFIED'
+    if stage in {'WRITING', 'ROLLING_BACK'}:
+        record.update(mutation='WRITE_STARTED', localWrite='UNKNOWN', receiptStatus='PENDING', readbackStatus='PENDING')
+    if stage == 'ROLLBACK_INCOMPLETE' and record.get('rollbackErrors'):
+        # _restore verified every original when only the subsequent index update failed.
+        if all(error.get('stage') == 'index' for error in record['rollbackErrors']):
+            record.update(localWrite='ROLLED_BACK', receiptStatus='PARTIAL', readbackStatus='VERIFIED')
     return normalize_write_receipt(
         record,
         source_mode='api',
         workspace_key=workspace['workspaceKey'],
-        default_mutation=mutation or 'PREPARED',
         recovery_actions=_batch_recovery_actions(workspace, record),
     )
 
@@ -166,7 +184,10 @@ def apply(workspace, plan_id, plan_hash, idempotency_key, *, editor_token=None):
                     raise ApiError('API_IDEMPOTENCY_CONFLICT', '幂等键已用于其他批量计划')
                 if key.get('state') == CLOSED_BEFORE_WRITE:
                     raise ApiError('API_SOURCE_REQUEST_CLOSED', '原幂等请求已在写入前关闭；不会派发源码写入')
-                return store.operation(key['operationId'])
+                original = store.operation(key['operationId'])
+                if original.get('planId') != plan_id or original.get('planHash') != plan_hash:
+                    raise ApiError('API_IDENTITY_MISMATCH', '原批量操作与预览不一致')
+                return batch_receipt(workspace, original)
             plan = _load_plan(workspace, plan_id)
             if plan['planHash'] != plan_hash or plan['scopeDigest'] != _scope_fingerprint(workspace):
                 raise ApiError('API_BATCH_PLAN_STALE', '批量预览或项目范围已变化，请重新预览')
@@ -180,12 +201,11 @@ def apply(workspace, plan_id, plan_hash, idempotency_key, *, editor_token=None):
                 store.prepare_write(item['path'], item['content'], item['sourceHash'], editor_token=editor_token)
                 files.append({'path': item['path'], 'beforeHash': item['sourceHash'], 'afterHash': item['candidateHash'],
                               'writeOperationId': uuid.uuid4().hex, 'mode': store._path(item['path']).stat().st_mode & 0o777})
-            record = _enrich_batch_receipt(
+            record = batch_receipt(
                 workspace,
                 {'operationId': uuid.uuid4().hex, 'workspaceKey': workspace['workspaceKey'], 'kind': 'source-batch',
                  'planId': plan_id, 'planHash': plan_hash, 'stage': 'PREPARED', 'files': files,
                  'paths': [item['path'] for item in files], 'createdAt': time.time(), 'platformWrite': False, 'uploaded': False},
-                mutation='PREPARED',
             )
             store._receipt(record)
             mutation.update(state='PREPARED', operationId=record['operationId'])
@@ -195,26 +215,27 @@ def apply(workspace, plan_id, plan_hash, idempotency_key, *, editor_token=None):
             try:
                 mutation['state'] = 'WRITE_STARTED'
                 for item, saved in zip(plan['items'], files):
-                    record.update(stage='WRITING', currentPath=item['path']);store._receipt(record)
+                    record.update(stage='WRITING', currentPath=item['path'])
+                    store._receipt(batch_receipt(workspace, record))
                     written = store.write(item['path'], item['content'], item['sourceHash'], editor_token=editor_token, operation_id=saved['writeOperationId'])
                     if written['sourceHash'] != item['candidateHash']:
                         raise ApiError('API_BATCH_VERIFY_FAILED', '批量文件回读与候选不一致')
                     store._path(item['path']).chmod(saved['mode'])
                 result = index.update(workspace, record['paths'])
-                record.update(stage='VERIFIED' if result.get('complete') else 'INDEX_PARTIAL', complete=bool(result.get('complete')),
-                              sourceWritesComplete=True, indexGeneration=result.get('indexGeneration'), indexDiagnosticCount=result.get('diagnosticCount', 0))
+                record.update(stage='VERIFIED' if result.get('complete') else 'INDEX_PARTIAL',
+                              indexGeneration=result.get('indexGeneration'), indexDiagnosticCount=result.get('diagnosticCount', 0))
             except Exception as error:
                 record.update(stage='ROLLING_BACK', error={'code': getattr(error, 'code', type(error).__name__), 'message': str(error)})
-                store._receipt(record)
+                store._receipt(batch_receipt(workspace, record))
                 failures = _restore(store, record)
                 try:
                     index.update(workspace, record['paths'])
                 except Exception as index_error:
                     failures.append({'stage': 'index', 'message': str(index_error)})
-                record.update(stage='ROLLBACK_INCOMPLETE' if failures else 'ROLLED_BACK', complete=False, rollbackErrors=failures)
+                record.update(stage='ROLLBACK_INCOMPLETE' if failures else 'ROLLED_BACK', rollbackErrors=failures)
             finally:
                 record.pop('currentPath', None)
-                record = _enrich_batch_receipt(workspace, record, mutation=mutation['state'])
+                record = batch_receipt(workspace, record)
                 store._receipt(record)
                 documents.complete_batch(workspace, [item['leaseId'] for item in plan['items']], record['operationId'])
             return record
@@ -222,19 +243,15 @@ def apply(workspace, plan_id, plan_hash, idempotency_key, *, editor_token=None):
 
 def verify(workspace, operation_id):
     with file_lock(workspace["contextDir"] / "api/sync.lock"), file_lock(documents._directory(workspace) / "documents.lock"), file_lock(workspace["contextDir"] / "api/source.lock"):
-        store = ApiStore(workspace);record = store.operation(operation_id)
-        if record.get('kind') != 'source-batch' or record.get('workspaceKey') != workspace['workspaceKey']:
-            raise ApiError('API_IDENTITY_MISMATCH', '操作不是当前项目的批量写入')
+        store = ApiStore(workspace)
+        record = batch_receipt(workspace, store.operation(operation_id))
         files = []
         for item in record['files']:
             current = store.read(item['path'])
             state = 'UNCHANGED' if current['sourceHash'] == item['afterHash'] == item['beforeHash'] else 'AFTER' if current['sourceHash'] == item['afterHash'] else 'BEFORE' if current['sourceHash'] == item['beforeHash'] else 'EXTERNAL_CHANGE'
             files.append({'path': item['path'], 'state': state, 'actualHash': current['sourceHash']})
-        return _enrich_batch_receipt(
-            workspace,
-            {**record, 'verification': files, 'matchesAfter': all(item['state'] in {'AFTER', 'UNCHANGED'} for item in files),
-             'matchesBefore': all(item['state'] in {'BEFORE', 'UNCHANGED'} for item in files), 'mutationRetried': False},
-        )
+        return {**record, 'verification': files, 'matchesAfter': all(item['state'] in {'AFTER', 'UNCHANGED'} for item in files),
+                'matchesBefore': all(item['state'] in {'BEFORE', 'UNCHANGED'} for item in files), 'mutationRetried': False}
 
 
 def recover(workspace, operation_id, *, rollback=False, confirm=False):
@@ -250,25 +267,41 @@ def recover(workspace, operation_id, *, rollback=False, confirm=False):
                     raise ApiError('API_CONFIRMATION_REQUIRED', '恢复批次原文需要明确确认')
                 from .editor_state import assert_writable
                 assert_writable(workspace, record['paths'])
+                record.update(stage='ROLLING_BACK', mutationRetried=False)
+                record.pop('indexGeneration', None)
+                record.pop('indexDiagnosticCount', None)
+                store._receipt(batch_receipt(workspace, record))
                 mutation['state'] = 'WRITE_STARTED'
                 errors = _restore(store, record)
                 if errors:
-                    record.update(stage='ROLLBACK_INCOMPLETE', complete=False, rollbackErrors=errors)
-                    record = _enrich_batch_receipt(workspace, record, mutation='WRITE_STARTED')
+                    record.update(stage='ROLLBACK_INCOMPLETE', rollbackErrors=errors)
+                    record = batch_receipt(workspace, record)
                     store._receipt(record);return record
             elif not checked['matchesAfter'] and not checked['matchesBefore']:
-                return _enrich_batch_receipt(
+                return batch_receipt(
                     workspace,
                     {**checked, 'stage': 'RECOVERY_REQUIRED', 'rollbackConfirmationRequired': True},
-                    mutation='WRITE_STARTED',
                 )
-            result = index.update(workspace, record['paths'])
-            before = rollback or checked['matchesBefore'] and not checked['matchesAfter']
+            try:
+                result = index.update(workspace, record['paths'])
+            except Exception as error:
+                if rollback:
+                    record.update(stage='ROLLBACK_INCOMPLETE', rollbackErrors=[{'stage': 'index', 'message': str(error)}])
+                    store._receipt(batch_receipt(workspace, record))
+                raise
+            # An unchanged batch matches both hashes, so retain a recorded rollback.
+            before = rollback or checked['matchesBefore'] and (
+                not checked['matchesAfter'] or record['stage'] in {'ROLLING_BACK', 'ROLLBACK_INCOMPLETE', 'ROLLED_BACK'}
+            )
+            record.pop('currentPath', None)
+            if 'rollbackErrors' in record:
+                record['rollbackErrors'] = []
             record.update(stage='ROLLED_BACK' if before else 'VERIFIED' if result.get('complete') else 'INDEX_PARTIAL',
-                          complete=not before and bool(result.get('complete')), mutationRetried=False, verifiedAt=time.time())
+                          indexGeneration=result.get('indexGeneration'), indexDiagnosticCount=result.get('diagnosticCount', 0),
+                          mutationRetried=False, verifiedAt=time.time())
             plan = _load_plan(workspace, record['planId'])
             documents.complete_batch(workspace, [item['leaseId'] for item in plan['items']], record['operationId'])
-            record = _enrich_batch_receipt(workspace, record, mutation=mutation['state'] if rollback else record.get('mutation', 'WRITE_STARTED'))
+            record = batch_receipt(workspace, record)
             store._receipt(record)
             return {**record, **{key:value for key,value in verify(workspace, operation_id).items() if key in {'verification','matchesAfter','matchesBefore'}}}
 

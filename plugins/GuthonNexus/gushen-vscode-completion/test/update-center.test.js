@@ -17,7 +17,7 @@ function host(t, f, loadedVersion = '2.4.0', profile = loadedVersion, options = 
   let requests = 0;
   const vscode = { version: '1.105.0', ConfigurationTarget: { Global: 1 }, StatusBarAlignment: { Right: 1, Left: 2 },
     Uri: { file: file => ({ fsPath: file }) }, env: { clipboard: { writeText: async () => {} } },
-    workspace: { getConfiguration: () => ({ get: (key, fallback) => values[key] ?? fallback, update: async (key, value) => { values[key] = value; } }) },
+    workspace: { isTrusted:options.trusted, getConfiguration: () => ({ get: (key, fallback) => values[key] ?? fallback, update: async (key, value) => { values[key] = value; } }) },
     commands: { getCommands: async () => ['workbench.extensions.installExtension'], executeCommand: async (command, uri) => {
       commands.push(command);
       if (command === 'workbench.extensions.installExtension') {
@@ -40,16 +40,30 @@ function host(t, f, loadedVersion = '2.4.0', profile = loadedVersion, options = 
   const bridge = { isRunning: () => false, start() {}, stop: async () => {}, request: async () => ({ clients: [] }) };
   const tree = {};
   const center = createUpdateCenter({ vscode, context: { extensionPath: f.root, globalStorageUri: { fsPath: storage } },
-    bridge, processClient: { stop: async () => {} },
+    bridge, processClient: options.processClient || { stop: async () => {} }, restartToolHosts: options.restartToolHosts || (async () => true),
     getTool: () => ({ mode: values.executionMode, toolPath: backend, toolHome: home }),
-    processRunner: async () => ({ stdout: '{"version":"0.4.0"}' }),
+    processRunner: options.processRunner || (async () => ({ stdout: '{"version":"0.4.0"}' })),
     loadedVersion, loadedBuildId: options.loadedBuildId, isBusy: () => false, setBusy: value => busy.push(value), refresh() {}, treeView: tree,
     fetchRelease: async () => { requests++; return f.release; }, verify: async () => f.signed(),
-    readLocal: options.readLocal,
+    readLocal: options.readLocal, probeMcp: options.probeMcp,
   });
   t.after(() => center.dispose());
   return { center, tree, commands, busy, messages, values, storage, home, requests: () => requests };
 }
+
+test('same-version disk build is independent of a running old ToolHost when checking updates', async t => {
+  const disk = 'sha256:' + '3'.repeat(64), running = 'sha256:' + '4'.repeat(64);
+  const f = fixture(t, { builds:{tool:disk} });
+  const processClient = {backendVersion:'0.4.0',backendBuildId:running,capabilities:new Set(['cancel-index-v1','lint-structured-v1'])};
+  const h = host(t, f, '2.5.0', 'disk', {processClient,
+    processRunner:async()=>({stdout:JSON.stringify({version:'0.4.0',buildId:disk})})});
+  await h.center.check(true);
+  assert.equal(h.center.snapshot.rows.find(row=>row.id==='tool').update, false);
+  assert.ok(h.center.snapshot.compatibility.warnings.some(issue=>issue.code==='TOOLHOST_BUILD_DRIFT'));
+  processClient.backendBuildId=disk;
+  await h.center.check(true);
+  assert.equal(h.center.snapshot.compatibility.warnings.some(issue=>issue.code==='TOOLHOST_BUILD_DRIFT'), false);
+});
 
 test('daily cached signed metadata is shared while each editor computes its actual Nexus version', async t => {
   const f = fixture(t), first = host(t, f);
@@ -136,10 +150,7 @@ test('tampered cached catalog is rejected rather than trusted for badges', async
   fs.writeFileSync(file, JSON.stringify(state));
   const result = await h.center.check(false); assert.match(result.error, /哈希/);
 });
-test('self-install releases data locks; installation is pending until reload and is not repeated', async t => {
-  const f = fixture(t), h = host(t, f);
-  // Replace network downloading with a loopback HTTP fixture via the existing
-  // injectable preparation dependency in the UI controller.
+function serveFixtureDownloads(t, f) {
   const https = require('node:https'), { PassThrough } = require('node:stream'), original = https.get;
   https.get = (url, _options, respond) => {
     const stream = new PassThrough(); stream.statusCode = 200; stream.headers = {};
@@ -148,6 +159,25 @@ test('self-install releases data locks; installation is pending until reload and
     return request;
   };
   t.after(() => { https.get = original; });
+}
+test('component update waits for dedicated ToolHosts before applying any prepared files', async t => {
+  const f = fixture(t);
+  let pending = true;
+  const h = host(t, f, '2.4.0', 'busy', { restartToolHosts: async () => !pending });
+  serveFixtureDownloads(t, f);
+  await assert.rejects(h.center.open(), /ToolHost 正在处理请求/);
+  assert.deepEqual(h.commands, []);
+  assert.deepEqual(h.busy, [true, false]);
+  assert.equal(h.values.toolPath, undefined);
+  assert.equal(fs.existsSync(path.join(updateRoot(h.home), 'operation.json')), false);
+  pending = false;
+  await h.center.open();
+  assert.deepEqual(h.commands, ['workbench.extensions.installExtension']);
+  assert.deepEqual(h.busy, [true, false, true, false]);
+});
+test('self-install releases data locks; installation is pending until reload and is not repeated', async t => {
+  const f = fixture(t), h = host(t, f);
+  serveFixtureDownloads(t, f);
   await h.center.open();
   assert.ok(h.commands.includes('workbench.extensions.installExtension'));
   assert.deepEqual(h.busy, [true, false]);
@@ -201,4 +231,27 @@ test('same-version online Nexus changes wait for the installed build to load', a
   await next.center.check(true);
   assert.equal(next.center.snapshot.pending, false);
   assert.equal(next.center.snapshot.rows.find(row => row.id === 'nexus').update, false);
+});
+
+test('explicit update checks probe source-helper even without a version change, background checks stay quiet', async t => {
+  const f = fixture(t);
+  const probes = [];
+  const h = host(t, f, '2.5.0', 'mcp', {trusted:true,
+    probeMcp:async server=>{
+      probes.push(server);
+      return {version:'0.5.0',tools:41,names:['source_search','source_read','source_relations']};
+    }});
+  const chrome = path.join(updateRoot(h.home), 'chrome', 'extension');
+  fs.mkdirSync(chrome, {recursive:true});
+  fs.writeFileSync(path.join(chrome, 'manifest.json'), JSON.stringify({version:f.catalog.components.bridge.version}));
+  fs.writeFileSync(path.join(chrome, 'managed-install.json'), JSON.stringify({
+    schemaVersion:1,installId:'7015f486-6de8-45d6-a97f-10d621ab7142',version:f.catalog.components.bridge.version,
+  }));
+  await h.center.check();
+  assert.equal(probes.length,0);
+  await h.center.open();
+  assert.equal(probes.length,1);
+  assert.ok(h.messages.some(message=>message.includes('新进程') && message.includes('41 个工具') && message.includes('外部客户端')));
+  assert.deepEqual(probes[0].args,['mcp','--home',h.home,'--','--stdio','--provider','auto','--enable-platform-tools']);
+  assert.deepEqual(h.commands,[]);
 });

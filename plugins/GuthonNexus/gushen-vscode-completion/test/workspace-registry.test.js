@@ -98,3 +98,48 @@ test('does not cache a failed request or an old result after invalidation', asyn
   assert.deepEqual(await current, [{ workspaceKey: 'products.new' }]);
   assert.equal(reads, 3);
 });
+
+test('workspace discovery keeps runtime generations separate even at the same path', async () => {
+  let reads = 0;
+  const registry = new WorkspaceRegistry(async () => ({workspaces:[++reads],configErrors:[]}));
+  const tool = {mode:'source-development',toolHome:'/fixture',toolPath:'/python',toolEntry:'/dev',developmentVersion:'0.4.26'};
+  assert.deepEqual(await registry.get(tool), [1]);
+  const next = {...tool,developmentVersion:'0.5.0'};
+  assert.deepEqual(await registry.get(next), [2]);
+  assert.deepEqual(await registry.get({...next}), [2]);
+  assert.deepEqual(await registry.get({...next,env:{PATH:'/other'}}), [3]);
+});
+
+test('a confirmed ToolHost refreshes only its registered entry and never claims another window', t => {
+  const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
+  const {refreshDiscoveredRuntime} = require('../src/workspace-registry');
+  const {writeRuntimeDescriptor} = require('../src/tool-runtime');
+  const toolHome = fs.mkdtempSync(path.join(os.tmpdir(), 'runtime-owner-'));
+  t.after(() => fs.rmSync(toolHome,{recursive:true,force:true}));
+  const old = {mode:'packaged',toolPath:'/fixture/0.4.26',toolHome};
+  const next = {...old,toolPath:'/fixture/0.5.0'};
+  const fresh = {toolVersion:'0.5.0',nexusVersion:'3.0.0',buildId:'current',capabilities:['lint-structured-v1']};
+  const legacy = {toolVersion:'0.4.26',nexusVersion:'3.0.0',capabilities:['cancel-index-v1']};
+  const file = path.join(toolHome,'var','nexus','tool-runtime.json');
+  const read = () => JSON.parse(fs.readFileSync(file,'utf8'));
+  refreshDiscoveredRuntime(next,old,fresh);
+  refreshDiscoveredRuntime(next,undefined,fresh);
+  refreshDiscoveredRuntime(next,next,{nexusVersion:'3.0.0'});
+  assert.equal(fs.existsSync(file),false);
+  refreshDiscoveredRuntime(next,next,fresh);
+  const confirmed = read();
+  assert.equal(confirmed.toolVersion, '0.5.0');
+  assert.equal(confirmed.buildId,'current');
+  assert.deepEqual(confirmed.capabilities,['lint-structured-v1']);
+  refreshDiscoveredRuntime(old,old,legacy);
+  assert.deepEqual(read(),confirmed);
+  writeRuntimeDescriptor(old,fresh);
+  refreshDiscoveredRuntime(old,old,legacy);
+  assert.equal(read().toolVersion,'0.4.26');
+  assert.equal(read().buildId,undefined);
+  assert.deepEqual(read().capabilities,['cancel-index-v1']);
+  assert.equal(read().workspaceResolveCommand[0],old.toolPath);
+  fs.writeFileSync(file,'incomplete');
+  assert.throws(() => refreshDiscoveredRuntime(old,old,legacy),SyntaxError);
+  assert.equal(fs.readFileSync(file,'utf8'),'incomplete');
+});

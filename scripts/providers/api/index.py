@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from contextlib import closing
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -29,7 +30,7 @@ from common.persistence import file_lock
 from common.operation_control import checkpoint, publication_barrier
 from .client import ApiError
 from .content import source_name
-from .progress import emit as emit_progress
+from .progress import index_route
 from .store import ApiStore
 from .reference_assets import CONFIGS, config_objects, page_references
 from .workspace import active_scope, settings
@@ -37,7 +38,10 @@ from .workspace import active_scope, settings
 
 # Bump when source indexing or catalog projection changes require a fresh snapshot.
 _PULL_INDEX_VERSION = 1
-_PULL_INCREMENTAL_LIMIT = 200
+_SMALL_INDEX_CHANGE = 8
+# For dense changes, copying an index and rewriting even half a MiB of
+# records can cost more disk writes than a fresh, compact snapshot.
+_DENSE_INDEX_BYTES = 512 * 1024
 TREE_CATALOG_PAGE_SIZE = 500
 _TREE_CATALOG_PAGE_BYTES = 4 * 1024 * 1024
 
@@ -62,8 +66,9 @@ def _query(value, *, empty=False):
     return value.strip()
 
 
-def _scope_fingerprint(workspace):
-    scope = active_scope(workspace)
+def _scope_fingerprint(workspace, scope=None):
+    if scope is None:
+        scope = active_scope(workspace)
     value = {
         "serverUrl": settings(workspace)["serverUrl"],
         "systemIds": sorted(scope["systemIds"]),
@@ -91,6 +96,12 @@ def _pull_catalog_fingerprint(workspace):
     return digest.hexdigest()
 
 
+def _broken_snapshot(error):
+    return (getattr(error, "sqlite_errorcode", 0) & 0xff) in (
+        sqlite3.SQLITE_ERROR, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB,
+    )
+
+
 def _connection(workspace, *, check_scope=True):
     path = Path(workspace["indexPath"])
     if not path.is_file():
@@ -102,7 +113,9 @@ def _connection(workspace, *, check_scope=True):
         identity = conn.execute(
             "SELECT state_value FROM gusen_sync_state WHERE state_key='workspaceKey'"
         ).fetchone()
-        if identity is None or identity[0] != workspace["workspaceKey"]:
+        if identity is None:
+            raise ApiError("API_INDEX_INVALID", "索引缺少工作区标识，请重建当前项目的索引")
+        if identity[0] != workspace["workspaceKey"]:
             raise ApiError("API_INDEX_IDENTITY_MISMATCH", "索引不属于当前工作区")
         scope = conn.execute(
             "SELECT state_value FROM gusen_sync_state WHERE state_key='scopeFingerprint'"
@@ -113,54 +126,68 @@ def _connection(workspace, *, check_scope=True):
                 "当前平台或授权范围与索引不一致，请更新或重建索引",
             )
         return conn
+    except sqlite3.DatabaseError as error:
+        conn.close()
+        # An absent state table, malformed schema or truncated database has
+        # no reusable generation. Lock and I/O failures must still propagate.
+        if _broken_snapshot(error):
+            raise ApiError("API_INDEX_INVALID", "索引结构损坏，请重建当前项目的索引") from error
+        if (getattr(error, "sqlite_errorcode", 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise ApiError("API_INDEX_BUSY", "当前项目索引被占用，请等待占用结束后再核对索引") from error
+        raise
     except BaseException:
         conn.close()
         raise
 
 
-def health(workspace):
-    """Check index identity and scope using local metadata only."""
+_REQUIRED_TABLES = {
+    "gusen_sync_state", "gusen_source_record", "gusen_invoke_call", "gusen_dynamic_call",
+    "gusen_source_fragment", "gusen_page_node", "gusen_page_field", "gusen_page_field_relation",
+    "gusen_page_relation", "gusen_data_access", "gusen_logic_fact", "gusen_bill_route",
+    "source_body_content", "api_reference_object", "api_reference_use",
+}
+_FTS_TRIGGERS = {"source_body_insert", "source_body_delete", "source_body_update"}
+
+
+def _validated_generation(conn):
+    """Return the generation checked on this connection, or None for an unusable index."""
+    objects = dict(conn.execute("SELECT name,type FROM sqlite_master WHERE type IN ('table','view','trigger')"))
+    if (any(objects.get(name) != "table" for name in _REQUIRED_TABLES)
+            or objects.get("api_source_catalog") != "view"
+            or objects.get("gusen_invoke_call_detail") != "view"
+            or objects.get("source_body_source_delete") != "trigger"):
+        return None
+    # SQLite without FTS5 or trigram uses body search without a virtual table.
+    # A partially installed set would silently stop tracking some edits.
+    if "source_body_fts" in objects or not _FTS_TRIGGERS.isdisjoint(objects):
+        if (objects.get("source_body_fts") != "table"
+                or any(objects.get(name) != "trigger" for name in _FTS_TRIGGERS)):
+            return None
+    state = dict(conn.execute(
+        "SELECT state_key,state_value FROM gusen_sync_state WHERE state_key IN ('generation','source_body_index_version')"
+    ))
+    generation = state.get("generation")
+    if (state.get("source_body_index_version") != source_text_search.VERSION
+            or not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{32}", generation)):
+        return None
+    return generation
+
+
+def health(workspace, *, include_generation=False):
+    """Keep the reported generation and completeness on one published snapshot."""
     try:
         with closing(_connection(workspace)) as conn:
-            required = {
-                "gusen_sync_state",
-                "gusen_source_record",
-                "gusen_invoke_call",
-                "gusen_dynamic_call",
-                "gusen_source_fragment",
-                "gusen_page_node",
-                "gusen_page_field",
-                "gusen_page_field_relation",
-                "gusen_page_relation",
-                "gusen_data_access",
-                "gusen_logic_fact",
-                "gusen_bill_route",
-                "source_body_content",
-                "api_reference_object",
-                "api_reference_use",
-            }
-            present = {
-                row[0]
-                for row in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                )
-            }
-            state = dict(
-                conn.execute(
-                    "SELECT state_key,state_value FROM gusen_sync_state WHERE state_key IN ('generation','source_body_index_version')"
-                )
-            )
-            if (
-                not required.issubset(present)
-                or not re.fullmatch(r"[0-9a-f]{32}", state.get("generation", ""))
-                or state.get("source_body_index_version") != source_text_search.VERSION
-            ):
+            generation = _validated_generation(conn)
+            if generation is None:
                 return {"ready": False, "errorCode": "API_INDEX_INVALID"}
             partial = conn.execute(
                 "SELECT COUNT(*) FROM gusen_source_record WHERE scope_id=? AND status<>'OK'",
                 (workspace["workspaceKey"],),
             ).fetchone()[0]
-        return {"ready": True, "complete": partial == 0, "partialSourceCount": partial}
+        result = {"ready": True, "complete": partial == 0, "partialSourceCount": partial}
+        if include_generation:
+            result["indexGeneration"] = generation
+        return result
     except ApiError as error:
         return {"ready": False, "errorCode": error.code}
     except (sqlite3.Error, OSError):
@@ -331,7 +358,7 @@ def page_format(item):
     return "json"
 
 
-def _index_item(conn, workspace, item):
+def _index_item(conn, workspace, item, scope):
     from .page_source import BATCH_EXPORT
 
     meta, path, text = item["metadata"], item["path"], item["content"]
@@ -358,7 +385,7 @@ def _index_item(conn, workspace, item):
     metadata_only = False
     exported_page = kind == "page" and meta.get("pageSource") == BATCH_EXPORT
     try:
-        fmt = page_format(item)
+        fmt = "missing" if text is None else page_format(item)
         diagnostic = "API_PAGE_XML_UNSUPPORTED" if fmt == "unsupported-xml" else ""
         if diagnostic:
             from .native_page import is_metadata_only
@@ -379,7 +406,9 @@ def _index_item(conn, workspace, item):
         else:
             fmt, diagnostic = "unsupported", "API_PAGE_FORMAT_INVALID"
     view_sql = None
-    if kind == "view":
+    if text is None:
+        diagnostic = "API_SOURCE_MISSING"
+    elif kind == "view":
         from .view_editor import extract_sql, is_metadata_only
 
         try:
@@ -413,11 +442,12 @@ def _index_item(conn, workspace, item):
         ),
     )
     record_id = cur.lastrowid
+    if text is None:
+        return
     try:
-        scope = active_scope(workspace)
         references = config_objects(path, text, scope["dataSourceIds"], scope["systemIds"])
     except ApiError as error:
-        conn.execute("UPDATE gusen_source_record SET status='PARTIAL',diagnostic=? WHERE record_id=?", (error.code, record_id))
+        conn.execute("UPDATE gusen_source_record SET status='PARTIAL',readonly=1,diagnostic=? WHERE record_id=?", (error.code, record_id))
         return
     for reference in references:
         conn.execute("INSERT INTO api_reference_object VALUES(?,?,?,?,?,?,?,?)",
@@ -599,6 +629,14 @@ def _bill_routes_fingerprint(workspace):
     return digest.hexdigest()
 
 
+# A row with the right path and hash but the wrong origin must be reindexed.
+_INPUT_ROWS = (
+    "SELECT source_path,source_hash,metadata_json,readonly,status,diagnostic,"
+    "CASE WHEN scope_id=? AND provider='api' THEN source_table END AS source_table "
+    "FROM gusen_source_record"
+)
+
+
 def _matches_indexed_path(store, path, row):
     try:
         item = store.read(path)
@@ -610,7 +648,7 @@ def _matches_indexed_path(store, path, row):
         item = store._record(path)
         if row is None:
             return bool(item["metadata"].get("remoteDeleted"))
-        if row["diagnostic"] != "API_SOURCE_MISSING" or bool(row["readonly"]) != item["readonly"]:
+        if row["diagnostic"] != "API_SOURCE_MISSING" or row["source_hash"] or not row["readonly"]:
             return False
     else:
         if row is None:
@@ -619,7 +657,7 @@ def _matches_indexed_path(store, path, row):
             return False
         if bool(row["readonly"]) != bool(item["readonly"] or row["status"] == "PARTIAL"):
             return False
-    return (row["source_table"] == item["metadata"].get("sourceType")
+    return (row["source_table"] == str(item["metadata"].get("sourceType") or "")
             and json.loads(row["metadata_json"]) == item["metadata"])
 
 
@@ -629,18 +667,15 @@ def check_pending_paths(workspace, store, paths):
         return {"updatedPaths": []}
     try:
         with closing(_connection(workspace)) as conn:
-            states = dict(conn.execute("SELECT state_key,state_value FROM gusen_sync_state"))
-            generation = states.get("generation", "")
-            if (not re.fullmatch(r"[0-9a-f]{32}", generation)
-                    or states.get("source_body_index_version") != source_text_search.VERSION):
+            generation = _validated_generation(conn)
+            if generation is None:
                 return {"updatedPaths": paths}
             pending = []
             for start in range(0, len(paths), 500):
                 batch = paths[start:start + 500]
                 placeholders = ",".join("?" for _ in batch)
                 rows = {row["source_path"]: row for row in conn.execute(
-                    f"""SELECT source_path,source_table,source_hash,metadata_json,readonly,status,diagnostic
-                        FROM gusen_source_record WHERE source_path IN ({placeholders})""", batch
+                    _INPUT_ROWS + f" WHERE source_path IN ({placeholders})", (workspace["workspaceKey"], *batch)
                 )}
                 for path in batch:
                     checkpoint()
@@ -648,7 +683,7 @@ def check_pending_paths(workspace, store, paths):
                         pending.append(path)
             return {"updatedPaths": pending, "indexGeneration": generation, "unchanged": not pending}
     except ApiError as error:
-        if error.code in {"API_INDEX_REQUIRED", "API_INDEX_SCOPE_STALE"}:
+        if error.code in {"API_INDEX_REQUIRED", "API_INDEX_SCOPE_STALE", "API_INDEX_INVALID"}:
             return {"updatedPaths": paths}
         raise
 
@@ -657,13 +692,11 @@ def _unchanged_update(workspace, store, conn, paths, scope_fingerprint, bill_fin
     """Prove every input to a non-empty incremental update is unchanged."""
     states = dict(conn.execute("SELECT state_key,state_value FROM gusen_sync_state"))
     if (states.get("scopeFingerprint") != scope_fingerprint
-            or states.get("billRoutesFingerprint") != bill_fingerprint
-            or states.get("source_body_index_version") != source_text_search.VERSION
-            or not re.fullmatch(r"[0-9a-f]{32}", states.get("generation", ""))):
+            or states.get("billRoutesFingerprint") != bill_fingerprint):
         return None
     active = set(store.paths())
     rows = {row["source_path"]: row for row in conn.execute(
-        "SELECT source_path,source_table,source_hash,metadata_json,readonly,status,diagnostic FROM gusen_source_record"
+        _INPUT_ROWS, (workspace["workspaceKey"],)
     )}
     if set(rows) != active:
         return None
@@ -685,84 +718,154 @@ def _reused_index_result(workspace, conn, states, count):
             "billRouteStatus": states.get("billRouteStatus", "UNAVAILABLE"), "truncated": len(diagnostics) > 100}
 
 
-def _pull_index_plan(workspace, conn):
+@dataclass(frozen=True)
+class _IndexDelta:
+    paths: list[str]
+    generation: str
+    scope: str
+    bill_routes: str
+    catalog: str
+
+
+def _prefer_rebuild(changes, count, changed_bytes, total_bytes, index_bytes):
+    # Updating removes previous facts and copies the whole SQLite snapshot.
+    # A few paths are usually cheap, except for a very large replacement.
+    if changes > _SMALL_INDEX_CHANGE and changes * 2 >= count:
+        return True
+    if total_bytes >= 1024 * 1024 and changed_bytes * 2 >= total_bytes:
+        return True
+    # Estimate the share of the old snapshot that would be rewritten. Small
+    # sparse edits must not trigger full scans just because the index is large.
+    return (changes > _SMALL_INDEX_CHANGE and changes * 8 >= count
+            and changes * index_bytes >= _DENSE_INDEX_BYTES * count)
+
+
+def _pull_index_plan(workspace, store, conn):
     states = dict(conn.execute("SELECT state_key,state_value FROM gusen_sync_state"))
-    scope = _scope_fingerprint(workspace)
+    selection = active_scope(workspace)
+    scope = _scope_fingerprint(workspace, selection)
     bill_routes = _bill_routes_fingerprint(workspace)
     catalog = _pull_catalog_fingerprint(workspace)
-    if (catalog is None or states.get("scopeFingerprint") != scope
-            or states.get("billRoutesFingerprint") != bill_routes
-            or states.get("pullCatalogFingerprint") != catalog):
+    if catalog is None or states.get("pullCatalogFingerprint") != catalog:
+        index_route("重建/项目目录或索引版本变化")
+        return None
+    if states.get("scopeFingerprint") != scope or states.get("billRoutesFingerprint") != bill_routes:
+        index_route("重建/授权范围或单据路由变化")
         return None
 
-    store = ApiStore(workspace)
-    rows = {row["source_path"]: row for row in conn.execute(
-        "SELECT source_path,source_hash,metadata_json,readonly,status,diagnostic FROM gusen_source_record"
-    )}
-    changed = set()
-    active_count = 0
-    for path, metadata, readonly, source_hash in store.index_inputs():
+    # Merge two sorted streams. A prefix download is never evidence that
+    # everything outside the prefix still matches the current index.
+    rows = iter(conn.execute(
+        _INPUT_ROWS + " ORDER BY source_path", (workspace["workspaceKey"],)
+    ))
+    previous = next(rows, None)
+    changed = []
+    active_count = total_bytes = changed_bytes = 0
+    for item in store.index_inputs(selection, check_baseline=False):
         checkpoint()
+        path = item["path"]
         active_count += 1
-        # Include external edits and unchanged remote files with changed local
-        # bytes or metadata. Publication's updatedFiles is not an index delta.
-        row = rows.pop(path, None)
-        if (row is None or row["source_hash"] != source_hash
-                or row["diagnostic"] == "API_SOURCE_MISSING"
-                or row["metadata_json"] != metadata
-                or bool(row["readonly"]) != (readonly or row["status"] == "PARTIAL")):
-            changed.add(path)
-            if len(changed) > _PULL_INCREMENTAL_LIMIT:
-                return None
-    changed.update(rows)
-    if (len(changed) > _PULL_INCREMENTAL_LIMIT
-            or _scope_fingerprint(workspace) != scope
+        size = item["sourceBytes"]
+        total_bytes += size
+        while previous is not None and previous["source_path"] < path:
+            changed.append(previous["source_path"])
+            previous = next(rows, None)
+        row = None
+        if previous is not None and previous["source_path"] == path:
+            row = previous
+            previous = next(rows, None)
+        if (row is None or row["source_hash"] != item["sourceHash"]
+                or row["source_table"] != str(item["metadata"].get("sourceType") or "")
+                or (row["diagnostic"] == "API_SOURCE_MISSING") != (item["content"] is None)
+                or row["metadata_json"] != json.dumps(item["metadata"], ensure_ascii=False)
+                or bool(row["readonly"]) != (item["readonly"] or row["status"] == "PARTIAL")):
+            changed.append(path)
+            changed_bytes += size
+        del item
+    if previous is not None:
+        changed.append(previous["source_path"])
+        changed.extend(row["source_path"] for row in rows)
+    if (_scope_fingerprint(workspace) != scope
             or _bill_routes_fingerprint(workspace) != bill_routes
             or _pull_catalog_fingerprint(workspace) != catalog):
+        index_route("重建/核对期间目录或授权变化")
         return None
-    if changed:
-        return sorted(changed)
-    return _reused_index_result(workspace, conn, states, active_count)
+    if not changed:
+        return _reused_index_result(workspace, conn, states, active_count)
+    if _prefer_rebuild(len(changed), active_count, changed_bytes, total_bytes, Path(workspace["indexPath"]).stat().st_size):
+        index_route("重建/改动量或复制成本较高")
+        return None
+    return _IndexDelta(changed, states["generation"], scope, bill_routes, catalog)
 
 
 def reconcile_pull(workspace):
     """Reuse an index only after verifying the full current checkout against it."""
     with ApiStore(workspace).for_index() as store, file_lock(store.directory / "index.lock"):
         plan = None
-        if health(workspace)["ready"]:
-            try:
-                with closing(_connection(workspace, check_scope=False)) as current:
-                    plan = _pull_index_plan(workspace, current)
-            except sqlite3.DatabaseError:
-                # Rebuild the existing derived database if it cannot be read.
-                # If its source baseline is damaged, rebuild raises that error.
-                pass
+        try:
+            with closing(_connection(workspace)) as current:
+                if _validated_generation(current) is None:
+                    index_route("重建/API_INDEX_INVALID")
+                else:
+                    plan = _pull_index_plan(workspace, store, current)
+        except ApiError as error:
+            if error.code not in {"API_INDEX_REQUIRED", "API_INDEX_INVALID", "API_INDEX_SCOPE_STALE"}:
+                raise
+            index_route("重建/" + error.code)
+        except sqlite3.DatabaseError as error:
+            if not _broken_snapshot(error):
+                raise
+            index_route("重建/API_INDEX_INVALID")
         if isinstance(plan, dict):
-            emit_progress("索引复用 · 源码及目录未变化")
+            index_route("复用/无变化")
             return plan
         if plan:
-            emit_progress(f"索引增量更新 · {len(plan)} 个路径")
-            return update(workspace, plan)
-        emit_progress("索引全量重建")
+            return update(workspace, plan.paths, _delta=plan)
         return rebuild(workspace)
+
+
+def _snapshot_stamp(path):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _publish_snapshot(tmp, dest, previous):
+    publication_barrier()
+    if _snapshot_stamp(dest) != previous:
+        raise ApiError("API_INDEX_SCOPE_STALE", "索引构建期间原文件已变化，请重新核对")
+    os.replace(tmp, dest)
 
 
 def rebuild(workspace):
     """Build an atomic snapshot from authorized current checkout files."""
+    index_route("重建/显式请求", default=True)
     dest = Path(workspace["indexPath"])
     dest.parent.mkdir(parents=True, exist_ok=True)
     generation = uuid.uuid4().hex
     with ApiStore(workspace).for_index() as store, file_lock(store.directory / "index.lock"):
+        previous = _snapshot_stamp(dest)
+        if previous is not None:
+            # A rebuild can replace an obsolete or damaged derived index, but
+            # not an occupied database or one belonging to another workspace.
+            try:
+                _connection(workspace, check_scope=False).close()
+            except ApiError as error:
+                if error.code != "API_INDEX_INVALID":
+                    raise
         fd, tmp_name = tempfile.mkstemp(
             prefix=".api-index-", suffix=".db", dir=dest.parent
         )
         os.close(fd)
         tmp = Path(tmp_name)
         try:
-            scope_fingerprint = _scope_fingerprint(workspace)
+            scope = active_scope(workspace)
+            scope_fingerprint = _scope_fingerprint(workspace, scope)
             bill_fingerprint = _bill_routes_fingerprint(workspace)
             catalog_fingerprint = _pull_catalog_fingerprint(workspace)
-            paths = store.paths()
+            count = 0
             with closing(sqlite3.connect(tmp)) as conn:
                 _setup(conn)
                 conn.executemany(
@@ -776,28 +879,29 @@ def rebuild(workspace):
                         ("pullCatalogFingerprint", catalog_fingerprint or ""),
                     ],
                 )
-                for path in paths:
+                for item in store.index_inputs(scope):
                     checkpoint()
-                    item = store.read(path)
-                    _index_item(conn, workspace, item)
+                    _index_item(conn, workspace, item, scope)
+                    count += 1
+                    del item
                 bill_count, bill_status = _refresh_bill_routes(conn, workspace)
                 if _bill_routes_fingerprint(workspace) != bill_fingerprint:
                     raise ApiError("API_BILL_EXPORT_STALE", "单据导出在索引构建期间变化，请重试")
-                if _scope_fingerprint(workspace) != scope_fingerprint:
+                if (_scope_fingerprint(workspace) != scope_fingerprint
+                        or _pull_catalog_fingerprint(workspace) != catalog_fingerprint):
                     raise ApiError(
                         "API_INDEX_SCOPE_STALE",
                         "索引构建期间平台或授权范围已变化，请重试",
                     )
                 conn.commit()
                 diagnostics = _diagnostics(conn)
-            publication_barrier()
-            os.replace(tmp, dest)
+            _publish_snapshot(tmp, dest, previous)
         finally:
             tmp.unlink(missing_ok=True)
     return {
         "workspaceKey": workspace["workspaceKey"],
         "indexGeneration": generation,
-        "objects": len(paths),
+        "objects": count,
         "complete": not diagnostics,
         "diagnosticCount": len(diagnostics),
         "diagnostics": diagnostics[:100],
@@ -807,7 +911,7 @@ def rebuild(workspace):
     }
 
 
-def update(workspace, paths=None, *, repair_partial=False):
+def update(workspace, paths=None, *, repair_partial=False, _delta=None):
     """Refresh explicit paths or retry incomplete records in the current index."""
     dest = Path(workspace["indexPath"])
     if not repair_partial:
@@ -817,110 +921,90 @@ def update(workspace, paths=None, *, repair_partial=False):
             raise ValueError("paths must be a list of checkout-relative paths")
         paths = list(dict.fromkeys(paths))
         if not dest.is_file():
-            return rebuild(workspace)
-        with closing(sqlite3.connect(dest.resolve().as_uri() + "?mode=ro", uri=True)) as previous:
-            upgrade = previous.execute("SELECT 1 FROM sqlite_master WHERE name='api_reference_object'").fetchone() is None
-        if upgrade:
+            index_route("重建/索引缺失")
             return rebuild(workspace)
     generation = uuid.uuid4().hex
     with ApiStore(workspace).for_index() as store, file_lock(store.directory / "index.lock"):
-        scope_fingerprint = _scope_fingerprint(workspace)
+        previous = _snapshot_stamp(dest)
+        scope = active_scope(workspace)
+        scope_fingerprint = _scope_fingerprint(workspace, scope)
         if repair_partial:
-            status = health(workspace)
-            if not status["ready"]:
-                raise ApiError(status["errorCode"], "当前索引无法增量修复，请先重建索引")
             with closing(_connection(workspace)) as original:
-                old = {
-                    row["source_path"]: row
-                    for row in original.execute(
-                        "SELECT record_id,source_path FROM gusen_source_record WHERE status<>'OK' ORDER BY source_path"
-                    )
-                }
-                paths = list(old)
+                current = _validated_generation(original)
+                if current is None:
+                    raise ApiError("API_INDEX_INVALID", "当前索引无法增量修复，请先重建索引")
+                paths = [row[0] for row in original.execute(
+                    "SELECT source_path FROM gusen_source_record WHERE status<>'OK' ORDER BY source_path"
+                )]
                 if not paths:
-                    current = original.execute(
-                        "SELECT state_value FROM gusen_sync_state WHERE state_key='generation'"
-                    ).fetchone()[0]
                     return {"workspaceKey": workspace["workspaceKey"], "indexGeneration": current,
                             "updatedPaths": [], "unchanged": True, "complete": True,
                             "diagnosticCount": 0, "diagnostics": [], "truncated": False}
         else:
             bill_fingerprint = _bill_routes_fingerprint(workspace)
-            if paths:
-                with closing(_connection(workspace, check_scope=False)) as original:
-                    unchanged = _unchanged_update(workspace, store, original, paths, scope_fingerprint, bill_fingerprint)
+            if _delta is None:
+                unchanged = None
+                try:
+                    with closing(_connection(workspace, check_scope=False)) as original:
+                        ready = _validated_generation(original) is not None
+                        if ready and paths:
+                            unchanged = _unchanged_update(workspace, store, original, paths, scope_fingerprint, bill_fingerprint)
+                except ApiError as error:
+                    if error.code != "API_INDEX_INVALID":
+                        raise
+                    ready = False
+                if not ready:
+                    index_route("重建/索引结构变更")
+                    return rebuild(workspace)
                 if unchanged is not None:
+                    index_route("复用/无变化")
                     return unchanged
+        index_route(f"增量/{len(paths)}项")
         fd, tmp_name = tempfile.mkstemp(
             prefix=".api-index-", suffix=".db", dir=dest.parent
         )
         os.close(fd)
         tmp = Path(tmp_name)
         try:
-            active = set(paths) if repair_partial else set(store.paths())
             with (
                 closing(_connection(workspace, check_scope=repair_partial)) as original,
                 closing(sqlite3.connect(tmp)) as conn,
             ):
+                if _delta:
+                    state = dict(original.execute("SELECT state_key,state_value FROM gusen_sync_state"))
+                    if (_delta.generation != state.get("generation") or _delta.scope != scope_fingerprint
+                            or _delta.bill_routes != bill_fingerprint or _delta.catalog != _pull_catalog_fingerprint(workspace)):
+                        raise ApiError("API_INDEX_SCOPE_STALE", "索引核对后代次或项目范围已变化，请重新核对")
                 original.backup(conn)
                 conn.row_factory = sqlite3.Row
                 targets = set(paths)
-                if not repair_partial:
+                if not repair_partial and _delta is None:
+                    active = set(store.paths())
                     _reference_catalog(conn)
-                    old = {
-                        row["source_path"]: row
-                        for row in conn.execute("SELECT record_id,source_path FROM gusen_source_record")
-                    }
-                    targets.update(set(old) ^ active)
+                    old = {row[0] for row in conn.execute("SELECT source_path FROM gusen_source_record")}
+                    targets.update(old ^ active)
                     previous_scope = conn.execute(
                         "SELECT state_value FROM gusen_sync_state WHERE state_key='scopeFingerprint'"
                     ).fetchone()
                     if previous_scope is None or previous_scope[0] != scope_fingerprint:
-                        targets.update(set(CONFIGS) & active)
-                for path in sorted(targets):
+                        from .module_parameters import DIRECTORY_PATH
+                        targets.update((set(CONFIGS) | {DIRECTORY_PATH}) & active)
+                for item in store.index_inputs(scope, paths=sorted(targets)):
                     checkpoint()
-                    row = old.get(path)
-                    try:
-                        item = store.read(path)
-                    except ApiError as error:
-                        if error.code not in {
-                            "API_SOURCE_NOT_FOUND",
-                            "API_SOURCE_OUT_OF_SCOPE",
-                            "API_SOURCE_MISSING",
-                        }:
-                            raise
-                        if row is None:
-                            continue
-                        if error.code == "API_SOURCE_MISSING":
-                            source_facts.clear_source_details(conn, row["record_id"])
-                            conn.execute("DELETE FROM api_reference_object WHERE source_record_id=?",(row["record_id"],))
-                            conn.execute("DELETE FROM api_reference_use WHERE source_record_id=?",(row["record_id"],))
-                            conn.execute(
-                                "DELETE FROM gusen_invoke_call WHERE source_record_id=?",
-                                (row["record_id"],),
-                            )
-                            conn.execute(
-                                "DELETE FROM gusen_dynamic_call WHERE source_record_id=?",
-                                (row["record_id"],),
-                            )
-                            conn.execute(
-                                "UPDATE gusen_source_record SET status='PARTIAL',diagnostic='API_SOURCE_MISSING' WHERE record_id=?",
-                                (row["record_id"],),
-                            )
-                        else:
-                            _clear_record(conn, row)
-                        continue
-                    if item["metadata"].get("remoteDeleted") and (repair_partial or path not in active):
-                        if row is not None:
-                            _clear_record(conn, row)
-                        continue
-                    if path not in active:
-                        raise ApiError(
-                            "API_SOURCE_STALE", "源码范围在索引更新期间变化，请重新执行"
-                        )
+                    path = item["path"]
+                    targets.remove(path)
+                    row = conn.execute("SELECT record_id FROM gusen_source_record WHERE source_path=?", (path,)).fetchone()
                     if row is not None:
                         _clear_record(conn, row)
-                    _index_item(conn, workspace, item)
+                    _index_item(conn, workspace, item, scope)
+                    del item
+                # No authorized baseline record remains for these paths.
+                for path in targets:
+                    checkpoint()
+                    store._path(path)
+                    row = conn.execute("SELECT record_id FROM gusen_source_record WHERE source_path=?", (path,)).fetchone()
+                    if row is not None:
+                        _clear_record(conn, row)
                 conn.execute(
                     "UPDATE gusen_sync_state SET state_value=? WHERE state_key='generation'",
                     (generation,),
@@ -940,7 +1024,8 @@ def update(workspace, paths=None, *, repair_partial=False):
                     if _bill_routes_fingerprint(workspace) != bill_fingerprint:
                         raise ApiError("API_BILL_EXPORT_STALE", "单据导出在索引更新期间变化，请重试")
                     conn.execute("INSERT OR REPLACE INTO gusen_sync_state VALUES('billRoutesFingerprint',?)", (bill_fingerprint,))
-                if _scope_fingerprint(workspace) != scope_fingerprint:
+                if (_scope_fingerprint(workspace) != scope_fingerprint
+                        or _delta and _pull_catalog_fingerprint(workspace) != _delta.catalog):
                     raise ApiError(
                         "API_INDEX_SCOPE_STALE",
                         "索引更新期间平台或授权范围已变化，请重试",
@@ -950,8 +1035,7 @@ def update(workspace, paths=None, *, repair_partial=False):
                 count = conn.execute(
                     "SELECT COUNT(*) FROM gusen_source_record"
                 ).fetchone()[0]
-            publication_barrier()
-            os.replace(tmp, dest)
+            _publish_snapshot(tmp, dest, previous)
         finally:
             tmp.unlink(missing_ok=True)
     return {
@@ -1205,9 +1289,9 @@ def search_body(
         return result
 
 
-def read_source(workspace, path, offset=0, max_chars=12000):
+def read_source(workspace, path, offset=0, max_chars=12000, *, for_upload=False):
     _bound(max_chars, offset, 50000)
-    item = ApiStore(workspace).read(path)
+    item = ApiStore(workspace).read(path, for_upload=for_upload)
     if item["metadata"].get("sourceType") == "page":
         try:
             fmt = page_format(item)
@@ -1252,6 +1336,43 @@ def read_source(workspace, path, offset=0, max_chars=12000):
         "truncated": more,
         "nextOffset": offset + max_chars if more else None,
     }
+
+
+def read_procedure(workspace, data_source_id, procedure, fun_id, max_chars=12000):
+    """Read one exact procedure and bounded evidence, without opening an edit lease."""
+    with closing(_connection(workspace)) as conn:
+        conn.execute("BEGIN")
+        row = source_facts.exact_procedure(
+            conn, workspace["workspaceKey"], "api", data_source_id, procedure, fun_id
+        )
+        item = read_source(workspace, row["source_path"], max_chars=max_chars)
+        meta = item["metadata"]
+        alias = meta.get("procedureAliasId") or str(meta.get("subPath") or "").replace("/", ".") or meta.get("procedureId")
+        if (meta.get("sourceType") != "procedure" or meta.get("remoteDeleted")
+                or meta.get("dataSourceId") != data_source_id or meta.get("funId") != fun_id
+                or meta.get("procedureId") != row["source_id"] or alias != row["source_alias_id"]):
+            raise ApiError("API_IDENTITY_MISMATCH", "过程函数登记信息已变化，请核对本地索引")
+        calls = None
+        if row["status"] == "OK" and row["source_hash"] == item["sourceHash"]:
+            flags = conn.execute(
+                """SELECT EXISTS(SELECT 1 FROM gusen_invoke_call
+                                 WHERE target_alias_id=? AND target_fun_id=?) AS incoming,
+                          EXISTS(SELECT 1 FROM gusen_invoke_call WHERE source_record_id=?) AS outgoing,
+                          EXISTS(SELECT 1 FROM gusen_dynamic_call WHERE source_record_id=?) AS dynamic
+                   FROM source_body_content WHERE source_record_id=? AND json_pointer=''
+                     AND source_hash=? AND indexed_chars=total_chars""",
+                (alias, fun_id, row["record_id"], row["record_id"], row["record_id"], item["sourceHash"]),
+            ).fetchone()
+            if flags is not None:
+                calls = {key: bool(flags[key]) for key in ("incoming", "outgoing", "dynamic")}
+    # An incomplete body cannot establish that inheritance is inactive.
+    inactive = item["complete"] and inheritance_algorithms.project(item["content"], None)["status"] == "INACTIVE"
+    rules = source_facts.checkout_rule_files(workspace, workspace["providerSourceRoot"] / item["path"])
+    return {**item, "checkoutRuleFiles": rules, "procedureReview": {
+        "dataSourceId": data_source_id, "funId": fun_id, "alias": alias,
+        "matchesBaseline": item["baseHash"] == item["sourceHash"],
+        "inheritance": "INACTIVE" if inactive else "CHECK_REQUIRED", "indexedCalls": calls,
+    }}
 
 
 def _record(conn, path):

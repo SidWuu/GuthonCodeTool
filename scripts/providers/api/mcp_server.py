@@ -25,6 +25,9 @@ MAX_PENDING_TOOL_REQUESTS = 64
 S = {"type": "string", "maxLength": 4096}
 PATH = {"type": "string", "minLength": 1, "maxLength": 4096}
 UPLOAD_OPERATION_ID = {"type": "string", "pattern": UPLOAD_OPERATION_ID_PATTERN, "minLength": 32, "maxLength": 32}
+UPLOAD_HASHES = {"type": "object", "additionalProperties": {
+    "type": "string", "minLength": 64, "maxLength": 64, "pattern": SOURCE_HASH_PATTERN,
+}}
 LIMIT = {"type": "integer", "minimum": 1, "maximum": 100}
 OFFSET = {"type": "integer", "minimum": 0}
 CHARS = {"type": "integer", "minimum": 1, "maximum": 50000}
@@ -83,7 +86,17 @@ def _tool(
     }
 
 
+PROCEDURE_FIELDS = {**W, "dataSourceId": PATH, "procedure": PATH, "funId": PATH}
+PROCEDURE_READ = _tool(
+    "read_procedure",
+    "Read the first slice of one local procedure by dataSourceId, exact procedure ID or alias, and funId. "
+    "Includes procedureReview for baseline, inheritance and indexed calls. No lease. "
+    "Follow up on hits, null or CHECK_REQUIRED. Continue with the returned file identity and hash.",
+    {**PROCEDURE_FIELDS, "maxChars": CHARS}, list(PROCEDURE_FIELDS),
+)
+
 TOOLS = [
+    PROCEDURE_READ,
     _tool(
         "get_nexus_session",
         "核验对应工作区在 Nexus 后端中的谷神 API 登录状态。authenticated 为 false 表示该 Nexus 会话未登录。"
@@ -121,8 +134,8 @@ TOOLS = [
     ),
     _tool(
         "read_source",
-        "读取当前本地源码和文件字节哈希。",
-        {**P, "offset": OFFSET, "maxChars": CHARS},
+        "读取当前本地源码和文件字节哈希。上传审阅时传 forUpload=true，分页核对 sourceHash 和 reviewHash 一致。",
+        {**P, "offset": OFFSET, "maxChars": CHARS, "forUpload": {"type": "boolean"}},
         ["workspaceKey", "path"],
     ),
     _tool(
@@ -267,13 +280,11 @@ TOOLS.append(_tool("load_module_parameter", "按清单身份读取一个模块�
 SOURCE_UPLOAD_TOOLS = [
     _tool(
         "upload_sources",
-        "使用已登录的 Nexus 会话上传本批已审阅普通 API 源码。先核对目标及差异并取得用户授权；在调用前记录操作编号。中断时按原编号查回执和回读。",
+        "使用已登录的 Nexus 会话上传本批已审阅普通 API 源码。先核对目标及差异并取得用户授权，按路径传入已审阅的 expectedHashes 和 reviewHashes。调用前记录操作编号，中断时按原编号查回执和回读。",
         {
             **W, "operationId": UPLOAD_OPERATION_ID,
             "paths": {"type": "array", "minItems": 1, "maxItems": 200, "items": PATH},
-            "expectedHashes": {"type": "object", "additionalProperties": {
-                "type": "string", "minLength": 64, "maxLength": 64, "pattern": SOURCE_HASH_PATTERN,
-            }},
+            "expectedHashes": UPLOAD_HASHES, "reviewHashes": UPLOAD_HASHES,
             "confirm": {"type": "boolean", "enum": [True]}, "remark": S,
         },
         ["workspaceKey", "operationId", "paths", "expectedHashes", "confirm"],
@@ -328,7 +339,7 @@ WRITE_TOOLS = [
     ),
     _tool(
         "write_document",
-        "将指定哈希绑定预览写入本地源码并回读；可包含删除。",
+        "将指定哈希绑定预览写入本地源码并回读；可包含删除。成功后租约自动关闭，按原操作核验。",
         {**W, "leaseId": PATH, "previewId": PATH, "idempotencyKey": PATH},
         ["workspaceKey", "leaseId", "previewId", "idempotencyKey"],
         write=True,
@@ -568,6 +579,8 @@ def _batch_receipt(record, limit=10, offset=0):
 
 
 class ApiMcpServer:
+    provider_mode = "api"
+
     def __init__(self, home, version, *, enable_writes=True, enable_source_upload=False):
         self.home = Path(home).expanduser().resolve()
         self.version = version
@@ -638,9 +651,7 @@ class ApiMcpServer:
                     return _batch_receipt(source_batch.verify(workspace, args["operationId"]), limit or 10, offset)
                 if name == "get_source_batch_operation":
                     record = index.ApiStore(workspace).operation(args["operationId"])
-                    if record.get("kind") != "source-batch" or record.get("workspaceKey") != workspace["workspaceKey"]:
-                        raise ApiError("API_IDENTITY_MISMATCH", "操作不是当前项目的批量写入")
-                    return _batch_receipt(record, limit or 10, offset)
+                    return _batch_receipt(source_batch.batch_receipt(workspace, record), limit or 10, offset)
                 return _batch_receipt(source_batch.recover(workspace, args["operationId"], rollback=args.get("rollback", False), confirm=args.get("confirm", False)))
             lifecycle_actions = {"get_page_lifecycle_context": "context", "open_page_lifecycle_edit": "open", "preview_page_lifecycle": "preview",
                                  "apply_page_lifecycle": "apply", "get_page_lifecycle_operation": "status", "resume_page_lifecycle_operation": "resume", "list_page_lifecycle_operations": "history"}
@@ -682,9 +693,12 @@ class ApiMcpServer:
                 )
             if name == "list_sources":
                 return index.catalog(workspace, limit or 100, offset)
+            if name == "read_procedure":
+                return index.read_procedure(workspace, args["dataSourceId"], args["procedure"], args["funId"],
+                                            args.get("maxChars", 12000))
             if name == "read_source":
                 return index.read_source(
-                    workspace, path, offset, args.get("maxChars", 12000)
+                    workspace, path, offset, args.get("maxChars", 12000), for_upload=args.get("forUpload") is True
                 )
             if name == "get_source_context":
                 return index.context(workspace, path, limit or 20, offset)
@@ -811,7 +825,8 @@ class ApiMcpServer:
                         "coverage": "CURRENT_PLATFORM_RESPONSE",
                         "warnings": ["每次读取重新请求平台，分段期间菜单可能变化。"],
                     }
-                elif name == "platform_request":
+                elif name == "platform_request" and "truncated" in result:
+                    # A repeated key returns just the durable receipt, without the response body.
                     result = {**result, "complete": not result["truncated"]}
                 return result
             if name == "explain_table":
@@ -965,7 +980,9 @@ class ApiMcpServer:
         invocation_started = False
         try:
             args = params.get("arguments", {})
-            _validate(args, tool["inputSchema"])
+            from common.mcp_write_gate import check_write
+            args = check_write(self.home, self.provider_mode, tool["name"], args, params.get("_meta"),
+                               validate=lambda values: _validate(values, tool["inputSchema"]))
             invocation_started = True
             body = self._call(tool["name"], args)
             if len(json.dumps(body, ensure_ascii=False)) > MAX_RESULT_CHARS - 4096:
@@ -1007,6 +1024,10 @@ class ApiMcpServer:
                 operation_ok = body.get("state") == "SUCCEEDED"
             elif tool["name"] in {"upload_sources", "verify_source_upload"}:
                 operation_ok = body.get("complete") is True
+            elif tool["name"] in {"platform_request", "sync_database_structure", "create_procedure_function"}:
+                if body.get("stage") in {"REMOTE_REQUEST_STARTED", "UNKNOWN", "FAILED"}:
+                    operation_ok = False
+                    body = {**body, "complete": False}
             elif tool["name"] == "resume_document_operation":
                 operation_ok = body.get("phase") == "VERIFIED"
             envelope = {
@@ -1095,6 +1116,9 @@ def serve_stdio(
                     json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n"
                 )
                 output.flush()
+
+    if hasattr(server, "notify_tools_changed"):
+        server.notify_tools_changed = lambda: emit({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
 
     def done(future):
         try:

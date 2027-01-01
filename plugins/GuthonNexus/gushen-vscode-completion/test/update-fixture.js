@@ -28,6 +28,10 @@ function fixture(t, { legacyMac = false, builds, windowsArchive, version = '0.4.
   const names = { ...ASSETS, ...(legacyMac ? { macos: 'GuthonCodeTool-macos-arm64.zip' } : {}),
     ...(windowsArchive ? { windows: 'GuthonCodeTool-windows-x64.zip' } : {}) };
   const data = Object.fromEntries(Object.values(names).map(name => [name, Buffer.from('fixture-' + name)]));
+  data[ASSETS.script] = zip({
+    VERSION: version + '\n',
+    'BUILD_INFO.json': JSON.stringify({component:'tool-backend', buildId:builds?.tool || 'sha256:' + 'c'.repeat(64)}),
+  });
   if (windowsArchive) data[names.windows] = windowsArchive;
   data[ASSETS.nexus] = zip({
     'extension/package.json': JSON.stringify({ name: 'guthon-nexus-vscode', publisher: 'gushen-local', version: nexusVersion, engines: { vscode: '^1.75.0' } }),
@@ -43,6 +47,7 @@ function fixture(t, { legacyMac = false, builds, windowsArchive, version = '0.4.
     components: { tool: { version, pythonMinimum: '3.12' }, nexus: { version: nexusVersion, id: NEXUS_ID, vscodeEngine: '^1.75.0' }, bridge: { version, protocolVersion: 2 } },
     assets: Object.fromEntries(Object.entries(data).map(([name, bytes]) => [name, { size: bytes.length, sha256: hash(bytes) }])) };
   if (builds) {
+    catalog.components.tool.buildId = builds.tool;
     catalog.components.nexus.buildId = builds.nexus;
     catalog.components.bridge.buildId = builds.bridge;
   }

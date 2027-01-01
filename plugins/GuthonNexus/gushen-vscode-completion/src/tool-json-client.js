@@ -1,7 +1,7 @@
 const { spawn } = require('node:child_process');
 const { toolArguments } = require('./tool-runtime');
 const { StringDecoder } = require('node:string_decoder');
-const { requestTimeoutMs, requestKind } = require('./tool-process-client');
+const { requestTimeoutMs, requestKind, missingCapability } = require('./tool-process-client');
 
 function attachTransportMetadata(error, { code, dispatched, outcomeKnown }) {
   if (code && !error.code) error.code = code;
@@ -27,7 +27,7 @@ class ToolJsonClient {
     this.outputLabel = outputLabel;
   }
 
-  async run(workspaceKey, command, args = [], input, { onOutput, timeoutMs = requestTimeoutMs(command, args), queueTimeoutMs, token } = {}) {
+  async run(workspaceKey, command, args = [], input, { onOutput, timeoutMs = requestTimeoutMs(command, args), queueTimeoutMs, token, requiredCapability } = {}) {
     const tool = await this.getTool();
     if (!tool) {
       throw attachTransportMetadata(new Error('请先配置 GuthonCodeTool 运行模式和本地数据目录'), {
@@ -39,10 +39,12 @@ class ToolJsonClient {
     if (this.processClient) {
       const requestOptions = { onOutput, timeoutMs, queueTimeoutMs };
       if (token !== undefined) requestOptions.token = token;
+      if (requiredCapability) requestOptions.requiredCapability = requiredCapability;
       const payload = await this.processClient.request(tool, command, args, workspaceKey, input, requestOptions);
       if (payload?.ok !== true) throw payloadError(payload);
       return payload;
     }
+    if (requiredCapability) throw missingCapability();
     if (token?.isCancellationRequested) {
       throw attachTransportMetadata(new Error('已取消尚未执行的请求'), {
         code: 'TOOLHOST_CANCELLED_BEFORE_DISPATCH',

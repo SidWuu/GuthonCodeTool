@@ -16,6 +16,38 @@ function query(home,key,action='systems',input={}) {
     child.on('error',reject);child.on('exit',code=>code?reject(Error(err)):resolve(JSON.parse(out)));
   });
 }
+test('platform failures return only the original operation and safe dispatch evidence', async () => {
+  const { Readable } = require('node:stream');
+  const key = 'projects.fixture';
+  for (const [failure, expected] of [
+    [{ code: 'API_CONNECTION_FAILED', dispatched: true, outcomeKnown: true,
+       details: { operationId: 'b'.repeat(32), privateValue: 'not for MCP' } }, { operationId: 'b'.repeat(32) }],
+    [{ code: 'TOOLHOST_EXIT', dispatched: true, outcomeKnown: false }, { outcomeKnown: false }],
+    [{ code: 'QUEUE_FULL', dispatched: false, outcomeKnown: true }, { dispatched: false }],
+    [{ code: 'API_INPUT_INVALID', details: { operationId: 'not-an-id' } }, {}],
+  ]) {
+    let calls = 0;
+    const host = new McpSessionHost({ run: async () => {
+      calls++;
+      throw Object.assign(new Error('fixture'), failure);
+    } });
+    host.keys.add(key);
+    const body = { workspaceKey: key, action: 'platform-request',
+      input: { path: '/develop/example.htm', method: 'POST', confirm: true } };
+    const request = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), {
+      method: 'POST', url: '/mcp-api', headers: { authorization: 'Bearer ' + host.token },
+    });
+    let status, response;
+    await host.handle(request, {
+      writeHead(code) { status = code; },
+      end(raw) { response = JSON.parse(raw); },
+    });
+    assert.equal(status, 400);
+    assert.equal(calls, 1);
+    assert.deepEqual(response.error, { code: failure.code, message: 'fixture', ...expected });
+  }
+});
+
 test('independent Python process reuses only the matching Nexus session; logout and close invalidate access',async t=>{
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'guthon-session-test-'));let authenticated=true,calls=0;
   const host=new McpSessionHost({run:async(key,action)=>{calls++;if(!authenticated)throw Object.assign(Error('请登录'),{code:'API_LOGIN_REQUIRED'});return {key,action,systems:[{systemId:'A'}]};}});
@@ -148,7 +180,8 @@ print(json.dumps(fixtures))
     };
     const checked=await generateConfiguration({vscode,getTool:async()=>tool,workspaceKey:workspace.workspaceKey,
       selectWorkspace:async key=>{assert.equal(key,workspace.workspaceKey);return workspace;}});
-    assert.equal(checked.workspaceTools,61);
+    assert.equal(checked.workspaceTools,25);
+    assert.equal(checked.tools,41);
     assert.equal(checked.platformTools,true);
     const written=fs.readFileSync(path.join(opened,client.file),'utf8');
     assert.equal(written,preview);
@@ -163,7 +196,7 @@ print(json.dumps(fixtures))
     {jsonrpc:'2.0',method:'notifications/initialized'},
     {jsonrpc:'2.0',id:10,method:'tools/list'},
     ...fixtures.map(({workspaceKey},i)=>({jsonrpc:'2.0',id:i+2,method:'tools/call',params:{
-      name:'api_read_source',arguments:{workspaceKey,path:sourcePath},
+      name:'source_read',arguments:{workspaceKey,action:'read_source',args:{path:sourcePath}},
     }})),
   ];
   const result=execFileSync(server.command,server.args,{env,timeout:15000,encoding:'utf8',

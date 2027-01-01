@@ -1,5 +1,5 @@
 const path = require('node:path');
-const {decodeIdentity}=require('../source/virtual-fs');
+const {sourceFileWorkspace,virtualSourceIdentity}=require('../selector');
 const {
   resolveDialectFilter,
   filterItemsByDialect,
@@ -10,56 +10,61 @@ class PlatformReferences {
   constructor(api, options = {}) {
     this.api=api;
     this.cache=new Map();
+    this.getWorkspaces=options.getWorkspaces;
+    this.getToolHome=options.getToolHome;
     this.getWorkspaceRoot=options.getWorkspaceRoot || (() => '');
     this.getExplicitDialect=options.getExplicitDialect || (() => '');
   }
   workspace(document) {
     const uri=document?.uri;
     if(!uri)return undefined;
-    if(uri.scheme==='guthon-api-edit')return decodeIdentity(uri).workspaceKey;
+    const workspaces=this.getWorkspaces?.();
     if(uri.scheme==='file') {
+      // An ambiguous or missing registered root must not inherit a stale marker.
+      if(workspaces)return sourceFileWorkspace(workspaces,uri.fsPath);
       for(const [key,state] of this.api.editorState?.workspaces || [])
-        if(this.api.editorState.documentPath(key,state,document))return key;
+        if(this.api.editorState.documentPath(key,state,document))return {workspaceKey:key,root:state.root};
       const inferred=inferWorkspaceKeyFromPath(uri.fsPath);
-      if(inferred)return inferred;
+      return inferred ? {workspaceKey:inferred} : undefined;
     }
-    return undefined;
-  }
-  workspaceRoot(document, key) {
-    const effectiveKey=key ?? this.workspace(document);
-    if(effectiveKey) {
-      const state=this.api.editorState?.workspaces?.get(effectiveKey);
-      if(state?.root)return state.root;
-    }
-    const configured=this.getWorkspaceRoot(document, effectiveKey);
-    if(configured)return configured;
-    if(document?.uri?.scheme==='file' && document.uri.fsPath)return path.dirname(document.uri.fsPath);
-    return '';
+    const identity=virtualSourceIdentity(uri,this.getToolHome?.());
+    if(!identity)return;
+    if(!workspaces)return {...identity,root:this.api.editorState?.workspaces?.get(identity.workspaceKey)?.root};
+    return workspaces.find(w=>w.workspaceKey===identity.workspaceKey && (w.sourceMode || 'api')===identity.sourceMode);
   }
   dialectFilter(document, explicitDialect = '') {
-    const key=this.workspace(document) || '';
-    const root=this.workspaceRoot(document, key);
+    const workspace=this.workspace(document);
+    const key=workspace?.workspaceKey || '';
+    const root=workspace?.spaceRoot || workspace?.root || this.getWorkspaceRoot(document,key)
+      || (document?.uri?.scheme==='file' && document.uri.fsPath ? path.dirname(document.uri.fsPath) : '');
     if(!root)return null;
     const generation=key ? this.api.sourceTree?.indexGenerations?.get(key) : '';
     const explicit=explicitDialect || this.getExplicitDialect(document, key) || '';
     return resolveDialectFilter(root, key, explicit, {
       generation,
-      documentPath: document?.uri?.scheme==='file' ? document.uri.fsPath : '',
+      configuredVersion: workspace?.dialect?.source==='workspace-config' && workspace.dialect.confirmed
+        ? workspace.dialect.platformVersion : '',
+      allowDefault: !this.getWorkspaces,
     });
   }
   async data(document) {
-    const key=this.workspace(document);if(!key)return [];
+    const workspace=this.workspace(document);
+    if(!workspace || (workspace.sourceMode || 'api')!=='api')return [];
+    const {workspaceKey:key,root}=workspace;
     const generation=this.api.sourceTree.indexGenerations.get(key);
     const cached=this.cache.get(key);
     let promise;
-    if(cached && cached.generation===generation) {
+    if(cached && cached.root===root && cached.generation===generation) {
       promise=cached.promise;
     } else {
       promise=this.api.run(key,'reference',{kind:'api',limit:1000}).then(result=>result.items)
         .catch(error=>{if(this.cache.get(key)?.promise===promise)this.cache.delete(key);throw error;});
-      this.cache.set(key,{generation,promise});
+      this.cache.set(key,{root,generation,promise});
     }
     const items=await promise;
+    const current=this.workspace(document);
+    if(current?.workspaceKey!==key || current.root!==root || (current.sourceMode || 'api')!=='api'
+        || this.api.sourceTree.indexGenerations.get(key)!==generation)return [];
     const filter=this.dialectFilter(document);
     return filter?.active ? filterItemsByDialect(items, filter) : items;
   }

@@ -263,6 +263,7 @@ class McpSessionHost {
     if(request.method!=='POST' || request.url!=='/mcp-api' || request.headers.origin || request.headers.authorization!==`Bearer ${this.token}`) {
       request.resume();send(403,{error:{code:'API_MCP_SESSION_REJECTED',message:'MCP 会话请求未授权'}});return;
     }
+    let platformAction = false;
     try {
       const chunks=[];let size=0;
       for await(const chunk of request) {size+=chunk.length;if(size>1048576)throw new Error('MCP 请求过大');chunks.push(chunk);}
@@ -282,9 +283,20 @@ class McpSessionHost {
               throw Object.assign(new Error('上传需要已确认的精确路径、逐项哈希和原操作编号'), { code: 'API_INPUT_INVALID' });
           }
       }
+      platformAction = ['platform-request', 'sync-database', 'create-function'].includes(body.action);
       const result=await this.run(body.workspaceKey,body.action,body.input);
       send(200,{result});
-    } catch(error) {send(400,{error:{code:error.code || 'API_MCP_SESSION_FAILED',message:error.message}});}
+    } catch(error) {
+      const failure = {code:error.code || 'API_MCP_SESSION_FAILED',message:error.message};
+      if (platformAction) {
+        // ToolHost completing a command does not establish the platform outcome.
+        const id = error.details?.operationId;
+        if (typeof id === 'string' && /^[0-9a-f]{32}$/.test(id)) failure.operationId = id;
+        if (error.dispatched === false) failure.dispatched = false;
+        if (error.outcomeKnown === false) failure.outcomeKnown = false;
+      }
+      send(400,{error:failure});
+    }
   }
   remove(file) {
     try {const value=JSON.parse(fs.readFileSync(file,'utf8'));if(value.token===this.token)fs.unlinkSync(file);}

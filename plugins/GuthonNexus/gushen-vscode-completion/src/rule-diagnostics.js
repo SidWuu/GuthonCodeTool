@@ -1,4 +1,5 @@
 const path = require('node:path');
+const { workspaceIdentity } = require('./impact-panel');
 
 const COLLECTION_NAME = 'Guthon Rules';
 const VALID_LINT_STATUSES = new Set(['clean', 'warning', 'error', 'env-error', 'not-executed']);
@@ -317,9 +318,10 @@ function healthReportMarkdown({ workspaceKey, workspaceName = '', health = null,
 }
 
 class RuleDiagnosticsManager {
-  constructor({ vscode, runBackend, getWorkspace = async () => undefined, onHealthChange = () => {}, log = () => {} }) {
+  constructor({ vscode, runBackend, impactPanel, getWorkspace = async () => undefined, onHealthChange = () => {}, log = () => {} }) {
     this.vscode = vscode;
     this.runBackend = runBackend;
+    this.impactPanel = impactPanel;
     this.getWorkspace = getWorkspace;
     this.onHealthChange = onHealthChange;
     this.log = log;
@@ -328,9 +330,16 @@ class RuleDiagnosticsManager {
     this.statusBar.command = 'gushenCompletion.showProjectHealth';
     this.healthByWorkspace = new Map();
     this.lintByWorkspace = new Map();
+    this.bindings = new Map();
+    this.generation = 0;
     this.activeWorkspaceKey = '';
     this.activeWorkspaceName = '';
     this.disposed = false;
+    // Discovery is asynchronous. Stop old panel actions as soon as the home changes.
+    this.homeChange = vscode.workspace.onDidChangeConfiguration?.(event => {
+      if (!event.affectsConfiguration('gushenCompletion.toolHome')) return;
+      this.setActiveWorkspace(undefined, []);
+    });
   }
 
   _updateStatusBar(workspaceKey = this.activeWorkspaceKey, workspaceName = this.activeWorkspaceName) {
@@ -347,12 +356,27 @@ class RuleDiagnosticsManager {
     else this.statusBar.hide();
   }
 
-  setActiveWorkspace(workspace) {
+  setActiveWorkspace(workspace, workspaces) {
+    if (this.disposed) return;
     const key = workspace?.workspaceKey || '';
     const name = workspace?.name || workspace?.displayName || key;
-    if (key !== this.activeWorkspaceKey) {
+    const identity = workspaceIdentity(workspace);
+    // A command names one project. Only a full registry refresh can retire other keys.
+    const registry = workspaces && new Map(workspaces.map(item => [item.workspaceKey, workspaceIdentity(item)]));
+    const isCurrent = (id, binding) => id === key ? binding === identity : !registry || registry.get(id) === binding;
+    this.impactPanel?.closeStale(isCurrent);
+    if (key !== this.activeWorkspaceKey || identity !== this.bindings.get(key)) {
+      this.generation++;
       this.collection.clear();
     }
+    for (const [id, binding] of this.bindings) {
+      if (isCurrent(id, binding)) continue;
+      this.bindings.delete(id);
+      this.healthByWorkspace.delete(id);
+      this.lintByWorkspace.delete(id);
+      this.onHealthChange(id, undefined);
+    }
+    if (key) this.bindings.set(key, identity);
     this.activeWorkspaceKey = key;
     this.activeWorkspaceName = name;
     this._updateStatusBar(key, name);
@@ -374,16 +398,22 @@ class RuleDiagnosticsManager {
       this.setActiveWorkspace(null);
       return null;
     }
+    const started = this.generation;
     const workspace = options.workspace || await this.getWorkspace(workspaceKey);
-    const workspaceName = workspace?.name || workspace?.displayName || workspaceKey;
-    if (options.activate !== false) {
-      this.activeWorkspaceKey = workspaceKey;
-      this.activeWorkspaceName = workspaceName;
+    if (this.disposed || started !== this.generation || workspace?.workspaceKey !== workspaceKey) return null;
+    const workspaceName = workspace.name || workspace.displayName || workspaceKey;
+    if (options.activate !== false) this.setActiveWorkspace(workspace);
+    else {
+      const identity = workspaceIdentity(workspace);
+      if (this.bindings.has(workspaceKey) && this.bindings.get(workspaceKey) !== identity) return null;
+      this.bindings.set(workspaceKey, identity);
     }
+    const generation = this.generation;
     try {
       const args = options.includeLint === false ? ['--no-lint'] : [];
       const payload = await this.runBackend(workspaceKey, 'project-health', args);
-      if (this.disposed) return null;
+      if (this.disposed || generation !== this.generation) return null;
+      if (payload?.workspaceKey && payload.workspaceKey !== workspaceKey) return null;
       if (payload && typeof payload === 'object') {
         const merged = { ...payload, workspaceKey: payload.workspaceKey || workspaceKey };
         this.healthByWorkspace.set(workspaceKey, merged);
@@ -392,6 +422,7 @@ class RuleDiagnosticsManager {
         return merged;
       }
     } catch (error) {
+      if (this.disposed || generation !== this.generation) return null;
       this.log(`项目健康状态读取降级 · ${workspaceKey} · ${error.message}`);
       const fallback = {
         workspaceKey,
@@ -418,8 +449,12 @@ class RuleDiagnosticsManager {
     if (!workspaceKey) throw new Error('请先选择当前项目后再运行规范检查');
     const mode = options.mode === 'incremental' ? 'incremental' : 'full';
     const target = typeof options.target === 'string' ? options.target.trim() : '';
+    const started = this.generation;
     const workspace = options.workspace || await this.getWorkspace(workspaceKey);
-    const workspaceRoot = options.workspaceRoot || workspace?.root || '';
+    if (this.disposed || started !== this.generation || workspace?.workspaceKey !== workspaceKey) return;
+    this.setActiveWorkspace(workspace);
+    const generation = this.generation;
+    const workspaceRoot = options.workspaceRoot || workspace.root || '';
     const workspaceName = workspace?.name || workspace?.displayName || workspaceKey;
     const args = ['--format', 'json', '--mode', mode];
     if (target) args.push('--target', target);
@@ -446,13 +481,12 @@ class RuleDiagnosticsManager {
           reason: unsupported ? '当前后端版本暂不支持结构化 lint 命令，请更新 GuthonCodeTool' : error.message,
         }, workspaceKey);
       }
+      if (this.disposed || generation !== this.generation) return;
       this.log(`规范检查异常 · ${workspaceKey} · ${normalized.status} · ${normalized.reason || error.message}`);
     }
 
-    if (this.disposed) return normalized;
+    if (this.disposed || generation !== this.generation || normalized.workspaceKey !== workspaceKey) return;
     this.lintByWorkspace.set(workspaceKey, normalized);
-    this.activeWorkspaceKey = workspaceKey;
-    this.activeWorkspaceName = workspaceName;
 
     if (mode === 'full' || !target) {
       this.collection.clear();
@@ -494,12 +528,17 @@ class RuleDiagnosticsManager {
       this.vscode.window.showInformationMessage?.('请先选择当前项目');
       return undefined;
     }
+    const started = this.generation;
     const workspace = options.workspace || await this.getWorkspace(workspaceKey);
-    const workspaceName = workspace?.name || workspace?.displayName || workspaceKey;
+    if (this.disposed || started !== this.generation || workspace?.workspaceKey !== workspaceKey) return;
+    const workspaceName = workspace.name || workspace.displayName || workspaceKey;
+    this.setActiveWorkspace(workspace);
+    const generation = this.generation;
     const [health, governance] = await Promise.all([
-      this.refreshHealth(workspaceKey, { workspace }),
+      this.refreshHealth(workspaceKey, { workspace, activate: false }),
       this.readGovernanceStatus(workspaceKey),
     ]);
+    if (this.disposed || generation !== this.generation || !health) return;
     const lint = this.lintByWorkspace.get(workspaceKey) || null;
     const dialectLabel = formatDialectBadge(health?.dialect || governance?.dialect || lint?.dialect);
     const pendingCount = Number.isInteger(health?.pendingOperations?.count) ? health.pendingOperations.count : 0;
@@ -516,7 +555,7 @@ class RuleDiagnosticsManager {
       placeHolder: `方言 ${dialectLabel} · ${lintSummary}`,
       matchOnDescription: true,
     });
-    if (!selected) return undefined;
+    if (!selected || this.disposed || generation !== this.generation) return undefined;
     if (selected.action === 'lint-full') {
       return this.runWorkspaceLint(workspaceKey, { mode: 'full', workspace });
     }
@@ -531,15 +570,18 @@ class RuleDiagnosticsManager {
     }
     const content = healthReportMarkdown({ workspaceKey, workspaceName, health, governance, lint });
     const document = await this.vscode.workspace.openTextDocument({ language: 'markdown', content });
+    if (this.disposed || generation !== this.generation) return;
     return this.vscode.window.showTextDocument(document, { preview: true });
   }
 
   dispose() {
     this.disposed = true;
+    this.homeChange?.dispose();
     this.collection.dispose();
     this.statusBar.dispose();
     this.healthByWorkspace.clear();
     this.lintByWorkspace.clear();
+    this.bindings.clear();
   }
 }
 

@@ -254,12 +254,14 @@ function runProcess(command, args, { timeoutMs = 120000, ...options } = {}) {
   });
 }
 
-async function verifyExecutable(executablePath, expectedVersion, processRunner = runProcess) {
+async function verifyExecutable(executablePath, expectedVersion, processRunner = runProcess, expectedBuildId) {
   const versionResult = await processRunner(executablePath, ['version']);
-  const packagedVersion = normalizeVersion(JSON.parse(versionResult.stdout).version);
+  const identity = JSON.parse(versionResult.stdout);
+  const packagedVersion = normalizeVersion(identity.version);
   if (expectedVersion && packagedVersion !== expectedVersion) {
     throw new Error(`应用版本不一致：Release ${expectedVersion}，应用 ${packagedVersion}`);
   }
+  if (expectedBuildId && identity.buildId !== expectedBuildId) throw new Error('应用与发行清单的构建标识不一致');
   const selfTestHome = fs.mkdtempSync(path.join(os.tmpdir(), 'guthon-update-test-'));
   try {
     await processRunner(executablePath, ['self-test', '--home', selfTestHome]);
@@ -281,9 +283,12 @@ async function installRelease({
   bundledTrustFile,
   trustStorageRoot = storageRoot,
   alreadyLocked = false,
+  expectedBuildId,
+  activeToolPath,
 }) {
   if (!alreadyLocked) return withUpdateLock(storageRoot, () => installRelease({
-    release, storageRoot, platform, arch, onProgress, processRunner, downloader, requester, bundledTrustFile, trustStorageRoot, alreadyLocked: true,
+    release, storageRoot, platform, arch, onProgress, processRunner, downloader, requester, bundledTrustFile, trustStorageRoot,
+    expectedBuildId, activeToolPath, alreadyLocked: true,
   }));
   normalizeVersion(release.version);
   const assetName = assetNameFor(platform, arch, release);
@@ -318,7 +323,10 @@ async function installRelease({
   const runtimeRoot = path.join(storageRoot, 'runtime');
   const unique = `${process.pid}-${crypto.randomUUID()}`;
   const archivePath = path.join(downloadDir, `${release.version}-${unique}-${assetName}.part`);
-  const finalDir = path.join(runtimeRoot, release.version);
+  const versionDir = path.join(runtimeRoot, release.version);
+  // A same-version update must leave the current launcher and its dependencies usable for rollback.
+  const finalDir = activeToolPath && !path.relative(versionDir, path.dirname(activeToolPath))
+    ? path.join(runtimeRoot, `${release.version}-${expectedHash.slice(0, 16)}`) : versionDir;
   const stagingDir = path.join(runtimeRoot, `.${release.version}-${unique}.staging`);
   const installedExecutable = path.join(
     finalDir,
@@ -328,7 +336,7 @@ async function installRelease({
     onProgress('验证已下载版本');
     try {
       if (await sha256Stream(installedExecutable) !== expectedHash) throw new Error('已安装文件 SHA-256 不匹配');
-      await verifyExecutable(installedExecutable, release.version, processRunner);
+      await verifyExecutable(installedExecutable, release.version, processRunner, expectedBuildId);
       return {
         version: release.version,
         toolPath: installedExecutable,
@@ -380,7 +388,7 @@ async function installRelease({
     if (platform === 'darwin') fs.chmodSync(executablePath, 0o755);
 
     onProgress('核对版本并运行新版本自检');
-    await verifyExecutable(executablePath, release.version, processRunner);
+    await verifyExecutable(executablePath, release.version, processRunner, expectedBuildId);
     if (fs.existsSync(finalDir)) {
       recoveryPath = path.join(runtimeRoot, `.${release.version}-${unique}.recovery`);
       fs.renameSync(finalDir, recoveryPath);
@@ -441,8 +449,8 @@ async function rollbackPackagedTool({ storageRoot, extensionPath, state, current
     throw new Error('确认期间更新状态已变化，请重新发起回退');
   }
   await verifyExecutable(state.previousPath, state.previousVersion);
-  await stopTool();
   const currentVersion = await detectCurrentVersion(extensionPath, storageRoot, currentPath);
+  await stopTool();
   await switchPackagedTool(storageRoot, {
     activeVersion: state.previousVersion, activePath: state.previousPath,
     previousVersion: currentVersion, previousPath: currentPath,
@@ -455,47 +463,72 @@ function versionCachePath(storageRoot, resolvedPath) {
   return path.join(storageRoot, 'version-cache', `${key}.json`);
 }
 
-function cacheDetectedVersion(storageRoot, resolvedPath, stats, version) {
+function cacheDetectedVersion(storageRoot, resolvedPath, stamp, identity) {
   const target = versionCachePath(storageRoot, resolvedPath);
   const temporary = `${target}.${process.pid}-${crypto.randomUUID()}.tmp`;
   try {
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(temporary, JSON.stringify({ path: resolvedPath, size: stats.size, mtimeMs: stats.mtimeMs, version }));
+    fs.writeFileSync(temporary, JSON.stringify({ path: resolvedPath, stamp, ...identity }));
     fs.renameSync(temporary, target);
   } catch {
     // Probe caches must not overwrite application update/rollback state.
   } finally { fs.rmSync(temporary, {force:true}); }
 }
 
-async function detectCurrentVersion(extensionPath, storageRoot, toolPath, processRunner = runProcess) {
-  if (!toolPath) return readBundledVersion(extensionPath);
+function applicationStamp(file) {
+  const stamp = stat => [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+  const parts = [stamp(fs.statSync(file, {bigint:true}))];
+  // In a Windows onedir bundle the launcher and its identity files are independent.
+  if (path.extname(file).toLowerCase() === '.exe') {
+    for (const name of ['VERSION', 'BUILD_INFO.json']) {
+      const stat = fs.statSync(path.join(path.dirname(file), '_internal', name), {bigint:true, throwIfNoEntry:false});
+      parts.push(stat ? stamp(stat) : '-');
+    }
+  }
+  return parts.join('|');
+}
+
+function backendIdentity(value) {
+  const identity = { version: normalizeVersion(value.version) };
+  if (value.buildId !== undefined && value.buildId !== 'unavailable') {
+    if (typeof value.buildId !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(value.buildId)) throw new Error('应用构建标识无效');
+    identity.buildId = value.buildId;
+  }
+  return identity;
+}
+
+async function detectCurrentBackend(extensionPath, storageRoot, toolPath, processRunner = runProcess) {
+  if (!toolPath) return {version:readBundledVersion(extensionPath)};
   if (!fs.existsSync(toolPath)) throw new Error('当前应用路径不存在，无法探测版本');
-  const stats = fs.statSync(toolPath);
   const resolved = path.resolve(toolPath);
-  // 探测要启动一次应用；命中持久化结果时不再为每次窗口重载重复启动。
-  let detected;
-  try { detected = JSON.parse(fs.readFileSync(versionCachePath(storageRoot, resolved), 'utf8')); }
-  catch { /* A missing or invalid cache requires a fresh executable probe. */ }
-  if (detected && detected.path === resolved && detected.version
-    && detected.size === stats.size && detected.mtimeMs === stats.mtimeMs) {
-    return normalizeVersion(detected.version);
+  const stamp = applicationStamp(resolved);
+  try {
+    const cached = JSON.parse(fs.readFileSync(versionCachePath(storageRoot, resolved), 'utf8'));
+    if (cached?.path === resolved && cached.stamp === stamp) return backendIdentity(cached);
+  } catch { /* Re-probe missing or unreadable cache entries. */ }
+
+  // Share concurrent probes only. A later check must consult the current file generation.
+  const key = JSON.stringify([storageRoot, resolved, stamp]);
+  if (versionCache.has(key)) return versionCache.get(key);
+  const probe = (async () => {
+    const result = await processRunner(toolPath, ['version']);
+    const identity = backendIdentity(JSON.parse(result.stdout));
+    if (applicationStamp(resolved) !== stamp) throw new Error('探测期间应用已改变');
+    cacheDetectedVersion(storageRoot, resolved, stamp, identity);
+    return identity;
+  })().catch(error => {
+    throw new Error(`无法探测当前应用版本，请检查应用后重试：${error.message}`);
+  });
+  versionCache.set(key, probe);
+  try {
+    return await probe;
+  } finally {
+    versionCache.delete(key);
   }
-  const cacheKey = `${resolved}:${stats.size}:${stats.mtimeMs}`;
-  if (!versionCache.has(cacheKey)) {
-    versionCache.set(cacheKey, (async () => {
-      let version;
-      try {
-        const result = await processRunner(toolPath, ['version']);
-        version = normalizeVersion(JSON.parse(result.stdout).version);
-      } catch (error) {
-        versionCache.delete(cacheKey);
-        throw new Error(`无法探测当前应用版本，请检查应用后重试：${error.message}`);
-      }
-      cacheDetectedVersion(storageRoot, resolved, stats, version);
-      return version;
-    })());
-  }
-  return versionCache.get(cacheKey);
+}
+
+async function detectCurrentVersion(...args) {
+  return (await detectCurrentBackend(...args)).version;
 }
 
 module.exports = {
@@ -503,6 +536,7 @@ module.exports = {
   UPDATE_SOURCES,
   assetNameFor,
   compareVersions,
+  detectCurrentBackend,
   detectCurrentVersion,
   fetchLatestRelease,
   installRelease,

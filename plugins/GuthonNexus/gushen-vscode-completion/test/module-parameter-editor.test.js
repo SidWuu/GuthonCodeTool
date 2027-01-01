@@ -32,7 +32,8 @@ test('uncertain local save keeps the editor guarded instead of resending',async(
 function uploadFixture(...answers){
  const calls=[],reports=[],summaries=[],plan={planId:'id',planHash:'hash',items:[{path:'p',systemId:'A',configId:'C',name:'参数',diff:'-1\n+2',checkoutRequired:true}]};
  const vscode={window:{showWarningMessage:async(...args)=>{calls.push(['confirm',...args]);return answers.shift();},showInformationMessage:async()=>{}}};
- const ui={status:async()=>({files:[{path:'p',sourceType:'module-parameter',state:'MODIFIED'}]}),openReadonly:async(...args)=>reports.push(args),
+ const ui={workspaces:new Map([['projects.A',{sourceUpload:{enabled:true}}]]),
+  status:async()=>({files:[{path:'p',sourceType:'module-parameter',state:'MODIFIED'}]}),openReadonly:async(...args)=>reports.push(args),
   showResult:(_key,title,lines)=>summaries.push([title,...lines].join('\n')),setIndexResult(){},updateScm:async()=>calls.push(['scm'])};
  const run=async(key,action,input)=>{calls.push([action,input]);if(input.action==='preview')return plan;return {operationId:'id',stage:'REMOTE_READBACK_VERIFIED',results:[{path:'p',stage:'REMOTE_READBACK_VERIFIED'}],index:{complete:true}};};
  const controller=new ModuleParameterEditor({vscode,ui,run,editorState:{flush:async()=>calls.push(['flush'])}});
@@ -93,7 +94,8 @@ function lazyFixture(){
  const calls=[],documents=[],shown=[];
  const selector={systemId:'A',configId:'demo',snapshotPath:'systems/A/module-parameters/demo.json'};
  const vscode={workspace:{textDocuments:documents},window:{showTextDocument:async doc=>{shown.push(doc);return {document:doc};},showInformationMessage:async message=>calls.push({message})}};
- const ui={ensureWorkspace:async()=>{},setIndexResult(){},updateScm:async()=>{},status:async()=>({files:[]})};
+ const ui={workspaces:new Map([['projects.A',{sourceUpload:{enabled:true}}]]),
+  ensureWorkspace:async()=>{},setIndexResult(){},updateScm:async()=>{},status:async()=>({files:[]})};
  const virtualFs={openEditor:async id=>{const doc={uri:uriFor({Uri:{from:value=>({...value,toString(){return JSON.stringify(value);}})}},id),isDirty:false,getText:()=>'{"draft":1}'};documents.push(doc);return {document:doc};}};
  const run=async(key,action,input)=>{calls.push({key,action,input});return {path:selector.snapshotPath,complete:true,index:{complete:true}};};
  const controller=new ModuleParameterEditor({vscode,run,ui,virtualFs,editorState:{flush:async()=>{}}});

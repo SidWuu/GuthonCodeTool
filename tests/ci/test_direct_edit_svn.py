@@ -72,6 +72,33 @@ class DirectEditSvnTest(WorkspaceCase):
         self.assertFalse(result.get("failures"), result)
         self.path = self.checkout / self.relative
 
+    def test_exact_procedure_review_checks_identity_rules_and_changed_bytes(self):
+        from providers.svn.nexus import page_nodes, source_queries
+
+        def read(**opts):
+            return source_queries.read_exact_procedure(
+                self.workspace, **{"procedure": "pkg", "data_source_id": "DS", "fun_id": "save", **opts})
+
+        result = read()
+        path = Path(result["absolutePath"])
+        self.assertEqual(result["content"], path.read_text(encoding="utf-8"))
+        self.assertEqual(result["checkoutRuleFiles"], [])
+        self.assertTrue(result["procedureReview"]["matchesBaseline"])
+        self.assertEqual(read(max_chars=1)["procedureReview"]["inheritance"], "CHECK_REQUIRED")
+        self.assertEqual(read(fun_id="inherit")["procedureReview"]["inheritance"], "CHECK_REQUIRED")
+        for invalid in ({"procedure": "pg"}, {"data_source_id": "other"}, {"fun_id": "missing"}):
+            with self.assertRaises(page_nodes.PageIndexError):
+                read(**invalid)
+        rule = path.with_name("AGENTS.override.md")
+        rule.write_text("nested", encoding="utf-8")
+        self.assertEqual(read()["checkoutRuleFiles"], [rule.relative_to(self.checkout).as_posix()])
+        with patch.object(checkout, "svn_info", return_value={"revision": "99"}):
+            with self.assertRaisesRegex(page_nodes.PageIndexError, "revision"):
+                read()
+        path.write_text(result["content"] + "// edit", encoding="utf-8")
+        with self.assertRaisesRegex(page_nodes.PageIndexError, "changed"):
+            read()
+
     def test_mcp_page_structure_initializes_empty_product_events(self):
         path = self.checkout / "systems/SYS/pages/PG.json"
         with legacy_source.index_connection(self.workspace, action="fixture", readonly=True) as conn:
@@ -84,42 +111,83 @@ class DirectEditSvnTest(WorkspaceCase):
                        "params": {"protocolVersion": "2025-06-18"}})
         server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
-        def call(action, **arguments):
+        def call(name, **arguments):
             return server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                                  "params": {"name": "svn_" + action,
+                                  "params": {"name": name,
                                              "arguments": {"workspaceKey": self.workspace["workspaceKey"],
                                                            **arguments}}})["result"]["structuredContent"]
 
         before = path.read_bytes()
-        opened = call("open_page_structure_edit", **identity)["data"]
+        opened = call("source_prepare", action="open_page_structure_edit", args=identity)["data"]
         request = {"editToken": opened["editToken"]}
         operations = [{"kind": "event", "ownerPointer": "/pageSetup", "eventType": "pageEvents",
                        "eventName": name, "content": "projectEvent();"} for name in (
                            "onOpenScript", "onShowScript", "onCreateScript", "onBeforeWinCloseScript")]
         for op in operations[2:]:
-            rejected = call("preview_page_structure", **request, operations=[op])
+            rejected = call("svn_page_preview", action="preview_page_structure",
+                            args={**request, "operations": [op]})
             self.assertFalse(rejected["ok"], rejected)
             self.assertIn("without inheritance markers", rejected["error"]["message"])
         for op in operations[:2]:
             pointer = "/pageSetup/pageEvents/" + op["eventName"]
-            inherited = call("read_inherited_source", **identity, sourceType="page", jsonPointer=pointer)["data"]
+            inherited = call("source_read", action="read_inherited_source",
+                             args={**identity, "sourceType": "page", "jsonPointer": pointer})["data"]
             self.assertEqual(("ACTIVE", ""), (inherited["inheritanceStatus"], inherited["effective"]["content"]))
 
         request["operations"] = operations[:2]
-        preview = call("preview_page_structure", **request)["data"]
+        preview = call("svn_page_preview", action="preview_page_structure", args=request)["data"]
         self.assertEqual(before, path.read_bytes())
-        saved = call("update_page_structure", **request, idempotencyKey="first-project-events")["data"]
+        saved = call("svn_update_page_structure", **request, idempotencyKey="first-project-events")["data"]
         self.assertTrue(saved["localVerificationComplete"], saved)
         self.assertEqual(preview["candidateSourceHash"], saved["afterHash"])
         for op in operations[:2]:
             pointer = "/pageSetup/pageEvents/" + op["eventName"]
-            reread = call("read_inherited_source", **identity, sourceType="page", jsonPointer=pointer)["data"]
+            reread = call("source_read", action="read_inherited_source",
+                             args={**identity, "sourceType": "page", "jsonPointer": pointer})["data"]
             self.assertEqual(("INACTIVE", "projectEvent();", saved["afterHash"]),
                              (reread["inheritanceStatus"], reread["projectOriginal"]["content"],
                               reread["project"]["sourceHash"]))
         setup = json.loads(before)["pageSetup"]
         setup["pageEvents"].update(onOpenScript="projectEvent();", onShowScript="projectEvent();")
         self.assertEqual(setup, json.loads(path.read_bytes())["pageSetup"])
+
+    def test_permission_revoked_during_svn_revalidation_prevents_dispatch(self):
+        from common import config_store
+        from providers.svn.nexus import scm
+
+        self.workspace["svn"]["username"] = "fixture"
+        self.path.write_text("return 'still local';\n", encoding="utf-8")
+        local_before_review = self.path.read_bytes()
+        session = scm.ensure_review_session(self.workspace)["sessionId"]
+        review = scm.preview(self.workspace, action="platform-save", session_id=session)
+        candidate, = review["candidates"]
+        validate = scm._revalidate_selected
+        remote = scm.run_remote_svn
+        attempts = []
+
+        def revoke_after_check(*args, **kwargs):
+            result = validate(*args, **kwargs)
+            def revoke(doc):
+                doc["workspaces"][self.workspace["workspaceKey"]]["sourceUpload"] = {"enabled": False}
+            config_store.mutate(self.home, revoke)
+            return result
+
+        def guard(args, *rest, **kwargs):
+            if args[0] == "commit":
+                attempts.append(args[0])
+                raise AssertionError("commit after revocation")
+            return remote(args, *rest, **kwargs)
+
+        with (patch.object(scm, "_revalidate_selected", revoke_after_check),
+              patch.object(scm, "run_remote_svn", guard),
+              self.assertRaisesRegex(SystemExit, "已关闭源码上传")):
+            scm.platform_save(self.workspace, session_id=session, selection_token=review["selectionToken"],
+                              candidate_ids=[candidate["id"]], message="fixture")
+        self.assertEqual(attempts, [])
+        self.assertEqual(self.path.read_bytes(), local_before_review)
+        receipt = scm._platform_state(self.workspace)
+        self.assertFalse(receipt["outcomeUncertain"])
+        self.assertEqual(receipt["remainingFiles"], [self.relative.as_posix()])
 
     def test_registered_file_refresh_and_index_visibility_including_no_diff(self):
         initial = self.path.read_bytes()

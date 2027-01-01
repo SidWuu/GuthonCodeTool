@@ -13,7 +13,7 @@
 
 ## 开始使用
 
-安装 GuthonCodeTool 和 Nexus，在 IDE 打开开发目录（默认可命名为 `var`），从 Nexus 完成初始化。添加项目时，按项目实际来源选择 API、SVN 或 DATABASE，配置连接和同步范围，再更新源码建立索引。网页辅助和团队治理可按需安装。安装和日常操作见[使用手册](docs/GuthonCodeTool_使用手册.html)，各模式的能力和限制见[全功能说明](docs/GuthonCodeTool_全功能说明.html)。
+安装 GuthonCodeTool 和 Nexus，在 IDE 打开开发目录（默认可命名为 `var`），在 Nexus 核对目录与团队要求。选“初始化并添加项目”后，按项目实际来源选择 API、SVN 或 DATABASE，登录并选择范围，再点“保存并更新源码”建立索引。已有数据目录可直接连接，受管目录需完成团队规则和门禁检查。网页辅助可按需安装。安装和日常操作见[使用手册](docs/GuthonCodeTool_使用手册.html)，各模式的能力和限制见[全功能说明](docs/GuthonCodeTool_全功能说明.html)。
 
 ## 开发与维护
 
@@ -24,9 +24,9 @@
 
 ### 合并前回归
 
-[Pre-merge 工作流](.github/workflows/regression.yml) 在 PR 与合并队列运行 `Regression gate`。保护目标分支时，将该任务设置为必需状态检查。工作流运行公开 Python 回归集、源码和 zipapp 冒烟、Nexus 与 Bridge 测试，以及生成资源和文档校验。
+[Pre-merge 工作流](.github/workflows/regression.yml) 在 PR 与合并队列运行 `Regression gate`。保护目标分支时，将该任务设置为必需状态检查。Linux 上并行运行 Python 回归、Nexus、Bridge 和冒烟检查。四组全部通过后，`Regression gate` 才会通过。冒烟组同时检查改动、命令和文档，Nexus 组核对生成资源。Windows 原生检查单独报告。
 
-本地从仓库根运行 `PYTHONPATH=scripts .venv/bin/python -m unittest discover -s tests/ci -v`。测试需要 Git、`svn` 和 `svnadmin`，使用临时数据目录、本地 SVN 仓库和模拟数据库响应。其他 `tests/` 内容保留为本机历史测试，可独立运行调查旧行为。共享回归用例放在 `tests/ci/`，使用可从干净检出重建的夹具。
+本地从仓库根运行 `PYTHONPATH=scripts .venv/bin/python tests/ci/run_parallel.py` 可按模块并行执行 Python 测试。排查时用 `PYTHONPATH=scripts .venv/bin/python -m unittest discover -s tests/ci -v` 串行复现。测试需要 Git、`svn` 和 `svnadmin`，使用临时数据目录、本地 SVN 仓库和模拟数据库响应。其他 `tests/` 内容保留为本机历史测试，可独立运行调查旧行为。共享回归用例放在 `tests/ci/`，使用可从干净检出重建的夹具。
 
 ## 文档
 

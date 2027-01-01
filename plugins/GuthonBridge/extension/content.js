@@ -39,7 +39,10 @@ function blockSyntheticClick(event) {
   if (!event.isTrusted && event.target?.closest?.('[id^="guthon-bridge-"]')) event.stopImmediatePropagation();
 }
 function handleQuickShortcut(event) {
-  if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey && String(event.key || '').toUpperCase() === 'G') {
+  // Option can change the generated character on macOS. A held key toggles only once.
+  if (event.repeat || event.isComposing || !event.isTrusted) return;
+  const isG = event.code === 'KeyG' || String(event.key || '').toUpperCase() === 'G';
+  if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey && isG) {
     event.preventDefault();
     const next = { ...currentUiPrefs, toolbarHidden: !currentUiPrefs.toolbarHidden };
     applyUiPrefs(next);

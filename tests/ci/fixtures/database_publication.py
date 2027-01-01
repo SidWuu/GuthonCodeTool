@@ -77,7 +77,26 @@ def setup(home, ordinary_page_alias=None, empty_procedure=False, first_page_type
     print(json.dumps(gusen_hub.workspace_summary(gusen_hub.load_config(), workspace)))
 
 
-def refresh(home):
+def sync_snapshot(home):
+    """Simulate another developer's saved version in this independent checkout."""
+    update = json.load(sys.stdin)
+    config = gusen_hub.load_config()
+    workspace = gusen_hub.resolve_workspace(config, update["workspaceKey"])
+    scope = legacy_source.resolve_system_scope(None, config, "", workspace, allow_remote=False)
+    file = home / {"FN-ROW": "database-fixture.json", "PG-FORM": "PG-FORM.json",
+                   "PG-SERVICE": "PG-SERVICE.json"}[update["sourceId"]]
+    row = json.loads(file.read_text(encoding="utf-8"))
+    assert row["source_id"] == update["sourceId"]
+    row.update(source_content=update["content"], version_mac=update["version"])
+    with closing(legacy_source.connect_index_for_workspace(workspace)) as conn, conn:
+        with legacy_source.source_transaction(conn, workspace):
+            legacy_source.upsert_source(conn, row, workspace["layer"], workspace["scopeId"],
+                                        workspace["projectId"], workspace["config"], scope, workspace=workspace)
+    file.write_text(json.dumps(row), encoding="utf-8")
+    print(json.dumps({"version": row["version_mac"]}))
+
+
+def refresh(home, *, shared=False):
     evidence = json.load(sys.stdin)
     config = gusen_hub.load_config()
     workspace = gusen_hub.resolve_workspace(config, evidence["workspaceKey"])
@@ -85,11 +104,16 @@ def refresh(home):
     is_page = identity["source_table"] == "page"
     row_file = f"{identity['source_id']}.json" if is_page else "database-fixture.json"
     row = json.loads((home / row_file).read_text(encoding="utf-8"))
+    if shared:
+        row.update(source_content=evidence["shared"]["content"], version_mac=evidence["shared"]["version"])
+        assert evidence["version"] == row["version_mac"]
+        (home / row_file).write_text(json.dumps(row), encoding="utf-8")
     remote = MagicMock()
     cursor = remote.cursor.return_value.__enter__.return_value
     cursor.fetchall.return_value = [row]
     # The populated procedure fixture also exercises a differing database version.
-    assert evidence["version"] == ("page-v2" if is_page else "native-v2")
+    if not shared:
+        assert evidence["version"] == ("page-v2" if is_page else "native-v2")
     version = evidence["version"] if is_page else row["version_mac"]
     with (patch.object(legacy_source, "resolve_datasource", return_value=("", {})),
           patch.object(legacy_source, "db_connect", return_value=nullcontext(remote)),
@@ -122,7 +146,9 @@ if __name__ == "__main__":
     action, root = sys.argv[1:]
     home = Path(root).resolve()
     with runtime_home_context(home):
-        if action == "setup-aliased":
+        if action == "refresh-shared":
+            refresh(home, shared=True)
+        elif action == "setup-aliased":
             setup(home, ordinary_page_alias="fixture.form")
         elif action == "setup-empty-procedure":
             setup(home, empty_procedure=True)
@@ -131,4 +157,4 @@ if __name__ == "__main__":
         elif action in {"setup-first-form", "setup-first-dialog"}:
             setup(home, first_page_type=3 if action == "setup-first-dialog" else 1)
         else:
-            {"setup": setup, "refresh": refresh}[action](home)
+            {"setup": setup, "refresh": refresh, "sync-snapshot": sync_snapshot}[action](home)

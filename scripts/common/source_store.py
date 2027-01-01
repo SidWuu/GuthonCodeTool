@@ -33,6 +33,21 @@ def _target_root(workspace, regular_file):
     return workspace["readonlyDir"].resolve()
 
 
+def _remove_empty_directory(path):
+    if path.is_dir() and not is_directory_link(path) and not any(path.iterdir()):
+        path.rmdir()
+
+
+def _remove_new_checkout_folders(root, target, entry):
+    # The file may already have been restored on a previous attempt.
+    folder = target.parent
+    if folder == root or entry["existed"] or not entry.get("newCheckout"):
+        return
+    _remove_empty_directory(folder)
+    if entry["newCheckout"] == "scripts" and folder.name == "scripts" and folder.parent != root:
+        _remove_empty_directory(folder.parent)
+
+
 def _restore(workspace, directory, journal):
     conflicts = {}
     for entry in reversed(journal["paths"]):
@@ -56,17 +71,37 @@ def _restore(workspace, directory, journal):
             if target not in conflicts:
                 try:
                     _restore_checkout_file(directory, entry, target, backup)
+                    _remove_new_checkout_folders(root, target, entry)
                 except (ValueError, OSError) as error:
                     conflicts[target] = error
             continue
         has_backup = os.path.lexists(backup)
         if has_backup or not entry["existed"]:
-            if target.is_symlink():
+            if workspace.get("databaseCheckout") and not regular_file and not entry.get("allowLink"):
+                # Older releases journaled a whole new directory. No hashes
+                # prove which files can be removed or regenerated on retry.
+                if not is_directory_link(target):
+                    _remove_empty_directory(target / "scripts")
+                    _remove_empty_directory(target)
+                if os.path.lexists(target):
+                    conflicts[target] = ValueError(f"旧版源码事务无法核实目录内容，已保留文件和事务备份，请人工核对：{target}")
+                    continue
+            elif target.is_symlink():
                 target.unlink()
             elif os.name == "nt" and os.path.isjunction(target):
                 target.rmdir()
             elif target.exists() and regular_file:
-                target.unlink()
+                # Leave the current generation in place until its backup can replace it.
+                if not has_backup:
+                    target.unlink()
+            elif workspace.get("databaseCheckout") and target.exists():
+                # A restored procedure alias can have empty package directories.
+                for child in target.iterdir():
+                    _remove_empty_directory(child)
+                _remove_empty_directory(target)
+                if target.exists() and has_backup:
+                    conflicts[target] = ValueError(f"恢复时检测到新的本地修改，已保留目录和事务备份，请人工核对：{target}")
+                    continue
             elif target.exists():
                 shutil.rmtree(target)
         if has_backup:
@@ -158,7 +193,7 @@ def _matches_locked_projection(workspace, path, content):
         return False
 
 
-def update_checkout_file(path, content, *, expected_stamp=_NO_STAMP_CHECK):
+def update_checkout_file(path, content, *, expected_stamp=_NO_STAMP_CHECK, created_root=None):
     """Keep the original in place until the staged replacement succeeds."""
     active = _ACTIVE.get()
     if not active or not active["workspace"].get("databaseCheckout"):
@@ -197,6 +232,8 @@ def update_checkout_file(path, content, *, expected_stamp=_NO_STAMP_CHECK):
         path.parent.mkdir(parents=True, exist_ok=True)
     entry = {"target": str(path), "backup": backup.name, "existed": stamp is not None,
              "checkoutFile": True, "newHash": hashlib.sha256(content).hexdigest() if content is not None else None}
+    if created_root is not None:
+        entry["newCheckout"] = path.parent.relative_to(created_root).as_posix()
     _append_entry(active, entry)
 
     def apply():
@@ -243,18 +280,25 @@ def _restore_checkout_file(directory, entry, target, backup):
 
 
 def prepare_path(path, *, allow_link=False, regular_file=False):
+    """Return whether the path is covered by a source transaction."""
     active = _ACTIVE.get()
     if active is None:
-        return
+        return False
     path = Path(path)
     path = path.parent.resolve() / path.name if allow_link else path.resolve()
     root = _target_root(active["workspace"], regular_file)
     if path == root or not path.is_relative_to(root):
         raise ValueError("Source update path is outside the selected readonly mirror")
     if path in active["prepared"]:
-        return
+        return True
     name = f"backup-{len(active['journal']['paths'])}"
     entry = {"target": str(path), "backup": name, "existed": os.path.lexists(path)}
+    if active["workspace"].get("databaseCheckout") and not regular_file and not allow_link:
+        if entry["existed"]:
+            raise ValueError(f"DATABASE 目标目录已被占用：{path}")
+        # A directory entry would let an older reader delete unrelated files.
+        # New checkout files are journaled individually by update_checkout_file.
+        return True
     if entry["existed"]:
         linked = is_directory_link(path)
         if (linked and not allow_link) or (not linked and not (path.is_file() if regular_file else path.is_dir())):
@@ -263,10 +307,15 @@ def prepare_path(path, *, allow_link=False, regular_file=False):
         entry["allowLink"] = True
     if regular_file:
         entry["regularFile"] = True
+        if entry["existed"] and active["workspace"].get("databaseCheckout"):
+            # Renaming a baseline to the journal can change ctime. Guard compares
+            # a deletion with the file version captured before the move.
+            entry["before"] = checkout_stamp(path)
     _append_entry(active, entry)
     active["prepared"].add(path)
     if entry["existed"]:
         replace_with_retry(path, active["directory"] / name, operation="备份本地源码")
+    return True
 
 
 def record_checkout_versions(paths, *, canonical=None, retained=None, outputs=None):
@@ -319,9 +368,14 @@ def source_transaction(conn, workspace):
                         if entry.get("checkoutFile"):
                             continue
                         backup = directory / entry["backup"]
+                        target = Path(entry["target"])
+                        if entry.get("regularFile"):
+                            if (entry.get("before") and target not in versions and not os.path.lexists(target)
+                                    and backup.is_file() and not backup.is_symlink()):
+                                versions[target] = (entry["before"], None, None)
+                            continue
                         if not backup.is_dir() or is_directory_link(backup):
                             continue
-                        target = Path(entry["target"])
                         for folder, _, files in os.walk(backup):
                             for name in files:
                                 previous = Path(folder) / name
