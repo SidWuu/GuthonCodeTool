@@ -55,6 +55,11 @@ class ApiTiming {
     this.backend=summary.slice(summary.indexOf(' ')+1);
   }
 
+  recordSave() {
+    if(this.backend) this.output.appendLine(`${this.label} 保存请求 ${this.id || ''} ${this.backend}`);
+    this.backend=undefined;
+  }
+
   progress(text) {
     for (const line of text.trimEnd().split(/\r?\n/)) {
       if (line.startsWith('[谷神 API] 计时 ')) {

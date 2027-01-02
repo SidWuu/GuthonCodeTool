@@ -53,7 +53,7 @@ function page(snapshot, nonce) {
       ['team', 'Agent 生命周期检查（可选）', '需要在 CodeBuddy 对话中自动检查时，安装 guthon-guard，重载插件并在新聊天中确认 Hook 运行。', [['team', '打开插件市场'], ['reload', '复制重载插件命令'], ['refresh', '检查 Hook 运行']]],
     ] : [
       ...(snapshot.requiresTeam
-        ? [['governance','核对团队规则和开发门禁','开发目录含团队规范，请先在 Nexus 同步并检查团队规则。',[['refresh','重新检查团队规则']]]]
+        ? [['governance','核对团队规则和开发门禁','开发目录已有团队规则。需要更新时，在这里连接团队仓库并同步。',[['connectTeam','连接并同步团队规则'],['refresh','重新检查团队规则']]]]
         : [[null, '手动放入部门规则（可选）', '可以先完成基础安装。按部门说明，将规则文件放入开发目录，例如 AGENTS.md 和 rules/。', [['workspace', '打开开发目录']]]]),
     ]),
     ['bridge', '浏览器增强：GuthonBridge（可选）', '日常源码同步、编辑和静态检查可以直接在 Nexus 完成。需要网页增强时首次加载：打开扩展管理页，启用开发者模式，点击“加载已解压的扩展”，选择向导提供的目录。然后在 GuthonBridge 的“Bridge 配对设置”粘贴令牌，点击“保存并连接”。', [['hosts', '平台地址规则（按需）'], ['chrome', '打开 Chrome 扩展管理'], ['folder', '定位并复制扩展目录'], ['token', '复制配对令牌'], ['refresh', '检查浏览器连接']]],
@@ -80,6 +80,7 @@ function chromeExecutable(env = process.env) {
 function nextAction(status) {
   if (!status.tool) return 'refresh';
   if (status.report?.marketplaceUrl && !status.governance) return 'repository';
+  if (status.requiresTeam && !status.governance) return 'connectTeam';
   return 'finish';
 }
 
@@ -143,6 +144,11 @@ function createOnboarding({ vscode, context, getTool, client, bridge, runtimeMet
         await vscode.env.openExternal(vscode.Uri.parse('https://sidwuu.github.io/GuthonCodeTool/GuthonCodeTool_Windows安装步骤.html'));
       } else if (name === 'workspace') {
         await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(workspaceRoot(tool.toolHome)));
+      } else if (name === 'connectTeam') {
+        if (last.root !== workspaceRoot(tool.toolHome) || !last.requiresTeam || last.report?.marketplaceUrl) {
+          throw new Error('团队设置已变化，请重新检查');
+        }
+        await vscode.commands.executeCommand('gushenCompletion.syncTeamRules');
       } else if (name === 'repository') {
         if (last.root !== workspaceRoot(tool.toolHome)) throw new Error('开发目录已切换，请重新检查');
         const source = last.report?.marketplaceUrl;

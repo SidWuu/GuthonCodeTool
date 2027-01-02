@@ -11,15 +11,16 @@ from urllib.parse import quote
 from common.persistence import atomic_bytes, atomic_text, file_lock
 from common.workspace_source_upload import require_enabled
 from common.write_receipts import normalize_write_receipt, recovery_action
-from .client import ApiError
+from .client import ApiError, procedure_batch, save_failure_details
 from .local_mutation import platform_mutation
-from . import page_source, scope_selection, upload_review
+from . import page_source, procedure_save, scope_selection, upload_recovery, upload_review
 from .download import download, download_prefixes, fetch_object, fetch_system_menu, files_from_item, records, BASE
 from .editor_state import assert_writable
 from .progress import phase, stage, index_route, submitted_bytes
 from .store import ApiStore, digest
 from .upload_history import (
-    UNVERIFIED, check_pending, interrupted_summary, pending_uploads, require_verifiable, submitted_text, validate_receipt,
+    PLATFORM_KINDS as _PLATFORM_OPERATION_KINDS, RESOLVED_UPLOADS, UNVERIFIED, check_pending, interrupted_summary,
+    pending_uploads, platform_record, require_verifiable, submitted_text, validate_receipt,
 )
 from .workspace import (
     active_scope, api_paths, clear_pending_scope, client_for, configuration_lock, configure, in_scope,
@@ -34,6 +35,9 @@ def _save_upload_result(store, operation, index):
         operation.pop("index", None)
     else:
         operation["index"] = {"complete": False, "code": index.get("code", "API_INDEX_INCOMPLETE")}
+        count = index.get("diagnosticCount")
+        if type(count) is int and count >= 0:
+            operation["index"]["diagnosticCount"] = count
     verified = {"REMOTE_READBACK_VERIFIED", "UNCHANGED", "ALREADY_REMOTE"}
     operation["stage"] = (
         "REMOTE_READBACK_VERIFIED"
@@ -198,6 +202,10 @@ def _enrich_upload_operation(workspace, operation):
         elif any(item["stage"] == "REMOTE_VERIFIED_LOCAL_PENDING" for item in base.get("results", [])):
             base.update(localWrite="PENDING", receiptStatus="PENDING", platformResult="VERIFIED",
                         readbackStatus="VERIFIED")
+        elif any(item["stage"] in RESOLVED_UPLOADS for item in base.get("results", [])) and not any(
+                item["stage"] in UNVERIFIED for item in base["results"]):
+            base.update(receiptStatus="PARTIAL", platformResult="UNCONFIRMED", readbackStatus="PARTIAL",
+                        dispatchStatus="PARTIAL", mutation="WRITE_STARTED")
     return normalize_write_receipt(
         base,
         source_mode="api",
@@ -235,9 +243,6 @@ def _platform_op_recovery_actions(workspace, operation):
     return actions
 
 
-_PLATFORM_OPERATION_KINDS = {"platform-request", "database-structure", "create-function"}
-
-
 def operation_summary(workspace, record):
     """Present legacy receipts as recorded, correcting stale fields without retrying or persisting."""
     if record.get("kind") == "source-batch":
@@ -253,15 +258,8 @@ def _enrich_platform_operation(workspace, operation, *, mutation=None):
     base = {
         "workspaceKey": workspace["workspaceKey"],
         "sourceMode": "api",
-        **operation,
+        **platform_record(operation),
     }
-    # The initial dispatch defaults also survive in older terminal receipts.
-    # Derive the final status on a copy, keeping the original dispatch evidence.
-    if (base.get("kind") in _PLATFORM_OPERATION_KINDS
-            and base.get("stage") in {"PLATFORM_ACKNOWLEDGED", "REMOTE_READBACK_VERIFIED", "UNKNOWN", "FAILED"}
-            and base.get("dispatchStatus") == "DISPATCHED" and base.get("receiptStatus") == "PENDING"):
-        for key in ("platformResult", "readbackStatus", "receiptStatus", "dispatchStatus", "localWrite"):
-            base.pop(key, None)
     return normalize_write_receipt(
         base,
         source_mode="api",
@@ -348,6 +346,7 @@ def _try_reconcile_unknown_regular(store, incoming, result, operation):
     expected_remote_hash = result.get("acceptedHash", submitted_hash)
     if digest(incoming.content) != expected_remote_hash:
         return None
+    procedure_save.check_saved_version(incoming, result)
     submitted = submitted_text(store, operation, result)
     proof = {
         "stage": "REMOTE_READBACK_VERIFIED",
@@ -977,7 +976,7 @@ def _reviewed_upload_identity(workspace, payload):
     _check_upload_hashes(payload, paths)
     if payload.get("confirm") is not True:
         raise ApiError("API_CONFIRMATION_REQUIRED", "上传会修改开发平台，请确认本次上传对象")
-    allowed = {"operationId", "paths", "expectedHashes", "reviewHashes", "remark", "confirm", "idempotencyKey", "idempotency_key", "allowInitialSave", "initialSave"}
+    allowed = {"operationId", "paths", "expectedHashes", "reviewHashes", "remark", "confirm", "idempotencyKey", "idempotency_key", "allowInitialSave", "initialSave", "initialProcedurePaths"}
     if set(payload) - allowed or not isinstance(payload.get("remark", ""), str):
         raise ApiError("API_INPUT_INVALID", "审阅上传包含未支持的参数或备注")
     identity = {"operationId": operation_id, "workspaceKey": workspace["workspaceKey"],
@@ -987,6 +986,13 @@ def _reviewed_upload_identity(workspace, payload):
     request = [identity, paths, expected, payload.get("remark", "").strip()]
     if "reviewHashes" in payload:
         request.append({"reviewHashes": payload["reviewHashes"]})
+    if "initialProcedurePaths" in payload:
+        first = payload["initialProcedurePaths"]
+        if (not isinstance(first, list) or not first or "reviewHashes" not in payload
+                or any(not isinstance(path, str) or path not in expected for path in first)
+                or len(first) != len(set(first))):
+            raise ApiError("API_INPUT_INVALID", "首次保存需要选中的过程函数路径和完整审阅版本")
+        request.append({"initialProcedurePaths": first})
     if _initial_save_requested(payload):
         request.append({"allowInitialSave": True})
     return {**identity, "requestHash": digest(json.dumps(request, sort_keys=True))}
@@ -1014,6 +1020,8 @@ def upload(workspace, client, payload, *, reviewed=False):
     else:
         identity = {"operationId": uuid.uuid4().hex, "workspaceKey": workspace["workspaceKey"],
                     "serverUrl": settings(workspace)["serverUrl"]}
+        if "initialProcedurePaths" in payload:
+            raise ApiError("API_CONFIRMATION_REQUIRED", "首次保存过程函数请重新审阅并确认")
         paths = payload.get("paths")
         if paths is None:
             paths = [
@@ -1033,6 +1041,7 @@ def upload(workspace, client, payload, *, reviewed=False):
     if getattr(client, "root_url", identity["serverUrl"]) != identity["serverUrl"]:
         raise ApiError("API_IDENTITY_MISMATCH", "当前登录会话的平台地址已变化，请重新审阅")
     reviews = payload.get("reviewHashes")
+    first_procedures = set(payload.get("initialProcedurePaths", []))
     remark = payload.get("remark", "").strip()
     request_hash = identity.get("requestHash") or digest(
         json.dumps([workspace["workspaceKey"], paths, expected, remark, initial_save]
@@ -1052,7 +1061,7 @@ def upload(workspace, client, payload, *, reviewed=False):
         },
     )
     with platform_mutation(workspace["workspaceKey"], "upload", operationId=operation["operationId"], paths=paths) as mutation:
-        with file_lock(directory / "sync.lock"):
+        with file_lock(directory / "sync.lock"), procedure_batch(client, len(paths)):
             if reviewed:
                 existing = _existing_reviewed_upload(store, identity)
                 if existing is not None:
@@ -1062,7 +1071,8 @@ def upload(workspace, client, payload, *, reviewed=False):
                 if existing is not None:
                     return existing
             stage("预检")
-            check_pending(store, paths)
+            resolutions = {path: set() for path in paths}
+            check_pending(store, paths, resolutions=resolutions)
             store._receipt(operation)
             mutation["state"] = "PREPARED"
             from .content import validate_candidate
@@ -1074,6 +1084,16 @@ def upload(workspace, client, payload, *, reviewed=False):
                 # Validate every selected object before the first platform mutation.
                 for path in paths:
                     current = store.read(path, include_base=True)
+                    if path in first_procedures and not procedure_save.unversioned(current["metadata"]):
+                        raise ApiError("API_SOURCE_STALE", "首次保存仅适用于无版本的过程函数，请重新审阅")
+                    for before, decision in resolutions[path]:
+                        if before != current["baseHash"]:
+                            continue
+                        if not reviewed or not reviews:
+                            raise ApiError("API_CONFIRMATION_REQUIRED", "原操作已经核对，请重新审阅当前函数并确认上传")
+                        # Older clients already bind version, identity and content in reviewHashes.
+                        if decision == "FIRST_SAVE_READY" and procedure_save.unversioned(current["metadata"]):
+                            first_procedures.add(path)
                     if current["metadata"].get("sourceType") == "module-parameter":
                         raise ApiError("API_MODULE_UPLOAD_PREVIEW_REQUIRED", "模块参数需使用模块参数上传预览与确认流程")
                     if path in expected and current["sourceHash"] != expected[path]:
@@ -1144,10 +1164,16 @@ def upload(workspace, client, payload, *, reviewed=False):
                     ):
                         raise ApiError("API_IDENTITY_MISSING", "视图缺少明确的PKID，未上传")
                     validate_candidate(path, m, current["baseContent"], current["content"])
-                    endpoint, keys = UPLOADS[kind]
-                    form = {key: m.get(key, "") for key in keys}
                     submitted = current["content"].encode("utf-8")
-                    form["base64"] = quote(base64.b64encode(submitted).decode(), safe="")
+                    if path in first_procedures:
+                        form = procedure_save.first_save_form(client, current, main[0])
+                        url = procedure_save.SAVE
+                        result["procedureProtocol"] = procedure_save.PROTOCOL
+                    else:
+                        endpoint, keys = UPLOADS[kind]
+                        url = "/develop/vscode/source/upload/" + endpoint
+                        form = {key: m.get(key, "") for key in keys}
+                        form["base64"] = quote(base64.b64encode(submitted).decode(), safe="")
                     result.update(
                         stage="REMOTE_REQUEST_PREPARED",
                         beforeHash=current["baseHash"],
@@ -1171,9 +1197,7 @@ def upload(workspace, client, payload, *, reviewed=False):
                     stage("保存")
                     submitted_bytes(byte_count)
                     try:
-                        response = client.request(
-                            "/develop/vscode/source/upload/" + endpoint, form=form
-                        )
+                        response = client.request(url, form=form)
                     except ApiError as error:
                         if error.code in {
                             "API_CONNECTION_FAILED",
@@ -1181,10 +1205,19 @@ def upload(workspace, client, payload, *, reviewed=False):
                             "API_HTTP_ERROR",
                         }:
                             response_error = error
+                            result.update(save_failure_details(error))
+                            store._receipt(operation)
                         else:
                             result["stage"] = "REMOTE_REJECTED"
                             raise
                     else:
+                        if path in first_procedures:
+                            result["stage"] = "REMOTE_ACKNOWLEDGED"
+                            result["saveAcknowledged"] = True
+                            if isinstance(response, dict) and response.get("version"):
+                                result["acceptedVersion"] = response["version"]
+                            store._receipt(operation)
+                    if response_error is None and path not in first_procedures:
                         accepted = files_from_item(
                             m,
                             response.get("item") if isinstance(response, dict) else None,
@@ -1220,6 +1253,7 @@ def upload(workspace, client, payload, *, reviewed=False):
                             "API_UPLOAD_READBACK_MISMATCH",
                             "平台回读与上传应答的源码不同，未标记上传成功",
                         )
+                    procedure_save.check_saved_version(exact[0], result)
                     result["remoteHash"] = digest(exact[0].content)
                     published = upload_review.publish_verified(store, verified, current["content"], result)
                     if published["conflicts"]:
@@ -1528,6 +1562,10 @@ def verify_upload(workspace, client, operation_id):
             raise ApiError("API_OPERATION_INVALID", "未决上传缺少可回读的对象明细，保留原回执，请人工核对")
         if client.root_url != settings(workspace)["serverUrl"]:
             raise ApiError("API_IDENTITY_MISMATCH", "当前会话的平台地址与项目不一致，请重新连接后核对")
+        # Validated final receipts without pending index work have nothing to
+        # reconcile. Do not rewrite history or index a newer local edit here.
+        if operation["stage"] == "REMOTE_READBACK_VERIFIED" and "index" not in operation:
+            return {**_upload_result(operation, workspace), "mutationRetried": False}
         # Persist recovered items as in-flight, just like a fresh upload. A
         # stop between readback and indexing must remain visible by its ID.
         operation["stage"] = "PREPARED"
@@ -1563,9 +1601,17 @@ def verify_upload(workspace, client, operation_id):
                 continue
             files = fetch_object(client, source["metadata"])
             exact = [x for x in files if x.path == result["path"]]
+            if len(exact) == 1:
+                upload_review.check_recovery_target(operation, result, source["metadata"], incoming=exact[0])
             if len(exact) == 1 and digest(exact[0].content) == result.get(
                 "acceptedHash", result.get("submittedHash")
             ):
+                try:
+                    procedure_save.check_saved_version(exact[0], result)
+                except ApiError as error:
+                    result["message"] = str(error)
+                    store._receipt(operation)
+                    continue
                 submitted = submitted_text(store, operation, result)
                 try:
                     published = upload_review.publish_verified(store, files, submitted, result)
@@ -1616,12 +1662,16 @@ def verify_upload(workspace, client, operation_id):
             elif local_pending:
                 result["message"] = "先前保存已回读，当前平台内容又发生变化，请核对差异，切勿再次上传"
             else:
+                if len(exact) == 1 and upload_recovery.check_first_save(
+                        store, client, operation, result, source, exact[0]):
+                    store._receipt(operation)
+                    continue
                 result.update(
                     stage="UNKNOWN",
                     platformResult="UNKNOWN",
                     readbackStatus="UNKNOWN",
                     receiptStatus="UNKNOWN",
-                    message="当前平台内容不能证明先前上传结果；请人工核对，不自动重发",
+                    message="当前平台内容不能证明先前上传结果。请查看原提交与平台差异，不自动重发",
                 )
             store._receipt(operation)
         paths = [item["path"] for item in operation["results"]]

@@ -23,6 +23,7 @@ _SAVE_ENDPOINTS = {
     for name in ("commitProcFun", "commitModulePage", "commitTable", "commitView", "commitSystemScript")
 } | {
     "/develop/dev/models/savePageModuleXml.htm", "/develop/procedure/admin/saveFunInfo.htm",
+    "/develop/procedure/admin/saveFunScript.htm",
     "/develop/dev/models/config/version/checkOut.htm", "/develop/dev/models/config/saveConfigContext.htm",
 }
 

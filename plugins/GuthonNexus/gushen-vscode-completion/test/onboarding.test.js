@@ -128,6 +128,17 @@ test('installation without a team source can open the development directory and 
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.home, 'var/nexus/onboarding.json'))).completedBundleId, 'bundle');
 });
 
+test('managed folder without a saved address offers the existing team flow without leaving setup', async t=>{
+  const f=fixture(t,{marketplace:false,manual:true});
+  f.write('var/.guthon/config.json',{});
+  await f.wizard.open();
+  assert.match(f.panel.webview.html,/连接并同步团队规则/);
+  await f.wizard.action('continue');
+  assert.equal(f.calls[0][0],'gushenCompletion.syncTeamRules');
+  assert.equal(f.disposed(),false);
+  assert.equal((await f.wizard.snapshot()).complete,false);
+});
+
 test('manually installed tools check the real backend and bound root without requiring an installer report', async t=>{
   for(const initialized of [true,false]) {
     const f=fixture(t,{marketplace:false,manual:true,initialized});

@@ -762,6 +762,19 @@ test('cross-layer contract compatibility: backend dict byRule, absolute path bou
   assert.match(md, /API 索引：有效（schema v1）/);
   assert.match(md, /Git Pre-commit：已安装/);
   assert.match(md, /Host Hook：已观测且就绪/);
+  const stale = healthReportMarkdown({workspaceKey:'projects.demo', governance:{
+    ...backendGov, gitHook:{isGitRepo:true,hooksPathConfigured:false,gitConfigConflict:'.git/hooks'},
+    hookRuntime:{present:true,ready:true,stale:true,versionMatchesBootstrap:false}},
+    health:{pendingOperations:{count:3,items:[
+      {operationKind:'upload'}, {operationKind:'module-upload'}, {operationKind:'platform-request'},
+    ]}},
+  });
+  assert.match(stale, /core\.hooksPath.*冲突/);
+  assert.match(stale, /Host Hook：.*版本/);
+  assert.doesNotMatch(stale, /已观测且就绪/);
+  assert.match(stale, /GUTHON901.*所用客户端.*不影响 Nexus 手动上传/);
+  assert.doesNotMatch(stale, /Codex CLI|\s\/hooks/);
+  assert.match(stale, /上传 2 批.*平台请求 1 项/);
   assert.match(md, /团队规范有新版本可更新/);
   assert.match(md, /op-99 REMOTE\\_VERIFIED\\_LOCAL\\_CONFLICT a\.vm/);
 

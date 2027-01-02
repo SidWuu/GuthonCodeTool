@@ -9,7 +9,7 @@ import sys
 from threading import Lock
 
 from common.write_receipts import normalize_write_receipt
-from .client import ApiError
+from .client import ApiError, READ_ENDPOINTS
 
 
 UNVERIFIED = frozenset({
@@ -19,12 +19,14 @@ UNVERIFIED = frozenset({
 
 
 UPLOAD_KINDS = {"upload", "module-upload", "module-parameter-upload"}
+PLATFORM_KINDS = {"platform-request", "database-structure", "create-function"}
+RESOLVED_UPLOADS = {"FIRST_SAVE_READY", "CONFIRMED_NOT_SAVED"}
 _SUBMISSION_PREFIXES = ("submitted-", "accepted-")
 _REMOTE_DONE = {"REMOTE_READBACK_VERIFIED", "REMOTE_VERIFIED_LOCAL_CONFLICT"}
 _SUCCESS = {"REMOTE_READBACK_VERIFIED", "ALREADY_REMOTE", "UNCHANGED"}
 _IN_FLIGHT = ("UNKNOWN", "REMOTE_REQUEST_STARTED", "CHECKOUT_REQUEST_STARTED",
               "SAVE_REQUEST_STARTED", "REMOTE_ACKNOWLEDGED")
-_NO_VERIFY = frozenset({
+_NO_VERIFY = frozenset(RESOLVED_UPLOADS | {
     "PRECHECK", "REMOTE_REQUEST_PREPARED", "NOT_PERFORMED", "REJECTED_BEFORE_WRITE",
     "UNCHANGED", "ALREADY_REMOTE", "REMOTE_READBACK_VERIFIED", "REMOTE_VERIFIED_LOCAL_CONFLICT",
     "FAILED", "REMOTE_REJECTED", "CHECKOUT_REJECTED", "CHECKOUT_VERIFIED_SAVE_NOT_PERFORMED",
@@ -94,11 +96,12 @@ def _check_missing_results(directory, record, missing, workspace_key):
         raise ValueError("Cannot verify interrupted batch") from error
 
 
-def _needs_readback(record):
+def _needs_readback(record, *, response_only=False):
     # A PREPARED batch may already contain a dispatched item. Older receipts
     # also used receiptStatus=PENDING before the first request, on its own.
     return (record.get("dispatchStatus") in ("DISPATCHED", "UNKNOWN")
-            or record.get("platformResult") in ("ACKNOWLEDGED", "UNKNOWN")
+            or record.get("platformResult") == "UNKNOWN"
+            or (not response_only and record.get("platformResult") == "ACKNOWLEDGED")
             or record.get("readbackStatus") in ("PENDING", "UNKNOWN")
             or record.get("localWrite") in ("PENDING", "UNKNOWN")
             or record.get("receiptStatus") == "UNKNOWN")
@@ -138,6 +141,21 @@ def pending_paths(record, identifier, workspace_key, *, directory=None):
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("stage"), str) or not row["stage"]:
             raise ValueError("Missing result stage")
+        if row["stage"] in RESOLVED_UPLOADS:
+            proof = row.get("resolution")
+            original = proof.get("original") if isinstance(proof, dict) else None
+            if (kind != "upload" or not isinstance(original, dict) or original.get("stage") != "UNKNOWN"
+                    or original.get("code") != "API_REMOTE_RESULT_UNKNOWN"
+                    or any(original.get(k) != row.get(k) for k in ("path", "beforeHash", "submittedHash"))
+                    or proof.get("remoteHash") != row.get("beforeHash") or not proof.get("remoteHash")
+                    or not row.get("submittedHash") or not proof.get("reviewHash")
+                    or proof.get("decision") != row["stage"] or not proof.get("checkedAt")
+                    or row.get("receiptStatus") != "RESOLVED" or row.get("platformResult") != "UNCONFIRMED"
+                    or any(k in row or k in original for k in ("acceptedHash", "acceptedVersion", "nativeAcceptedVersion",
+                                                               "saveAcknowledged", "pageProtocol", "remoteHash"))
+                    or row["stage"] == "FIRST_SAVE_READY" and proof.get("version") not in (None, "")
+                    or row["stage"] == "CONFIRMED_NOT_SAVED" and not (proof.get("evidence") and proof.get("version"))):
+                raise ValueError("Incomplete local upload resolution")
         if stage == "REMOTE_READBACK_VERIFIED" and row["stage"] not in _SUCCESS:
             raise ValueError("Completed upload has a non-successful result")
         if stage == "REJECTED_BEFORE_WRITE" and (row["stage"] in UNVERIFIED or row["stage"] in _REMOTE_DONE):
@@ -273,22 +291,45 @@ _HEALTH_PENDING = {
     "UNKNOWN",
     "REMOTE_REQUEST_STARTED",
     "REMOTE_ACKNOWLEDGED",
-    "REMOTE_REQUEST_PREPARED",
     "REMOTE_VERIFIED_LOCAL_CONFLICT",
 }
 
 
+def platform_record(record):
+    """Some older platform receipts retained dispatch defaults after the final response."""
+    if (record.get("kind") in PLATFORM_KINDS
+            and record.get("stage") in {"PLATFORM_ACKNOWLEDGED", "REMOTE_READBACK_VERIFIED", "UNKNOWN", "FAILED"}
+            and record.get("dispatchStatus") == "DISPATCHED" and record.get("receiptStatus") == "PENDING"):
+        return {k: v for k, v in record.items() if k not in {
+            "platformResult", "readbackStatus", "receiptStatus", "dispatchStatus", "localWrite",
+        }}
+    return record
+
+
 def _health_paths(record):
     """Project health also reports local conflicts and pending platform operations."""
-    if record.get("kind") not in UPLOAD_KINDS and record.get("kind") not in {
-            "create-function", "database-structure", "platform-request"}:
+    kind = record.get("kind")
+    if (kind == "platform-request" and record.get("method") in ("GET", "POST")
+            and record.get("endpoint") in READ_ENDPOINTS):
+        return None
+    if kind not in UPLOAD_KINDS and kind not in PLATFORM_KINDS:
         return None
     rows = record.get("results")
     pending = [row.get("path", "") for row in rows if isinstance(row, dict)
                and row.get("stage") in _HEALTH_PENDING] if isinstance(rows, list) else []
     stage = record.get("stage")
-    if not pending and (stage == "PARTIAL" or stage in _HEALTH_TERMINAL):
-        return None
+    if not pending:
+        if stage == "PARTIAL" or stage in _HEALTH_TERMINAL:
+            return None
+        # pending_paths already checked item-level dispatches and missing
+        # snapshots. Merely preparing an upload does not call the platform.
+        if kind == "upload" and stage in {"PREPARED", "PRECHECK", "REMOTE_REQUEST_PREPARED"}:
+            return None
+        # These operations end at the platform response. An acknowledgement
+        # is history, not a verified source save or a request to read it back.
+        if kind in PLATFORM_KINDS and stage == "PLATFORM_ACKNOWLEDGED" and not _needs_readback(
+                platform_record(record), response_only=True):
+            return None
     return pending or (record["paths"] if isinstance(record.get("paths"), list) else [])
 
 
@@ -427,7 +468,7 @@ def receipts(root):
             yield entry.name, filename, stat
 
 
-def pending_receipts(directory, key, *, health=False, recheck=False):
+def pending_receipts(directory, key, *, health=False, recheck=False, resolutions=None):
     """Only skip an unchanged receipt known to be clear for both status and health."""
     root = os.fspath(directory / "operations")
     scope = (root, key)
@@ -447,6 +488,10 @@ def pending_receipts(directory, key, *, health=False, recheck=False):
             with open(filename, "rb", buffering=0) as handle:
                 record = json.load(handle)
             paths = pending_paths(record, identifier, key, directory=directory)
+            if resolutions is not None and record["kind"] == "upload":
+                for row in record.get("results", []):
+                    if row["stage"] in RESOLVED_UPLOADS and row["path"] in resolutions:
+                        resolutions[row["path"]].add((row["beforeHash"], row["stage"]))
             if paths is None:
                 attention = _health_paths(record)
                 # The receipt stamp cannot invalidate a sibling snapshot or reservation.
@@ -462,10 +507,57 @@ def pending_receipts(directory, key, *, health=False, recheck=False):
     cache.finish(scope, completed, reader, retained)
 
 
-def pending_uploads(store, *, summaries=False, recheck=False):
+def historical_reason(workspace, record, paths):
+    """Presentation only. Never used to authorize a write or cached by receipt stamp."""
+    if record.get("kind") != "upload" or not paths or not workspace.get("providerSourceRoot"):
+        return None
+    from .store import ApiStore
+    import sqlite3
+
+    reasons = set()
+    rows = {row["path"]: row for row in record.get("results", [])}
+    try:
+        for path in paths:
+            row = rows.get(path, {})
+            if (row.get("stage") != "UNKNOWN" or not row.get("submittedHash")
+                    or not row.get("beforeHash")):
+                return None
+            store = ApiStore(workspace)
+            if not store.path.is_file() or not store.root.is_dir():
+                return None
+            try:
+                current = store.read(path)
+            except ApiError as error:
+                if (error.code != "API_SOURCE_NOT_FOUND" or store._path(path).exists()
+                        or row.get("code") != "API_REMOTE_RESULT_UNKNOWN" or not path.endswith(".gss")):
+                    return None
+                reasons.add("已不在本地源码中")
+                continue
+            meta = current["metadata"]
+            version = meta.get("versionMac")
+            if (row.get("pageProtocol") != "native-json" or not row.get("nativeAcceptedVersion")
+                    or row.get("code") != "API_PAGE_NATIVE_READBACK_MISMATCH"
+                    or meta.get("pageSource") != "native-editor" or not version
+                    or version in (row.get("nativeBeforeVersion"), row["nativeAcceptedVersion"])
+                    or current["baseHash"] == row["beforeHash"]
+                    or current["baseHash"] != current["sourceHash"] or store._conflict_path(path).exists()):
+                return None
+            reasons.add("当前页面已同步其他版本")
+    except (ApiError, OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+        return None
+    return "、".join(sorted(reasons)) or None
+
+
+def pending_uploads(store, *, summaries=False, recheck=False, resolutions=None, historical=None):
     pending = []
     key = store.workspace["workspaceKey"]
-    for stamp, identifier, record, paths in pending_receipts(store.directory, key, recheck=recheck):
+    for stamp, identifier, record, paths in pending_receipts(
+            store.directory, key, recheck=recheck, resolutions=resolutions):
+        if historical is not None and not recheck:
+            reason = historical_reason(store.workspace, record, paths)
+            if reason:
+                historical.append({"operationId": identifier, "paths": paths, "reason": reason})
+                continue
         if summaries and record["kind"] != "unreadable":
             record = {"operationId": identifier, "kind": record["kind"], "stage": record["stage"],
                       "paths": paths}
@@ -476,10 +568,10 @@ def pending_uploads(store, *, summaries=False, recheck=False):
     return records
 
 
-def check_pending(store, paths):
+def check_pending(store, paths, *, resolutions=None):
     selected = set(paths)
     # File identity is a read-side optimization. An in-place edit can preserve
     # both timestamps on some filesystems, so it cannot authorize a write.
-    for record in pending_uploads(store, summaries=True, recheck=True):
+    for record in pending_uploads(store, summaries=True, recheck=True, resolutions=resolutions):
         if record["kind"] == "unreadable" or not record["paths"] or selected.intersection(record["paths"]):
             raise ApiError("API_UPLOAD_PENDING", "有待核对的原操作，请先核对，不能重新上传：" + record["operationId"])

@@ -2,6 +2,13 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { timestamp, timedOutput, operationTimer } = require('../src/output-logging');
 
+test('background results remain readable without opening the output panel', () => {
+  const lines=[];
+  const output=timedOutput({appendLine:v=>lines.push(v),show:()=>assert.fail('unexpected panel')});
+  output.showResult('回读核对',['操作记录已保留'],{reveal:false});
+  assert.match(lines.join(''),/操作记录已保留/);
+});
+
 test('formats local wall time to milliseconds', () => {
   assert.equal(timestamp(new Date(2026, 9, 15, 1, 2, 3, 4)), '01:02:03.004');
 });

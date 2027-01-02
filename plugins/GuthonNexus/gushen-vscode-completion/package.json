@@ -294,7 +294,7 @@
       {"command":"gushenCompletion.exportApiChanges","title":"Guthon Nexus: 导出本地修改包"},
       {"command":"gushenCompletion.importApiChanges","title":"Guthon Nexus: 预览并导入本地修改包"},
       {"command":"gushenCompletion.showApiSystemMenu","title":"Guthon Nexus: 检查系统菜单结构"},
-      {"command":"gushenCompletion.verifyApiUpload","title":"Guthon Nexus: 回读核对未知上传"},
+      {"command":"gushenCompletion.verifyApiUpload","title":"Guthon Nexus: 回读核对未知上传","shortTitle":"核对上传","icon":"$(checklist)"},
       {"command":"gushenCompletion.checkOfficialUpdate","title":"Guthon Nexus: 检查谷神官方能力更新","shortTitle":"检查官方补全更新"},
       {"command":"gushenCompletion.rollbackOfficialUpdate","title":"Guthon Nexus: 回退官方能力资源","shortTitle":"回退官方补全"},
       {"command":"gushenCompletion.searchCurrentApiWorkspace","title":"Guthon Nexus: 搜索当前源码","icon":"$(search)"},
@@ -564,6 +564,8 @@
         {"command":"gushenCompletion.uploadUnstagedApiSources","when":"scmProvider =~ /^guthon-api-/ && scmResourceGroup == changes && gushenCompletion.currentSourceUploadEnabled","group":"modification@1"}
       ],
       "scm/resourceState/context": [
+        {"command":"gushenCompletion.verifyApiUpload","when":"scmProvider =~ /^guthon-api-/ && scmResourceState == guthonApi.pending","group":"inline@1"},
+        {"command":"gushenCompletion.verifyApiUpload","when":"scmProvider =~ /^guthon-api-/ && scmResourceState == guthonApi.pending","group":"navigation@1"},
         {"command":"gushenCompletion.handleExcludedDatabaseSource","when":"scmProvider =~ /^guthon-database-/ && scmResourceState == guthonDatabase.excluded","group":"navigation@1"},
         {"command":"gushenCompletion.verifyDatabaseScm","when":"scmProvider =~ /^guthon-database-/ && scmResourceState != guthonDatabase.excluded && scmResourceGroup =~ /^database-(changes|staged)$/","group":"navigation@3"},
         {"command":"gushenCompletion.showDatabaseScmDiff","when":"scmProvider =~ /^guthon-database-/ && scmResourceState != guthonDatabase.excluded && scmResourceGroup =~ /^database-(changes|staged)$/","group":"navigation@1"},

@@ -530,6 +530,16 @@
       "kind": "write",
       "timeoutMs": 1800000
     },
+    "review-upload": {
+      "summary": "只读比较原上传快照与平台当前版本",
+      "kind": "read",
+      "timeoutMs": 120000
+    },
+    "resolve-upload": {
+      "summary": "复核已审阅的未保存凭据，仅记录本地结论，不重发",
+      "kind": "write",
+      "timeoutMs": 120000
+    },
     "export-changes": {
       "kind": "write",
       "timeoutMs": 120000

@@ -72,6 +72,8 @@ ACTIONS = (
     "create-function",
     "system-menu",
     "verify-upload",
+    "review-upload",
+    "resolve-upload",
     "export-changes",
     "import-changes",
     "platform-request",
@@ -157,7 +159,7 @@ def _execute(workspace, action, payload):
         active = [item for item in files if item["inScope"]]
         index_state = workspace_index_state(workspace, include_generation=True)
         configured = settings(workspace)
-        pending = pending_uploads(store, summaries=True)
+        pending = pending_uploads(store, summaries=True, historical=[])
         pending_paths = {path for record in pending for path in record.get("paths", [])}
         blocks_all = any(not record.get("paths") for record in pending)
         if pending:
@@ -175,6 +177,11 @@ def _execute(workspace, action, payload):
             "summary": {
                 "sourceCount": store.registered_count() if summary_only else len(active),
                 "changedCount": None if summary_only else sum(item["state"] != "CLEAN" for item in active),
+                "pendingChangeCount": None if summary_only else sum(
+                    item["state"] == "MODIFIED" and not item["readonly"] and bool(item.get("uploadPending"))
+                    for item in active
+                ),
+                "conflictCount": None if summary_only else sum(item["state"] == "CONFLICT" for item in active),
                 "uploadableCount": None if summary_only else 0 if blocks_all else sum(
                     item["state"] == "MODIFIED" and not item["readonly"] and item["path"] not in pending_paths
                     for item in active
@@ -348,7 +355,10 @@ def _execute(workspace, action, payload):
             raise ApiError("API_INPUT_INVALID", "未决历史选项必须为布尔值")
         result = {} if payload.get("pendingOnly") else {"operations": store.history(payload.get("limit", 20))}
         if payload.get("pendingOnly") or payload.get("includePending"):
-            result["pendingUploads"] = pending_uploads(store, summaries=True)
+            history = []
+            result["pendingUploads"] = pending_uploads(store, summaries=True, historical=history)
+            if history:
+                result["historicalUploads"] = history
         return result
     if action == "operation":
         from . import sync
@@ -591,6 +601,9 @@ def _execute(workspace, action, payload):
         return sync.upload(workspace, client, payload, reviewed=action == "upload-reviewed")
     if action == "verify-upload":
         return sync.verify_upload(workspace, client, payload.get("operationId"))
+    if action in {"review-upload", "resolve-upload"}:
+        from .upload_recovery import review, resolve
+        return (review if action == "review-upload" else resolve)(workspace, client, payload)
     if action == "sync-database":
         return sync.sync_database(workspace, client, payload)
     if action == "platform-request":

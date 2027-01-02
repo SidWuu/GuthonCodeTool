@@ -764,9 +764,11 @@ def _collect_pending_operations(workspace: dict) -> dict:
     workspace_key = workspace["workspaceKey"]
 
     # 1. API uploads and other unfinished platform operations
-    from providers.api.upload_history import orphan_markers, pending_receipts
+    from providers.api.upload_history import historical_reason, orphan_markers, pending_receipts
 
     for _, identifier, record, paths in pending_receipts(context_dir / "api", workspace_key, health=True):
+        if historical_reason(workspace, record, paths):
+            continue
         kind = record["kind"]
         if kind == "unreadable":
             items.append({**record, "kind": "api-upload", "operationKind": kind})

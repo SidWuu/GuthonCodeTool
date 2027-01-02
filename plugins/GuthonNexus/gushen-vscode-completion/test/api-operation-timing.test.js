@@ -3,6 +3,17 @@ const assert = require('node:assert/strict');
 const {ApiTiming} = require('../src/api/operation-timing');
 const {timedOutput} = require('../src/output-logging');
 
+test('automatic readback does not replace the original save timing', () => {
+  const lines = [], id='a'.repeat(32);
+  const clock=new ApiTiming('uploadApiSource',{appendLine:line=>lines.push(line)});
+  clock.summary(`计时 ${id} 总18000000μs 保存18000000 提交22284B`);
+  clock.recordSave();
+  clock.summary(`计时 ${id} 总200000μs 回读200000`);
+  clock.finish();
+  assert.match(lines.at(-2),/保存请求 a{32} .*保存18000000 提交22284B/);
+  assert.match(lines.at(-1),/回读200000/);
+});
+
 test('wall time includes preflight, queue and final SCM, never sums simultaneous requests', () => {
   const lines = [], times = [0, 1, 4, 8, 9, 13, 19, 22];
   const clock = new ApiTiming('pull', {appendLine: line => lines.push(line)}, () => times.shift());

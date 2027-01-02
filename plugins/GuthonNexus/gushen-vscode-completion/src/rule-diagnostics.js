@@ -205,7 +205,7 @@ function formatHealthStatusBar({ workspaceKey = '', workspaceName = '', health =
   if (health?.index) {
     tooltipLines.push(`索引：${health.index.complete ? '完整' : health.index.ready ? '已就绪（部分待解析）' : '未就绪'}${Number.isInteger(health.index.sourceCount) ? ` · ${health.index.sourceCount} 源码` : ''}${Number.isInteger(health.index.diagnosticCount) && health.index.diagnosticCount > 0 ? ` · 诊断 ${health.index.diagnosticCount}` : ''}`);
   }
-  tooltipLines.push(`待核验操作：${pendingCount}`);
+  tooltipLines.push(`待核验操作：${pendingCount}${pendingBreakdown(health?.pendingOperations)}`);
   tooltipLines.push(`规范检查：${effLint ? lintStatusSummary(effLint) : '尚未执行'}`);
   tooltipLines.push('点击查看项目健康状态、运行规范检查或打开影响评估');
 
@@ -219,6 +219,19 @@ function formatHealthStatusBar({ workspaceKey = '', workspaceName = '', health =
 
 function escapeMarkdown(value) {
   return String(value ?? '').replace(/[\\`*_\[\]<>|()]/g, '\\$&').replace(/[\r\n]+/g, ' ');
+}
+
+function pendingBreakdown(pending) {
+  if (!Array.isArray(pending?.items) || pending.items.length !== pending.count) return '';
+  let uploads = 0, requests = 0;
+  for (const item of pending.items) {
+    if (item?.operationKind === 'upload' || item?.operationKind === 'module-upload') uploads++;
+    if (item?.operationKind === 'platform-request') requests++;
+  }
+  if (!uploads && !requests) return '';
+  const other = pending.count - uploads - requests;
+  const labels = [uploads && `上传 ${uploads} 批`, requests && `平台请求 ${requests} 项`, other && `其他 ${other} 项`];
+  return '（' + labels.filter(Boolean).join('，') + '）';
 }
 
 function healthReportMarkdown({ workspaceKey, workspaceName = '', health = null, governance = null, lint = null } = {}) {
@@ -256,9 +269,17 @@ function healthReportMarkdown({ workspaceKey, workspaceName = '', health = null,
       `- 规范版本：${escapeMarkdown(installedVer || '未记录')}${publishedVer ? ` / 发布 ${escapeMarkdown(publishedVer)}` : ''}${hasUpdate ? '（有更新）' : ''}`,
       `- Linter：${linterInstalled ? (linterValid === false ? '已安装但完整性异常' : '正常') : '未安装'}`,
       `- API 索引：${apiIndexInstalled ? (apiIndexValid === false ? '已安装但格式无效' : `有效（schema v${escapeMarkdown(detailGov.apiIndex?.schemaVersion ?? '?')}）`) : '未安装'}`,
-      `- Git Pre-commit：${hookApplicable === false ? '不适用' : hookInstalled ? (gitHook?.gitConfigConflict ? '已安装但 hooksPath 冲突' : '已安装') : '未安装'}`,
-      `- Host Hook：${hookObserved ? (hostHook?.ready ? '已观测且就绪' : '已观测') : '尚未观测到触发'}`,
+      `- Git Pre-commit：${hookApplicable === false ? '不适用' : gitHook?.gitConfigConflict ? 'core.hooksPath 冲突' : hookInstalled ? '已安装' : '未安装'}`,
+      `- Host Hook：${hostHook?.versionMatchesBootstrap === false ? '最近启动版本与工作区不一致' :
+        hostHook?.stale || hostHook?.ready === false ? '最近启动未就绪' :
+        hookObserved ? (hostHook?.ready ? '已观测且就绪（仅代表最近一次启动）' : '已观测') : '尚未观测到触发'}`,
     );
+    if (gitHook?.gitConfigConflict) {
+      lines.push(`- 当前提交检查目录为 ${escapeMarkdown(gitHook.hooksPath || gitHook.gitConfigConflict)}，团队使用 .githooks。请让维护人保留并接入已有检查，再同步团队规则。无需重装工具。`);
+    }
+    if (detailGov.installed && (!hookObserved || hostHook?.stale || hostHook?.ready === false)) {
+      lines.push('- 仅在 AI 工具报 GUTHON901 时，请检查所用客户端的 Guard 插件和项目会话。此项不影响 Nexus 手动上传。');
+    }
     if (Array.isArray(detailGov.conflicts) && detailGov.conflicts.length) {
       lines.push(`- 托管文件冲突（${detailGov.conflicts.length}）：${detailGov.conflicts.map(escapeMarkdown).join('、')}`);
     }
@@ -291,7 +312,7 @@ function healthReportMarkdown({ workspaceKey, workspaceName = '', health = null,
     lines.push('- 索引状态：未返回');
   }
   const pending = health?.pendingOperations;
-  lines.push(`- 待核验操作数：${pending?.count ?? 0}`);
+  lines.push(`- 待核验操作数：${pending?.count ?? 0}${pendingBreakdown(pending)}`);
   if (Array.isArray(pending?.items) && pending.items.length) {
     for (const item of pending.items.slice(0, 20)) {
       const summary = typeof item === 'string'
@@ -550,7 +571,7 @@ class RuleDiagnosticsManager {
       { label: '$(warning) 打开「问题」面板', description: '查看 Guthon Rules 诊断列表', action: 'problems' },
       { label: '$(sync) 同步团队规则', description: '更新工作区规范、Linter 与 API 索引', action: 'sync-rules' },
     ];
-    const selected = await this.vscode.window.showQuickPick(items, {
+    const selected = options.report ? {action:'report'} : await this.vscode.window.showQuickPick(items, {
       title: `项目健康与规范状态 · ${workspaceName}`,
       placeHolder: `方言 ${dialectLabel} · ${lintSummary}`,
       matchOnDescription: true,
@@ -591,6 +612,7 @@ module.exports = {
   formatDialectBadge,
   formatHealthStatusBar,
   healthReportMarkdown,
+  pendingBreakdown,
   isUnsupportedCommandError,
   lintStatusSummary,
   normalizeDialectInfo,
