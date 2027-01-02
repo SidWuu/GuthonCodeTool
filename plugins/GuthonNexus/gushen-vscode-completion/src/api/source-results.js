@@ -10,6 +10,8 @@ const UPLOAD_FILE_LABELS = {
     UNCHANGED: '无需上传',
     FAILED: '失败',
     NOT_PERFORMED: '未执行',
+    FIRST_SAVE_READY: '可首次保存',
+    CONFIRMED_NOT_SAVED: '核实未保存',
     REMOTE_VERIFIED_LOCAL_CONFLICT: '本地冲突',
     REMOTE_VERIFIED_LOCAL_PENDING: '本地待同步',
 };
@@ -17,10 +19,11 @@ const UPLOAD_FILE_LABELS = {
 const completion = value => value === true ? '完成' : value === false ? '未完成' : '未返回';
 const resultError = error => [error.code, error.message].filter(Boolean).join(' · ');
 
-function receiptLines({ operationId, stage, complete }) {
+function receiptLines({ operationId, stage, complete, index }) {
     const lines = [];
     if (operationId) lines.push(`操作编号：${operationId}`);
-    if (typeof complete === 'boolean') lines.push(`总体结果：${completion(complete)}${stage ? `（${stage}）` : ''}`);
+    if (stage === 'REMOTE_READBACK_VERIFIED' && index?.complete === false) lines.push('上传已核验，本地索引待处理');
+    else if (typeof complete === 'boolean') lines.push(`总体结果：${completion(complete)}${stage ? `（${stage}）` : ''}`);
     else if (stage) lines.push(`状态：${stage}`);
     return lines;
 }
@@ -104,10 +107,12 @@ function uploadResultLines(result, paths = result.paths || []) {
     const details = [];
     for (const item of rows) {
         const pending = UPLOAD_UNVERIFIED_STAGES.has(item.stage) || item.stage === 'PREPARED' || !item.stage;
-        const label = item.localConflicts?.length ? '本地冲突' : pending ? '待核对' : UPLOAD_FILE_LABELS[item.stage] || item.stage;
+        const failedFirstSave = item.stage === 'FIRST_SAVE_READY' && item.procedureProtocol === 'native-first';
+        const label = failedFirstSave ? '首次保存未完成' : item.localConflicts?.length ? '本地冲突' : pending ? '待核对' : UPLOAD_FILE_LABELS[item.stage] || item.stage;
         counts.set(label, (counts.get(label) || 0) + 1);
         if (rows.length === 1 || !UPLOAD_DONE.has(item.stage) || item.localConflicts?.length) {
-            details.push([item.path, label, pending && item.stage !== 'UNKNOWN' && item.stage, item.code, item.message]
+            details.push([item.path, label, pending && item.stage !== 'UNKNOWN' && item.stage, item.code,
+                item.saveError, item.saveHttpStatus && 'HTTP '+item.saveHttpStatus, item.message]
                 .filter(Boolean).join(' · '));
         }
     }
@@ -116,10 +121,17 @@ function uploadResultLines(result, paths = result.paths || []) {
     lines.push(...limitedResultLines(details, line => line));
     const normalized = results.filter(item => item.stage === 'REMOTE_READBACK_VERIFIED' && item.sourceNormalized).length;
     if (normalized) lines.push(`平台规范化并同步到本地 ${normalized} 项`);
-    if (counts.has('待核对')) lines.push('请按原操作编号回读核对，避免重复上传');
+    if (counts.has('待核对') && result.kind === 'module-upload') {
+        lines.push('请核对谷神模块参数的签出人、版本和保存内容。结果未确认时不要重发。');
+    } else if (counts.has('待核对')) lines.push(result.mutationRetried === false
+      ? '请对照原提交与平台当前内容，核对谷神修改历史。结果未确认时不要重发。'
+      : '在「当前项目」点「核对当前修改」，工具会查找对应的上传记录。');
+    if (counts.has('可首次保存')) lines.push('原操作未重发。核对差异并确认后，仅保存所选函数。');
+    if (counts.has('未执行')) lines.push('未执行的文件没有发送，可在本地修改中单独选择和审阅。');
     if (counts.has('本地待同步')) lines.push('平台已回读，按原操作编号同步本地，切勿重新上传');
-    if (result.index?.complete === false) lines.push('索引未完成，请修复本地索引，已回读的文件无需再上传');
-    if (result.mutationRetried === false) lines.push('本次仅核对原上传');
+    if (result.index?.complete === false) lines.push('已回读的文件无需再上传。请在“项目源码”中点击索引提示查看处理方法。');
+    if (result.checkedAfterSave) lines.push('已自动核对本次保存，未重发');
+    else if (result.mutationRetried === false) lines.push('本次仅核对原上传');
     lines.push('平台最终提交：未执行');
     return lines;
 }

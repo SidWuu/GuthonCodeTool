@@ -246,6 +246,9 @@ class ApiStore:
         if for_upload:
             from .upload_review import fingerprint
             result["reviewHash"] = fingerprint(self.workspace, result)
+            if result["metadata"].get("sourceType") == "procedure":
+                from .procedure_save import unversioned
+                result["initialProcedure"] = unversioned(result["metadata"])
         return result
 
     def _read_source(self, path):

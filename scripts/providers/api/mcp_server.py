@@ -280,11 +280,12 @@ TOOLS.append(_tool("load_module_parameter", "按清单身份读取一个模块�
 SOURCE_UPLOAD_TOOLS = [
     _tool(
         "upload_sources",
-        "使用已登录的 Nexus 会话上传本批已审阅普通 API 源码。先核对目标及差异并取得用户授权，按路径传入已审阅的 expectedHashes 和 reviewHashes。调用前记录操作编号，中断时按原编号查回执和回读。",
+        "使用已登录的 Nexus 会话上传本批已审阅普通 API 源码。先核对目标及差异并取得用户授权，按路径传入已审阅的 expectedHashes 和 reviewHashes。将审阅时 initialProcedure=true 的函数路径放入 initialProcedurePaths。调用前记录操作编号，中断时按原编号查回执和回读。",
         {
             **W, "operationId": UPLOAD_OPERATION_ID,
             "paths": {"type": "array", "minItems": 1, "maxItems": 200, "items": PATH},
             "expectedHashes": UPLOAD_HASHES, "reviewHashes": UPLOAD_HASHES,
+            "initialProcedurePaths": {"type": "array", "minItems": 1, "maxItems": 200, "items": PATH},
             "confirm": {"type": "boolean", "enum": [True]}, "remark": S,
         },
         ["workspaceKey", "operationId", "paths", "expectedHashes", "confirm"],

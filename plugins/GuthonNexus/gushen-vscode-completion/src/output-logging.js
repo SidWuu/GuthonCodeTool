@@ -102,7 +102,7 @@ function timedOutput(channel, options = {}) {
             '────────────────────────────────────────',
             '',
         ].join('\n'));
-        channel.show(true);
+        if (operationIdOrOptions?.reveal !== false) channel.show(true);
     },
     withOperation(operationId) {
       const scopedOpId = sanitizeOperationId(operationId);

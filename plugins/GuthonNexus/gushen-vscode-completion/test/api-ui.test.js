@@ -144,6 +144,21 @@ test('Nexus session upload reaches its authenticated ToolHost only after checkin
     assert.equal((await requestUpload()).result.operationId, upload.operationId);
     assert.deepEqual(forwarded, [upload]);
 });
+test('a second project upload click cannot queue another review during save or readback',async t=>{
+  const f=fixture(t),key='projects.demo';
+  t.after(()=>f.api.dispose());
+  const upload=f.handlers.get('gushenCompletion.uploadApiSource');
+  let release, calls=0;
+  const wait=new Promise(resolve=>{release=resolve;});
+  t.mock.method(f.api.sourceTree,'upload',async()=>{calls++;await wait;});
+  const first=upload(key), second=upload(key);
+  release();
+  await Promise.all([first,second]);
+  assert.equal(calls,1);
+  await upload(key);
+  assert.equal(calls,2);
+});
+
 test('SCM stage, restore and upload forward the entire file selection within one project',async t=>{
   const f=fixture(t),key='projects.demo',calls=[];
   t.after(()=>f.api.dispose());
@@ -208,6 +223,18 @@ async function scmUploadFixture(t) {
   return {...f,ui,key,record,state,call,selected:(...paths)=>call('uploadApiSource',...paths.map(row)),
     staged:()=>[...ui.stagedFiles(key,checkoutPath).keys()]};
 }
+
+test('uploading a pending SCM entry leads directly to review of that file and never sends the batch',async t=>{
+  const f=await scmUploadFixture(t);
+  f.state.files[0].uploadPending=true;
+  const matches=[];
+  t.mock.method(f.ui,'verifyUpload',async(key,records,timing,filter)=>matches.push([key,filter]));
+  f.vscode.window.showWarningMessage=async()=>assert.fail('The upload command already selected the pending file');
+  await f.selected('a','b');
+  assert.deepEqual(matches,[[f.key,{path:'a'}]]);
+  assert.deepEqual(f.state.sent,[]);
+  assert.equal(f.errors.length,0);
+});
 
 test('SCM uploads only the explicit staged subset, ordinary rows or mixed rows and leaves the remark alone',async t=>{
   const f=await scmUploadFixture(t);
@@ -733,8 +760,11 @@ test('manifest exposes API source navigation, PAGE management and SCM actions',(
   const commandsForGroup=(menu,group)=>menu.filter(item=>item.group.startsWith('inline')
     && (!item.when.includes('scmResourceGroup == ') || item.when.includes('scmResourceGroup == '+group)))
     .map(item=>item.command.split('.').at(-1));
-  assert.deepEqual(commandsForGroup(apiActions,'staged'),['openApiOriginalSource','unstageApiSource','openApiChangeInNexus']);
-  assert.deepEqual(commandsForGroup(apiActions,'changes'),['openApiOriginalSource','revertApiSource','stageApiScmChanges','openApiChangeInNexus']);
+  assert.deepEqual(commandsForGroup(apiActions,'staged'),['verifyApiUpload','openApiOriginalSource','unstageApiSource','openApiChangeInNexus']);
+  assert.deepEqual(commandsForGroup(apiActions,'changes'),['verifyApiUpload','openApiOriginalSource','revertApiSource','stageApiScmChanges','openApiChangeInNexus']);
+  const recovery=apiActions.filter(item=>item.command==='gushenCompletion.verifyApiUpload');
+  assert.equal(recovery.length,2);
+  assert.ok(recovery.every(item=>item.when.includes('scmResourceState == guthonApi.pending')));
   for(const command of ['stageApiScmChanges','unstageApiSource']) {
     assert.ok(apiActions.some(item=>item.command===`gushenCompletion.${command}` && item.group==='modification@1'));
   }

@@ -26,6 +26,53 @@ class UploadHistoryTest(WorkspaceCase):
         self.store._receipt({"operationId": identifier, "kind": kind, "stage": stage,
                              "workspaceKey": self.workspace["workspaceKey"], **data})
 
+    def test_read_failures_remain_in_history_but_not_in_write_health(self):
+        from common.team_governance import _collect_pending_operations
+        for name, method, endpoint in [
+            ("read", "GET", "/develop/vscode/source/download/getProcFun.htm"),
+            ("info", "POST", "/develop/dev/pages/getPageBaseInfo.htm"),
+            ("save", "POST", "/develop/procedure/admin/saveFunScript.htm"),
+            ("other", "GET", "/unknown.htm"),
+        ]:
+            self.receipt(name, "platform-request", "UNKNOWN", method=method, endpoint=endpoint)
+        self.assertEqual({i["operationId"] for i in _collect_pending_operations(self.workspace)["items"]},
+                         {"save", "other"})
+        self.assertEqual(self.store.operation("read")["stage"], "UNKNOWN")
+
+    def test_old_page_and_absent_function_leave_inbox_but_cannot_authorize_replay(self):
+        from common.team_governance import _collect_pending_operations
+        from providers.api.upload_history import check_pending
+        page, gone = "page.xml", "gone.gss"
+        self.store.root.mkdir(parents=True, exist_ok=True)
+        self.api("configure", serverUrl="https://example.invalid", systemIds=["S1"], dataSourceIds=["D1"],
+                 allSystems=False, includeProjectFiles=False)
+        self.store = ApiStore(self.workspace)
+        self.store._verify_binding(create=True)
+        self.store.path.touch()
+        for name, path in [("first", page), ("second", page), ("gone", gone)]:
+            row = dict(path=path, stage="UNKNOWN", submittedHash=digest("submitted"), beforeHash=digest("old"),
+                       code="API_REMOTE_RESULT_UNKNOWN")
+            if path == page:
+                row.update(pageProtocol="native-json", nativeAcceptedVersion=name,
+                           code="API_PAGE_NATIVE_READBACK_MISMATCH")
+            self.receipt(name, paths=[path], results=[row])
+        current = dict(baseHash=digest("new"), sourceHash=digest("new"),
+                       metadata=dict(pageSource="native-editor", versionMac="current"))
+        def read(store, path):
+            if path == gone:
+                raise ApiError("API_SOURCE_NOT_FOUND", "absent")
+            return current
+        with patch.object(ApiStore, "read", read):
+            history = self.api("history", pendingOnly=True)
+            self.assertEqual(history["pendingUploads"], [])
+            self.assertEqual(len(history["historicalUploads"]), 3)
+            self.assertEqual(_collect_pending_operations(self.workspace)["count"], 0)
+            with self.assertRaisesRegex(ApiError, "不能重新上传"):
+                check_pending(self.store, [page])
+            current["sourceHash"] = digest("edit")
+            (self.store.root / gone).write_text("returned")
+            self.assertEqual(len(self.api("history", pendingOnly=True)["pendingUploads"]), 3)
+
     def test_unknown_is_visible_after_every_history_page_and_restart(self):
         self.receipt("early", results=[{"path": "a", "stage": "REMOTE_READBACK_VERIFIED"},
                                        {"path": "b", "stage": "UNKNOWN"}], paths=["a", "b"])
@@ -47,6 +94,44 @@ class UploadHistoryTest(WorkspaceCase):
         self.assertNotIn("operations", restarted)
         self.receipt("early", stage="REMOTE_READBACK_VERIFIED")
         self.assertEqual(self.api("status")["unverifiedUploadCount"], 0)
+
+    def test_health_excludes_acknowledged_requests_and_unsent_preparations_only(self):
+        from common.team_governance import _collect_pending_operations
+
+        self.receipt("ack", "platform-request", "PLATFORM_ACKNOWLEDGED",
+                     readbackStatus="NOT_PERFORMED", platformResult="ACKNOWLEDGED")
+        self.receipt("legacy", "platform-request", "PLATFORM_ACKNOWLEDGED", receiptStatus="PENDING",
+                     dispatchStatus="DISPATCHED", readbackStatus="PENDING", platformResult="UNKNOWN")
+        self.receipt("waiting", "platform-request", "UNKNOWN")
+        self.receipt("badAck", "platform-request", "PLATFORM_ACKNOWLEDGED", readbackStatus="UNKNOWN")
+        self.receipt("empty", stage="PREPARED", paths=["idle"], results=[])
+        self.receipt("preflight", stage="PREPARED", paths=["unused"],
+                     results=[{"path": "unused", "stage": "REMOTE_REQUEST_PREPARED"}])
+        self.receipt("upload", paths=["p", "q"], results=[{"path": "p", "stage": "UNKNOWN"}])
+        self.receipt("conflict", results=[{"path": "r", "stage": "REMOTE_VERIFIED_LOCAL_CONFLICT"}])
+        self.receipt("damaged", stage="PREPARED", paths=["lost"], results=[])
+        (self.root / "damaged" / ("submitted-" + digest("lost") + ".txt")).write_text("still here")
+        for _ in range(2):
+            summary = _collect_pending_operations(self.workspace)
+            self.assertEqual({item["operationId"] for item in summary["items"]},
+                             {"waiting", "badAck", "upload", "conflict", "damaged"})
+        self.assertEqual(self.api("operation", operationId="ack")["stage"], "PLATFORM_ACKNOWLEDGED")
+        self.assertEqual(self.api("status", summaryOnly=True)["unverifiedUploadCount"], 2)
+
+    def test_project_summary_counts_only_in_scope_changes_blocked_by_pending_uploads(self):
+        self.receipt("early", paths=["a", "b"], results=[{"path": "a", "stage": "UNKNOWN"}])
+        self.receipt("elsewhere", paths=["c"], results=[{"path": "c", "stage": "UNKNOWN"}])
+        files = [
+            {"path": path, "state": state, "inScope": True, "readonly": False}
+            for path, state in (("a", "MODIFIED"), ("b", "MODIFIED"), ("c", "CLEAN"), ("d", "CONFLICT"))
+        ]
+        with patch.object(ApiStore, "status", return_value=files):
+            status = self.api("status")
+        self.assertEqual(status["unverifiedUploadCount"], 2)
+        self.assertEqual(status["summary"]["pendingChangeCount"], 1)
+        self.assertEqual(status["summary"]["conflictCount"], 1)
+        self.assertEqual(status["summary"]["uploadableCount"], 1)
+        self.assertIsNone(self.api("status", summaryOnly=True)["summary"]["pendingChangeCount"])
 
     def test_health_and_pending_share_terminal_checks_but_recheck_changed_receipts(self):
         from common.team_governance import _collect_pending_operations

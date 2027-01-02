@@ -18,7 +18,7 @@ const {PageEditorController} = require('../page-editor/controller');
 const {DIFF_SCHEME,ApiQuickDiff,revertQuickDiffChange}=require('../source/quick-diff');
 const {checkOfficialUpdate,rollbackOfficialUpdate} = require('../official-update');
 const {ViewTree}=require('../view-tree');
-const REMOTE_ACTIONS = new Set(['session','captcha','login','logout','systems','data-sources','designer-context','system-menu','pull','scope-apply','refresh','prepare-page-edit','upload','upload-reviewed','verify-upload','sync-database','platform-request','create-function','reference-sync','module-parameters-sync','module-parameter-load','module-upload']);
+const REMOTE_ACTIONS = new Set(['session','captcha','login','logout','systems','data-sources','designer-context','system-menu','pull','scope-apply','refresh','prepare-page-edit','upload','upload-reviewed','verify-upload','review-upload','resolve-upload','sync-database','platform-request','create-function','reference-sync','module-parameters-sync','module-parameter-load','module-upload']);
 const LOGGED_ACTIONS = new Set(['pull','scope-apply','refresh','prepare-page-edit','upload','upload-reviewed','verify-upload','create-function','module-parameters-sync','module-parameter-load','module-upload']);
 const MAX_LOGGED_INDEX_DIAGNOSTICS = 10;
 
@@ -44,7 +44,11 @@ function logApiResult(output, label, result) {
   }
   if (!index) return;
   const indexStatus = index.complete ? '完成' : index.indexGeneration ? '已建立，部分源码待解析' : '未完成';
-  output.appendLine(`${label} · 索引${indexStatus} · 诊断 ${index.diagnosticCount ?? '未返回'} 项`);
+  const count = Number.isInteger(index.diagnosticCount) ? ` · 诊断 ${index.diagnosticCount} 项` : '';
+  output.appendLine(`${label} · 索引${indexStatus}${count}${logCode(index.code) ? ' · '+index.code : ''}`);
+  if (result.stage === 'REMOTE_READBACK_VERIFIED' && index.complete === false) {
+    output.appendLine(`${label} · 上传已核验，无需重新上传。请在“项目源码”中点击索引提示查看处理方法。`);
+  }
   const diagnostics = Array.isArray(index.diagnostics) ? index.diagnostics : [];
   const logged = diagnostics.slice(0, MAX_LOGGED_INDEX_DIAGNOSTICS);
   for (const {code} of logged) {
@@ -123,6 +127,9 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
         action==='upload-reviewed' && input?.reviewHashes ||
         action==='resolve-conflict' && input?.expectedReviewHash) {
       options={...options,requiredCapability:'api-source-review-v1'};
+    }
+    if (action==='review-upload' || action==='resolve-upload' || action==='upload-reviewed' && input?.initialProcedurePaths) {
+      options={...options,requiredCapability:'api-upload-recovery-v1'};
     }
     const client=REMOTE_ACTIONS.has(action)?remoteProcessClient:processClient;
     return boundClient(current,client,'谷神 API').run(key,'api',[action,...(input === undefined ? []:['--stdin'])],input,options);
@@ -211,7 +218,8 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
         clock.mark('呈现');
         clock.bind(result.operationId);
         clock.summary(result.timing);
-        clock.outcome=result.complete===false?'部分完成':'已返回';
+        clock.outcome=result.stage==='REMOTE_READBACK_VERIFIED' && result.index?.complete===false
+          ? '上传已核验，本地索引待处理' : result.complete===false?'部分完成':'已返回';
         if(output)logApiResult(output,clock.label,result);
       }
       if(action==='login'){ui.menuAttempts.delete(key);ui.invalidate(key);ui.refresh();}
@@ -255,7 +263,7 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
       if(!timing)clock?.finish();
       if(action==='logout')onUpdated?.();
       // A lost response can still leave a new pending receipt.
-      if(action==='upload' || action==='upload-reviewed' || action==='verify-upload'
+      if(action==='upload' || action==='upload-reviewed' || action==='verify-upload' || action==='resolve-upload'
           || action==='pull' || action==='scope-apply' || action==='reference-sync' || action==='module-parameters-sync'
           || action==='module-parameter-load' || (action==='module-upload' && input?.action!=='preview')
           || (action==='module-parameter' && input?.action==='save'))invalidateStatus(key);
@@ -534,7 +542,11 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
     openApiOriginalSource: async (key,p) => ui.openOriginalSources(key,p),
     showApiDiff: async (key,p) => ui.diff(key,p),
     revertApiSource: async (key,p) => ui.applyScmChangeAction(key,'revert',p),
-    uploadApiSource: async (key,p,value,timing) => ui.upload(key,Array.isArray(p) ? p : p ? [p] : undefined,{timing,scmMode:(value?.resourceUri || value)?.scheme==='guthon-api-change'?'selected':undefined}),
+    uploadApiSource: async (key,p,value,timing) => {
+      const paths=Array.isArray(p) ? p : p ? [p] : undefined;
+      const scmMode=(value?.resourceUri || value)?.scheme==='guthon-api-change'?'selected':undefined;
+      return ui.upload(key,paths,{timing,scmMode,interactive:true});
+    },
     openApiDesigner: async (key,p) => openDesigner({vscode,run,ui,key,sourcePath:p,onUpdated,editorState,panels:designerPanels,
       ensureWorkspace:async key=>{
         const known=ui.workspaces.get(key)?.checkoutPath;
@@ -590,7 +602,7 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
         const result=await run(key,'configure',{includeProjectFiles:choice.value});ui.invalidate(key);ui.setIndexResult(key,result.index || {});await ui.updateScm(key);onUpdated?.();
       });
     },
-    verifyApiUpload: async (key,_path,_value,timing) => ui.verifyUpload(key,undefined,timing),
+    verifyApiUpload: async (key,path,value,timing) => ui.verifyUpload(key,undefined,timing,{path,currentOnly:value?.currentOnly}),
     searchApiSource: async key => vscode.commands.executeCommand('gushenCompletion.searchWorkspace',key),
     editApiPage: async (key,p,value) => handlers.openApiPageEditor(key,p,value),
   });
@@ -598,7 +610,9 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
   const pathCommands=new Set(['editModuleParameter','previewModuleParameter','openApiSource','openApiChangeInNexus','previewApiSource','openApiOriginalSource','showApiDiff','showApiOriginalPath','stageApiScmChanges','unstageApiSource','revertApiSource','uploadApiSource','openApiDesigner','openApiFragment','openApiFieldCollection','openApiPageEditor','editApiPage','refreshApiObject','resolveApiConflict','syncApiDatabase','createApiFunction']);
   const batchCommands=new Set(['openApiOriginalSource','stageApiScmChanges','unstageApiSource','revertApiSource','uploadApiSource','uploadModuleParameters']);
   const measuredCommands = new Set(['pullApiSource','refreshApiObject','uploadStagedApiSources','uploadUnstagedApiSources','uploadApiSource','verifyApiUpload']);
+  const projectUploadReviews=new Set();
   const execute = name => async (value,sourcePath,...remaining)=>{
+    let reviewing;
     const output=measuredCommands.has(name) && getOutput?.();
     const timing=output ? new ApiTiming(name,output) : undefined;
     try {
@@ -627,11 +641,23 @@ function activateApi({vscode, context, getTool, processClient, onUpdated, onStat
             : [...new Set([objectPath,...entries.map(item=>item.path)])];
         }
       }
+      if (name==='uploadApiSource' && !selected) {
+        if (projectUploadReviews.has(key)) {
+          if(timing) timing.outcome='已有上传审阅';
+          vscode.window.setStatusBarMessage?.('正在处理本次审阅上传，请等待结果',3000);
+          return;
+        }
+        reviewing=key;
+        projectUploadReviews.add(key);
+      }
       ui.track(key);return await handlers[name](key,selected,value,timing);
     } catch(error) {
       if(timing)timing.outcome=logCode(error.code) || 'COMMAND_FAILED';
       return vscode.window.showErrorMessage(`${value?.kind?.startsWith('legacy-')?'谷神源码':'谷神 API'}：${error.message}`);
-    } finally {timing?.finish();}
+    } finally {
+      if(reviewing) projectUploadReviews.delete(reviewing);
+      timing?.finish();
+    }
   };
   const official = action => async()=>{try {return await action({vscode,context});} catch(error) {return vscode.window.showErrorMessage(`官方能力更新：${error.message}`);}};
   const registrations = [

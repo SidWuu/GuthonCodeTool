@@ -794,10 +794,30 @@ class ApiFullPullTest(WorkspaceCase):
         self.assertNotIn("timing",self.store.operation(operation))
         for value in ("private",self.key,source):
             self.assertNotIn(value,result["timing"])
-        with output_to(lines.append):
-            self.api("verify-upload", {"operationId":operation})
+        with output_to(lines.append), patch.object(index, "update") as update, patch.object(ApiStore, "_receipt") as write:
+            checked = self.api("verify-upload", {"operationId":operation})
+            self.assertTrue(checked["complete"])
+            self.assertFalse(checked["mutationRetried"])
+            update.assert_not_called()
+            write.assert_not_called()
         self.assertIn(operation,lines[-1])
         self.assertEqual(len(posts),1)
+
+    def test_verified_receipt_keeps_diagnostic_count_and_retries_only_pending_index(self):
+        self.api("pull")
+        path = self.path("first")
+        (self.store.root / path).write_bytes(b"edited\n")
+        saves = self.procedure_upload()
+        with patch.object(index, "update", return_value={"complete": False, "diagnosticCount": 3}):
+            result = self.api("upload", {"paths": [path], "confirm": True})
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["index"]["diagnosticCount"], 3)
+        self.assertEqual(result["stage"], "REMOTE_READBACK_VERIFIED")
+        with patch.object(index, "update", wraps=index.update) as update:
+            checked = self.api("verify-upload", {"operationId": result["operationId"]})
+            update.assert_called_once()
+        self.assertTrue(checked["complete"])
+        self.assertEqual(len(saves), 1)
 
     def test_ordinary_upload_keeps_unreviewed_merge_out_of_checkout_and_off_platform(self):
         base = self.platform.functions["first"]["funScript"] = "a();\na();\na();\n"
@@ -1327,6 +1347,11 @@ class ApiFullPullTest(WorkspaceCase):
             self.assertEqual(unverified["results"][0]["stage"], "UNKNOWN")
             self.assertIn("回读版本", unverified["results"][0]["message"])
             self.assertEqual(self.store.baseline(path), "")
+            comparison = self.api("review-upload", {"operationId":pending["operationId"], "path":path})
+            self.assertEqual((comparison["acceptedVersion"], comparison["remoteVersion"]), ("accepted", "other"))
+            self.assertFalse(comparison["canResolve"])
+            self.assertEqual(json.loads(comparison["submitted"])["compScript"], submitted)
+            self.assertEqual(self.store.operation(pending["operationId"])["results"][0]["stage"], "UNKNOWN")
 
             later = "#return('later local edit')\n"
             self.store.write(path, later, self.store.read(path)["sourceHash"])

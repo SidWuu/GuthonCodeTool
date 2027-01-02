@@ -1,4 +1,5 @@
 const {ViewTree}=require('./view-tree');
+const {pendingBreakdown}=require('./rule-diagnostics');
 const {uploadPermission}=require('./workspace-source-upload');
 
 class ProjectOverview {
@@ -89,7 +90,7 @@ class ProjectOverview {
         const pendingCount=Number.isInteger(health.pendingOperations?.count)?health.pendingOperations.count:0;
         if(pendingCount>0) {
           descParts.push(`待核验 ${pendingCount}`);
-          tooltipLines.push(`待核验操作：${pendingCount}`);
+          tooltipLines.push(`待核验操作：${pendingCount}${pendingBreakdown(health.pendingOperations)}`);
         }
         if(health.lint) {
           const lint=health.lint;

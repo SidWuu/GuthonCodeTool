@@ -15,6 +15,25 @@ from test_provider_regressions import WorkspaceCase
 
 
 class ApiRequestTimeoutTest(WorkspaceCase):
+    def test_save_transport_evidence_omits_response_and_does_not_retry(self):
+        from urllib.error import HTTPError, URLError
+        from providers.api.client import save_failure_details
+        for error, key, expected in (
+            (HTTPError("private", 504, "private", {}, None), "saveHttpStatus", 504),
+            (URLError(TimeoutError("private")), "saveFailure", "等待平台超时"),
+            (ConnectionResetError("private"), "saveFailure", "连接被重置"),
+            (IncompleteRead(b"private"), "saveFailure", "HTTP 应答不完整"),
+        ):
+            opener = Mock()
+            opener.open.side_effect = error
+            client = ApiClient("https://fixture.invalid", opener=opener)
+            with self.assertRaises(ApiError) as caught:
+                client.request("/develop/procedure/admin/saveFunScript.htm", form={"funScript": "private"})
+            details = save_failure_details(caught.exception)
+            self.assertEqual(details[key], expected)
+            self.assertNotIn("private", str(details))
+            self.assertEqual(opener.open.call_count, 1)
+
     def test_unexpected_login_data_stops_before_the_next_step_without_a_session(self):
         for step, replies in (
             ("login", [["unexpected"]]),

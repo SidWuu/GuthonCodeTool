@@ -1694,11 +1694,11 @@ function activate(context) {
         return vscode.window.showErrorMessage(`规范检查未完成：${error.message}`);
       }
     }),
-    vscode.commands.registerCommand('gushenCompletion.showProjectHealth', async (value = '') => {
+    vscode.commands.registerCommand('gushenCompletion.showProjectHealth', async (value = '', options) => {
       try {
         const workspace = await selectWorkspace(workspaceKeyFrom(value));
         if (!workspace) return undefined;
-        return await ruleDiagnostics.showProjectHealth(workspace.workspaceKey, { workspace });
+        return await ruleDiagnostics.showProjectHealth(workspace.workspaceKey, { workspace, report:options?.report===true });
       } catch (error) {
         return vscode.window.showErrorMessage(`项目健康状态读取失败：${error.message}`);
       }

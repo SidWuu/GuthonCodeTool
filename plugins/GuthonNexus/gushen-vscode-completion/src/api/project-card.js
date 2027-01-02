@@ -33,6 +33,7 @@ function extractHealthSummary(health) {
   const dialect=health.dialect?.dialect ? String(health.dialect.dialect) : (health.dialect ? '未确认' : undefined);
   const standardsVersion=health.governance?.standardsVersion ? String(health.governance.standardsVersion) : undefined;
   const governanceStatus=health.governance?.installed===false ? '未安装'
+    : health.governance?.gitHook?.gitConfigConflict ? 'Git 钩子冲突'
     : Number(health.governance?.conflictCount)>0 ? `冲突 ${health.governance.conflictCount}`
     : health.governance?.status ? String(health.governance.status) : undefined;
   const pendingOps=Number.isInteger(health.pendingOperations?.count) ? health.pendingOperations.count : undefined;
@@ -43,7 +44,12 @@ function extractHealthSummary(health) {
     warningCount: Number(health.lint.warningCount) || 0,
   } : undefined;
   if(!dialect && !standardsVersion && !governanceStatus && pendingOps===undefined && !lint)return undefined;
-  return {dialect,standardsVersion,governanceStatus,pendingOps,lint,status:health.status};
+  const items = health.pendingOperations?.items;
+  const platformPending = Array.isArray(items) && items.length === pendingOps
+    ? items.filter(item=>item?.operationKind==='platform-request').length : 0;
+  const governance=health.governance || {};
+  const needsRules=governance.installed===false || governance.updateAvailable===true;
+  return {dialect,standardsVersion,governanceStatus,pendingOps,platformPending,lint,status:health.status,needsRules};
 }
 function cardModel(workspace,status={},authentication={authenticated:true,session:status.lastLogin},health=undefined) {
   const sourceMode=workspace.sourceMode || 'api';
@@ -83,6 +89,13 @@ function cardModel(workspace,status={},authentication={authenticated:true,sessio
   const files=(status.files||[]).filter(file=>file.inScope!==false);
   const uploadableCount=status.summaryComplete===false ? null : status.summary ? status.summary.uploadableCount
     : files.filter(file=>file.state==='MODIFIED'&&!file.readonly&&!file.uploadPending).length;
+  const pendingChanges=status.summaryComplete===false ? 0 : status.summary?.pendingChangeCount ??
+    files.filter(file=>file.state==='MODIFIED'&&!file.readonly&&file.uploadPending).length;
+  const conflicts=status.summaryComplete===false ? 0 : status.summary?.conflictCount ??
+    files.filter(file=>file.state==='CONFLICT').length;
+  const availability=uploadState(uploadableCount);
+  if(!reason && uploadableCount===0 && (pendingChanges || conflicts))availability.uploadHint='';
+  else if(!reason && uploadableCount===0 && status.summary?.changedCount>0)availability.uploadHint='有修改暂不可上传，请在本地修改中检查文件状态';
   const session=authentication.session||status.lastLogin;
   const scope=status.pendingScope || status.settings;
   const scopeLabel=scope.allSystems?'全部子系统':`${scope.systemIds.length} 个子系统`;
@@ -97,7 +110,7 @@ function cardModel(workspace,status={},authentication={authenticated:true,sessio
     sourceCount:status.summary?.sourceCount ?? files.length,changed:status.summaryComplete===false ? null : status.summary?.changedCount ?? files.filter(file=>file.state!=='CLEAN').length,
     ...(healthSummary ? {health:healthSummary} : {}),
     canPull:!!status.settings.serverUrl&&(scope.allSystems||scope.systemIds.length>0),
-    ...uploadState(uploadableCount)};
+    ...availability,pendingChanges,conflicts};
 }
 function projectCardHtml(model,{nonce=crypto.randomBytes(18).toString('base64'),css='',form={}}={}) {
   const e=escapeHtml;
@@ -125,14 +138,19 @@ function projectCardHtml(model,{nonce=crypto.randomBytes(18).toString('base64'),
     const details=legacy ? (model.address ? row('地址',model.address) : '')+(model.user ? row('用户',model.user) : '')+row('目录',model.root)
       : row('版本',model.version)+row('地址',model.address)+row('用户',model.user);
     const sourceLabel=model.sourceCount==null ? (model.index?.ready?'源码待检查':'索引待建立') : model.sourceCount+' 源码';
-    const uploadLabel=mode==='SVN'?'提交 SVN':mode==='DATABASE'?'上传源码':model.canUpload?'选择上传范围':'上传代码';
+    const oneFile=!legacy && model.uploadableCount===1 && !model.stagedCount;
+    const uploadLabel=mode==='SVN'?'提交 SVN':mode==='DATABASE'?'上传源码':oneFile?'审阅上传':model.canUpload?'选择上传范围':'上传代码';
     const pullHint=model.pending?'正在核验登录状态':model.canPull?'拉取当前范围源码':'请检查项目连接和同步范围';
     let healthStrip='';
     if(model.health) {
       const parts=[];
       if(model.health.dialect)parts.push(`<span title="当前项目谷神方言">方言 ${e(model.health.dialect)}</span>`);
-      if(model.health.standardsVersion || model.health.governanceStatus)parts.push(`<span title="团队规范与治理状态">规范 ${e(model.health.standardsVersion || model.health.governanceStatus)}</span>`);
-      if(Number(model.health.pendingOps)>0)parts.push(`<span class="has-changes" title="待核验操作数">待核验 ${e(model.health.pendingOps)}</span>`);
+      const issue=model.health.governanceStatus;
+      if(issue?.includes('冲突') || issue==='conflict')parts.push(`<span class="health-error">${e(issue==='conflict'?'规则冲突':issue)}</span>`);
+      else if(model.health.standardsVersion || issue)parts.push(`<span title="团队规范与治理状态">规范 ${e(model.health.standardsVersion || issue)}</span>`);
+      if(model.health.platformPending)parts.push(`<span class="has-changes">平台请求待核验 ${e(model.health.platformPending)}</span>`);
+      else if(Number(model.health.pendingOps)>0 && model.health.pendingOps!==model.pendingUploads)
+        parts.push(`<span class="has-changes" title="项目中全部待处理操作，含未决上传">待核验 ${e(model.health.pendingOps)}</span>`);
       if(model.health.lint) {
         const l=model.health.lint;
         const lintText=l.status==='env-error'?'检查异常'
@@ -143,15 +161,32 @@ function projectCardHtml(model,{nonce=crypto.randomBytes(18).toString('base64'),
         const cls=(l.status==='error' || l.status==='env-error' || l.errorCount>0)?' class="health-error"':(l.status==='warning' || l.warningCount>0)?' class="has-changes"':'';
         parts.push(`<span${cls} title="最近一次规范检查状态">${e(lintText)}</span>`);
       }
-      if(parts.length)healthStrip=`\n<div class="health-summary" aria-label="项目健康摘要">${parts.join('')}</div>`;
+      if(parts.length)healthStrip=`<button class="health-summary" data-action="health" title="查看项目健康与规范状态">${parts.join('')}</button>`;
     }
-    content=`<section aria-label="当前项目详情" class="project-card"><dl>${row('项目',model.project)}${row('同步',mode)}${details}</dl></section>
-<div class="primary-actions"><button data-action="pull" ${ready&&model.canPull&&!model.pending?'':'disabled'} title="${pullHint}">更新源码</button><button class="secondary" data-action="upload" ${ready&&model.canUpload&&!model.pending?'':'disabled'}>${uploadLabel}</button></div>
-${!legacy && model.canUpload && !model.stagedCount ? `<div class="source-summary">全部可上传项（${e(model.uploadableCount)}）· 可按文件选择</div>` : ''}
+    const verifyButton=`<button class="secondary" data-action="verifyCurrent" ${model.pending?'disabled':''} title="先查上次保存结果，上传前仍会打开差异">核对当前修改</button>`;
+    const verifyFirst=!legacy && model.pendingChanges>0 && !model.canUpload;
+    const recovery=model.pendingUploads && !(verifyFirst && model.pendingUploads===1 && model.pendingChanges===1) ? `<section class="pending-review${model.pendingChanges?' impacted':''}" aria-label="上传结果">
+      ${model.pendingChanges ? `<strong>${e(model.pendingChanges)} 项修改需核对</strong>` : ''}
+      ${model.pendingChanges && !verifyFirst ? verifyButton : ''}
+      <button class="text-action" data-action="verify" title="查看全部待核对的上传记录">待回读 ${e(model.pendingUploads)} 批 ›</button>
+      </section>` : '';
+    const nextAction=verifyFirst ? verifyButton : !legacy && model.conflicts && !model.canUpload
+      ? '<button class="secondary" data-action="changes">处理冲突</button>'
+      : `<button class="secondary" data-action="upload" ${ready&&model.canUpload&&!model.pending?'':'disabled'}>${uploadLabel}</button>`;
+    let teamHelp='';
+    if(model.health?.governanceStatus==='Git 钩子冲突') {
+      teamHelp='<div class="provider-notice">提交检查路径冲突，请保留已有钩子。<button class="text-action" data-action="teamReport">查看冲突和处理方法 ›</button></div>';
+    } else if(model.health?.needsRules) {
+      teamHelp='<button class="text-action" data-action="syncRules">同步团队规则 ›</button>';
+    }
+    content=`<details class="project-identity"><summary title="展开或收起连接信息"><strong title="${e(model.project)}">${e(model.project)}</strong><span>${mode}</span></summary><dl>${details}</dl></details>
+<div class="source-summary" aria-label="当前拉取范围"><span>${e(model.scope)}</span><span>${e(sourceLabel)}</span><span title="最近一次源码状态检查结果" class="${model.changed?'has-changes':''}">${model.changed==null?'修改待检查':e(model.changed)+' 修改'}</span></div>
+${recovery}
+${model.conflicts?`<div class="provider-notice">${e(model.conflicts)} 项冲突，请从本地修改中打开并处理。</div>`:''}
+<div class="primary-actions"><button data-action="pull" ${ready&&model.canPull&&!model.pending?'':'disabled'} title="${pullHint}">更新源码</button>${nextAction}</div>
+${!legacy && model.canUpload && !model.stagedCount && !oneFile ? `<div class="source-summary">全部可上传项（${e(model.uploadableCount)}）· 可按文件选择</div>` : ''}
 ${!legacy && model.canUpload && model.stagedCount ? `<div class="primary-actions single-action"><button data-action="uploadStaged" ${model.staleStagedCount?'disabled':''}>仅上传已暂存 ${model.stagedCount} 项</button></div><div class="source-summary">${model.staleStagedCount?`已暂存中 ${model.staleStagedCount} 项需重新核对`:'选择上传范围时默认全选'}，其他可上传 ${model.otherUploadable} 项</div>` : ''}
 ${model.uploadHint && model.uploadHint!=='修改待检查' ? `<div class="provider-notice">${e(model.uploadHint)}${model.uploadSettings?' <button class="secondary" data-action="uploadSettings">上传设置</button>':''}</div>` : ''}
-${model.pendingUploads ? `<button class="secondary" data-action="verify">待回读 ${e(model.pendingUploads)} · 核对上传</button>` : ''}
-<div class="source-summary" aria-label="当前拉取范围"><span>${e(model.scope)}</span><span>${e(sourceLabel)}</span><span title="最近一次源码状态检查结果" class="${model.changed?'has-changes':''}">${model.changed==null?'修改待检查':e(model.changed)+' 修改'}</span></div>${healthStrip}
 <nav class="project-tools" aria-label="项目常用操作">
 ${tool('search','搜索源码','<circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3.5 3.5"/>',ready)}
 ${tool('changes','本地修改','<path d="M9.5 1.5h-6v13h9v-10zM9.5 1.5v4h3M5.5 8h5m-5 3h5"/>',ready)}
@@ -159,7 +194,7 @@ ${tool('history','操作记录','<path d="M2 3.5v4h4M2.2 7A6 6 0 1 1 3.5 12M8 4.
 ${tool('scope','同步范围','<path d="m1.5 3 1 1 2-2m-3 6 1 1 2-2m-3 6 1 1 2-2M7 3h7M7 8h7m-7 5h7"/>',!legacy || (ready && model.canConfigureScope))}
 ${tool('index','索引管理','<ellipse cx="8" cy="3.5" rx="5" ry="2"/><path d="M3 3.5v9c0 1.1 2.2 2 5 2s5-.9 5-2v-9M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>',ready)}
 ${tool('doctor','环境检查','<path d="M1 8h3l2-5 4 10 2-5h3"/>')}
-</nav>${ready?'':`<p class="provider-notice">此版本尚未接入 ${e(mode)} 源码操作</p>`}`;
+</nav>${teamHelp}${healthStrip}${ready?'':`<p class="provider-notice">此版本尚未接入 ${e(mode)} 源码操作</p>`}`;
   } else if(model) {
     const api=model.sourceMode==='api';
     const addressLabel=api?'谷神开发平台地址':model.sourceMode==='database'?'数据库连接地址':'SVN 仓库地址';
@@ -253,6 +288,11 @@ class ProjectCardProvider {
       if(!legacy && message.action==='uploadStaged')return this.vscode.commands.executeCommand('gushenCompletion.uploadStagedApiSources',{workspaceKey:key,stagedOnly:true});
       if(message.action==='uploadSettings')return this.vscode.commands.executeCommand('gushenCompletion.configureSourceUpload',key);
       if(message.action==='verify' && !legacy)return this.vscode.commands.executeCommand('gushenCompletion.verifyApiUpload',key);
+      if(message.action==='verifyCurrent' && !legacy)return this.vscode.commands.executeCommand('gushenCompletion.verifyApiUpload',{workspaceKey:key,currentOnly:true});
+      if(message.action==='health')return this.vscode.commands.executeCommand('gushenCompletion.showProjectHealth',key);
+      if(message.action==='teamReport')return this.vscode.commands.executeCommand('gushenCompletion.showProjectHealth',key,{report:true});
+      if(message.action==='syncRules' && this.offerRuleSync)
+        return this.vscode.commands.executeCommand('gushenCompletion.syncTeamRules');
       if(message?.action==='submitLogin') {
         if(this.loginPending===key || (legacy && (!this.onLegacyLogin || !needsSourceLogin(workspace))))return;
         const chooseScope=message.chooseScope===true && this.offerScope;
@@ -421,6 +461,7 @@ class ProjectCardProvider {
     const health=workspace ? this.healthByWorkspace.get(workspace.workspaceKey) : undefined;
     const model=this.setup?{kind:'setup',...this.setup}:this.diagnostic || (workspace?cardModel(workspace,state,authentication,health):undefined);
     this.uploadAvailable=model?.canUpload===true;
+    this.offerRuleSync=model?.health?.needsRules===true;
     this.offerScope=model?.offerScope===true;
     const signature=JSON.stringify({model:model?.kind==='diagnostic'||model?.sourceMode!=='api'||model?.authenticated||model?.pending?model:model?{authenticated:false,key:model.key,project:model.project,address:model.address,loginId:model.loginId}:null,form:this.form});
     if(signature===this.lastSignature)return;

@@ -1187,7 +1187,8 @@ def serve_stdio(home: Path) -> int:
             "version": application_version(),
             "buildId": build_info.get("buildId", ""),
             "pid": os.getpid(),
-            "capabilities": ["cancel-index-v1", "lint-structured-v1", "operation-error-v1", "api-source-review-v1"],
+            "capabilities": ["cancel-index-v1", "lint-structured-v1", "operation-error-v1", "api-source-review-v1",
+                             "api-upload-recovery-v1"],
         }
     )
     requests = ToolHostRequests(protocol_input, reply, COMMAND_METADATA)

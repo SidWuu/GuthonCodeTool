@@ -19,6 +19,29 @@ class ApiError(RuntimeError):
         self.details = details
 
 
+def save_failure_details(error):
+    """Classify the transport failure without persisting URLs or response bodies."""
+    from http.client import HTTPException, RemoteDisconnected
+
+    cause = error.__cause__
+    if isinstance(cause, HTTPError):
+        return {"saveError": error.code, "saveHttpStatus": cause.code}
+    if isinstance(cause, URLError):
+        cause = cause.reason
+    for kind, label in (
+        (TimeoutError, "等待平台超时"),
+        (RemoteDisconnected, "平台未返回应答即断开"),
+        (ConnectionResetError, "连接被重置"),
+        (ConnectionRefusedError, "连接被拒绝"),
+        (HTTPException, "HTTP 应答不完整"),
+        (UnicodeError, "应答编码无效"),
+        (ValueError, "应答不是有效 JSON"),
+    ):
+        if isinstance(cause, kind):
+            return {"saveError": error.code, "saveFailure": label}
+    return {"saveError": error.code}
+
+
 def server_url(value):
     if not isinstance(value, str):
         raise ApiError("API_CONFIG_INVALID", "项目地址必须是字符串")
@@ -46,6 +69,9 @@ READ_ENDPOINTS = {
     )
 } | {
     "/develop/login/isLogin.htm",
+    "/develop/procedure/admin/getFunInfo.htm",
+    "/develop/procedure/admin/getProcTree.htm",
+    "/develop/procedure/admin/getFunList.htm",
     "/develop/systems/apps/developSystemList.htm",
     "/develop/systems/datasource/list.htm",
     "/develop/dev/models/config/getConfigs.htm",
@@ -60,6 +86,82 @@ _SOURCE_PULL_TIMEOUT = 300
 _UNSPECIFIED_TIMEOUT = object()
 _pulling_source = ContextVar("api_pulling_source", default=False)
 _fixed_source_session = ContextVar("api_fixed_source_session", default=False)
+_batch = ContextVar("api_procedure_batch", default=None)
+
+
+@contextmanager
+def procedure_batch(client, count):
+    """One serial connection slot per upload, never shared with other jobs or logins."""
+    if count < 2 or not isinstance(client, ApiClient):
+        yield
+        return
+    slot = _ProcedureConnection(client)
+    token = _batch.set(slot)
+    try:
+        yield
+    finally:
+        _batch.reset(token)
+        slot.close()
+
+
+class _ProcedureConnection:
+    def __init__(self, client):
+        self.client = client
+        self.root = client.root_url
+        self.connection = None
+
+    def close(self):
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+
+    def open(self, request, context):
+        from http.client import HTTPConnection, HTTPSConnection, RemoteDisconnected
+
+        # Only a GET may use a previous response's socket. A POST always starts
+        # fresh, and its response can supply the socket for the verified readback.
+        if request.get_method() != "GET":
+            self.close()
+        reused = self.connection is not None and self.connection.sock is not None
+        if not reused:
+            self.connection = (HTTPSConnection(request.host, timeout=request.timeout, context=context)
+                               if request.type == "https" else HTTPConnection(request.host, timeout=request.timeout))
+        try:
+            headers = {name.title(): value for name, value in request.header_items()}
+            self.connection.request(request.get_method(), request.selector, request.data, headers)
+            response = self.connection.getresponse()
+        except (RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+            self.close()
+            if reused:
+                return None  # urllib opens a fresh connection for this read only
+            raise
+        response.url = request.full_url
+        response.msg = response.reason
+        if response.status != 200 or response.will_close:
+            self.close()
+        return response
+
+
+def _batch_handler(context):
+    from urllib.request import BaseHandler
+
+    class BatchHandler(BaseHandler):
+        # After proxy handling, before the standard HTTP(S) transport. Cookie,
+        # redirect and HTTP error processing stay with the original opener.
+        handler_order = 490
+
+        def http_open(self, request):
+            slot = getattr(request, "_procedure_slot", None)
+            if slot is None:
+                return None
+            if request.has_proxy() or getattr(request, "_tunnel_host", None):
+                slot.close()
+                return None
+            return slot.open(request, context)
+
+        https_open = http_open
+
+    return BatchHandler()
 
 
 @contextmanager
@@ -98,6 +200,7 @@ class ApiClient:
             else:
                 context.load_verify_locations(cafile=certifi.where())
             self.opener = build_opener(
+                _batch_handler(context),
                 HTTPCookieProcessor(http.cookiejar.CookieJar()),
                 HTTPSHandler(context=context),
             )
@@ -197,9 +300,22 @@ class ApiClient:
                 },
             )
             timeout = self._source_pull_timeout if _pulling_source.get() else self.timeout
+            slot = _batch.get()
+            if slot is not None and slot.client is self:
+                read = body is None and path == "/develop/vscode/source/download/getProcFun.htm"
+                save = body is not None and path == "/develop/vscode/source/upload/commitProcFun.htm"
+                if root is None and self.root_url == slot.root and (read or save):
+                    request._procedure_slot = slot
+                else:
+                    slot.close()
             try:
-                with self.opener.open(request, timeout=timeout) as response:
-                    result = json.loads(response.read().decode("utf-8"))
+                try:
+                    with self.opener.open(request, timeout=timeout) as response:
+                        result = json.loads(response.read().decode("utf-8"))
+                except Exception:
+                    if slot is not None and slot.client is self:
+                        slot.close()
+                    raise
             except HTTPError as error:
                 raise ApiError(
                     "API_HTTP_ERROR", f"平台请求失败，HTTP {error.code}"
