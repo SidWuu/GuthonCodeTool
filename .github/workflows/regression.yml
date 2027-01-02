@@ -99,8 +99,21 @@ jobs:
         env:
           SUITE: ${{ matrix.suite }}
         run: |
+          prepare_svn() {
+            if ! type -P svn svnadmin svnlook >/dev/null; then
+              # Use the runner's package lists first. Only the download can be interrupted.
+              if ! sudo timeout 15s apt-get -o Acquire::Retries=0 --download-only -y --no-install-recommends install subversion; then
+                echo "::notice::SVN download failed or exceeded 15s. Refreshing APT metadata."
+                sudo apt-get update
+              fi
+              sudo apt-get install -y --no-install-recommends subversion
+            fi
+            svn --version --quiet
+            svnadmin --version --quiet
+            svnlook --version --quiet
+          }
           if [[ "$SUITE" == Python ]]; then
-            (sudo apt-get update && sudo apt-get install -y subversion) &
+            prepare_svn &
             svn_install=$!
           fi
           python -m venv .venv
